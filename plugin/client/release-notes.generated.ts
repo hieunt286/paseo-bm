@@ -6,6 +6,28 @@ export interface ReleaseNote { version: string; summary: string; sections: reado
 
 const NOTES: readonly Omit<ReleaseNote, "gitUrl">[] = [
   {
+    "version": "0.9.1",
+    "summary": "The mission's Main is now the only coordinator. One switch per mission decides which questions the Main may answer. A Worker's session is held to its size while the Worker runs. The agent roles are shorter: they keep their limits and goals, and the tools carry the procedure.",
+    "sections": [
+      "What this version brings",
+      "One coordinator",
+      "Stuck work in three steps",
+      "One switch per mission",
+      "No action boundary",
+      "Links only inside a mission",
+      "Session size, enforced during the turn",
+      "The Main wakes for what it acts on",
+      "Screens: Inbox, Missions, Settings",
+      "Lean roles and tools",
+      "Agent roles",
+      "What to know when upgrading",
+      "Rollback",
+      "Evidence",
+      "Sources"
+    ],
+    "prereleases": []
+  },
+  {
     "version": "0.9.0",
     "summary": "Finished Workers and Reviewers leave the agent list on their own, a rollover that waits too long is asked again, and a replaced Main always learns who holds its mission.",
     "sections": [
