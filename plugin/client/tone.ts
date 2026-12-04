@@ -53,8 +53,8 @@ export function kindBarTone(tone: Tone | null): Tone | null {
 // Role marks.
 // ---------------------------------------------------------------------------
 
-/** What a role mark can stand for: the Manager (its request), a Worker, a Reviewer, or the Orchestrator. */
-export type RoleMarkKind = "request" | "worker" | "reviewer" | "orchestrator";
+/** What a role mark can stand for: the Manager (its request), a Worker, or a Reviewer. */
+export type RoleMarkKind = "request" | "worker" | "reviewer";
 
 /**
  * How each agent is drawn: a small Lucide icon on a soft, square tint of one
@@ -65,5 +65,4 @@ export const ROLE_MARK: Readonly<Record<RoleMarkKind, { role: string; icon: stri
   request: { role: "Manager", icon: "BotMessageSquare", tone: "info" },
   worker: { role: "Worker", icon: "Hammer", tone: "success" },
   reviewer: { role: "Reviewer", icon: "ScanEye", tone: "warning" },
-  orchestrator: { role: "Orchestrator", icon: "Compass", tone: "muted" },
 };

@@ -8,12 +8,14 @@ import { configDefaults, defineWorkspace } from "vitest/config";
 //   eval     `npm run test:eval`   the eval tooling (scripts/eval): slow, spawns
 //                                  git and tsc
 //
-// `npm run verify` runs all three. eval-metrics.test.ts stays in the default run:
-// Insights reads those metrics, so it is a product test.
+// `npm run verify` runs all three. The metric engine (scripts/eval/eval-metrics)
+// left the product (ADR-053 decision 8), so its tests are eval tooling tests.
 
 const BENCH = ["test/**/*-benchmark.test.ts"];
 const EVAL = [
+  "test/eval-delivery-line.test.ts",
   "test/eval-links-audit.test.ts",
+  "test/eval-metrics.test.ts",
   "test/eval-owner.test.ts",
   "test/eval-replay.test.ts",
   "test/eval-scenarios.test.ts",

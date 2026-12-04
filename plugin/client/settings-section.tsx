@@ -1,31 +1,31 @@
 /**
  * Settings, a section of the management surface (experience concept §4.4,
- * autonomy design §A.12; change-014 outcome 5), on one scrolling screen:
+ * autonomy design §A.12; change-014 outcome 5), on one scrolling screen. Who
+ * answers a mission's questions is its own switch on the mission page
+ * (ADR-053 decision 3); Settings holds no autonomy level and no precedents.
  *
- * - **Autonomy**, open — one level per project, Hands-on to Full auto, and
- *   the project's action boundary under it (ADR-025;
- *   `settings-autonomy.tsx`).
- * - **Coordination**, open — compaction, handoff and rollover (delivery line
- *   design §2.6, §6.6: with the maintenance ceiling), each switched on its
- *   own with its thresholds as number fields, CI's switch (ADR-036), the supervised line's
- *   (ADR-045), archiving finished agents with its window (ADR-049), the review settings with the
- *   cap per request they make (delivery line design §5.6; autonomy design §G.7;
- *   `settings-coordination.tsx`), then one reset to the defaults. A field
- *   saves with its card's Save, which shows once something changed.
- * - **More**, three joined rows, each "Title · what it holds" with its state
+ * - **Coordination**, open — the owner's three settings (ADR-053 decision 8;
+ *   autonomy design §G.7; `settings-coordination.tsx`): the rollover size
+ *   (delivery line design §2.6; rollover is always on), the supervised line's
+ *   switch (ADR-045) and archiving finished agents' (ADR-049), then one reset
+ *   to the defaults. The field saves with its card's Save, which shows once
+ *   something changed. Every other coordination figure is a constant of the
+ *   server, and review of Medium and Large work is always on.
+ * - **Tools & skills** (change-014 outcome 5; a section of Settings since its
+ *   own screen went, ADR-053 decision 8) — Skills, Agent tools by role and
+ *   Command-line tools, drawn from `tools-screen.tsx`'s pieces. A hand-off
+ *   that names the retired Tools & skills screen opens Settings and brings
+ *   this section into sight (`openingOf`, `surface-view.ts`).
+ * - **More**, two joined rows, each "Title · what it holds" with its state
  *   and ›, opening its body under it: **Agents** (the roles
  *   with their fallback chains and the instructions each is created with,
- *   sign-in, Paseo's agent tools), **Precedents**
- *   (`settings-precedents.tsx`) and **Data** (the data folder, the trace
+ *   sign-in, Paseo's agent tools) and **Data** (the data folder, the trace
  *   storage with its cleanup per workspace, removing paseo-bm's settings).
- *
- * Tools & skills is a section of its own (`tools-screen.tsx`), which reads
- * the same `setup.status` through `useSetupStatus`.
  *
  * Laid out as the approved mockup (`Settings.dc.html`): one column at most
  * 980 wide, the page's title being the section nav's. On a phone
  * (`layout.compact`) it follows `MobileSettings.dc.html`: 16 side padding,
- * a 20px title, the project picker, one column of classes, every field a row.
+ * a 20px title, every field a row.
  *
  * Built from the Setup screen's pieces (`settings-blocks.tsx`) and wording
  * (`settings-machine-model.ts`, `settings-roles-model.ts`); the rest of the old
@@ -39,53 +39,39 @@
  */
 import { type PluginSurfaceProps, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Linking, Pressable, ScrollView, Text, View } from "react-native";
 import {
-  autonomyPolicyRpc,
   coordinationSetRpc,
   coordinationSettingsRpc,
-  precedentsListRpc,
   setupEnsureRolesRpc,
   setupStatusRpc,
   tracesWorkspacesRpc,
-  type AutonomyPolicyOutput,
   type CoordinationSettingsOutput,
 } from "../shared/contracts";
-import { levelsOf } from "../shared/autonomy";
 import { DEFAULT_WARN_ABOVE_BYTES, dashboardSettings } from "../shared/settings";
 import { PLUGIN_VERSION } from "../shared/version";
 import { TraceActions } from "./dashboard-actions";
 import { PRIVACY_NOTICE } from "./history-model";
 import { dashboardStyles } from "./styles";
 import { errorMessageOf } from "./errors";
-import type { InsightsProject } from "./insights-model";
-import { AutonomyGroup } from "./settings-autonomy";
-import { AUTONOMY_MEANING, AUTONOMY_POLICY_KEY, PRECEDENTS_QUERY_KEY, autonomyProjects } from "./settings-autonomy-model";
-import { MechanismCard, ReviewCard } from "./settings-coordination";
+import { MechanismCard } from "./settings-coordination";
 import {
   COORDINATION_CARDS,
   COORDINATION_MEANING,
-  MECHANISM_THRESHOLDS,
-  changedReview,
-  coordinationDefaultsDraft,
-  coordinationResetView,
+  ROLLOVER_KEYS,
   changedThresholds,
-  ciCardView,
-  ciToggleChange,
   cleanupCardView,
   cleanupToggleChange,
+  coordinationResetView,
+  defaultsDraft,
   lineCardView,
   lineToggleChange,
-  mechanismCardView,
   parseCoordinationInput,
-  REVIEW_KEYS,
-  reviewCardView,
-  turnOnDialog,
+  rolloverCardView,
   type CoordinationCard,
   type CoordinationInputs,
   type CoordinationNumberKey,
-  type ReviewDraft,
   type ThresholdDraft,
 } from "./settings-coordination-model";
 import {
@@ -95,7 +81,6 @@ import {
   agentsGroupState,
   dataGroupState,
   groupHeaderView,
-  precedentsGroupState,
   storageSummary,
   toggleGroup,
   type GroupHeaderView,
@@ -112,14 +97,16 @@ import {
   signInRows,
   type EnsureRolesLine,
 } from "./settings-machine-model";
-import { AgentToolsBlockView, CleanupBlock, CommandLine, RolesSection, useBusyAction } from "./settings-blocks";
-import { PrecedentsBlock } from "./settings-precedents";
+import { AgentToolsBlockView, CleanupBlock, CommandLine, RolesSection, ToolCard, useBusyAction } from "./settings-blocks";
+import type { SurfaceOpening } from "./surface-view";
+import { AgentToolsTable, SkillsSection, useToolsQueries } from "./tools-screen";
+import { BEADS_TOOL_IDS, agentToolsRows } from "./tools-screen-model";
 import { Button, ConfirmBlock, ToneText, type Styles, type Theme } from "./ui";
 import { toneColor } from "./tone";
 import { updateCheckedText, type UpdateStatusQuery } from "./update-status";
 import { releaseNotesView } from "./release-notes-model";
 
-/** The query Settings and Tools & skills read: the roles ensured, then the status. */
+/** The query Settings reads for its Agents and Data groups: the roles ensured, then the status. */
 export const SETUP_STATUS_KEY = ["paseo-bm", "setup", "status"] as const;
 const STORED_WORKSPACES_KEY = ["paseo-bm", "settings", "stored-workspaces"] as const;
 const COORDINATION_KEY = ["paseo-bm", "settings", "coordination"] as const;
@@ -127,10 +114,14 @@ const COORDINATION_KEY = ["paseo-bm", "settings", "coordination"] as const;
 export interface SettingsScreenProps extends PluginSurfaceProps {
   /** The surface's status strip (slash-command notice, launch state), drawn under the title. */
   status?: ReactNode;
-  /** Projects the surface knows by name, as Insights names them: the Autonomy group's tabs and the precedents' projects. */
-  projects?: readonly InsightsProject[];
   /** The surface-level check, shared with the Settings tab indicator. */
   updates?: UpdateStatusQuery;
+  /**
+   * The tab press or hand-off that opened Settings (`openingOf`), a new
+   * object each time: when it names Tools & skills, that section is brought
+   * into sight.
+   */
+  opening?: SurfaceOpening | null;
 }
 
 export function UpdatesBlock({ updates, compact, styles, theme }: { updates: UpdateStatusQuery; compact: boolean; styles: Styles; theme: Theme }) {
@@ -373,14 +364,12 @@ export function StorageRowView({ row, open, onToggle, styles, children }: {
 }
 
 /**
- * One of compaction, handoff and rollover (autonomy design §G.7; delivery
- * line design §12 item 4): its switch saves at once (turning compaction or
- * handoff on after a confirmation), its thresholds stay a draft (held
- * by the group, so its reset can fill them) until Save, which sends one
- * `coordination.set` per changed setting.
+ * Rollover (delivery line design §2.6; ADR-053 decision 6): no switch — it is
+ * always on —, its size (`rollover.contextTokens`) stays a draft (held by the
+ * group, so its reset can fill it) until Save, which sends one
+ * `coordination.set`.
  */
-function MechanismGroup({ mechanism, data, draft, inputs, onInput, clearInputs, narrow, setDraft, onSaved, styles, theme }: {
-  mechanism: CoordinationCard;
+function RolloverGroup({ data, draft, inputs, onInput, clearInputs, narrow, setDraft, onSaved, styles, theme }: {
   data: CoordinationSettingsOutput;
   draft: ThresholdDraft;
   inputs: CoordinationInputs;
@@ -393,37 +382,17 @@ function MechanismGroup({ mechanism, data, draft, inputs, onInput, clearInputs, 
   theme: Theme;
 }) {
   const save = useRpc(coordinationSetRpc);
-  const [asking, setAsking] = useState(false);
   const { busy, run } = useBusyAction();
   const [error, setError] = useState<string | null>(null);
   const settings = data.settings;
-  const view = mechanismCardView({ mechanism, settings, defaults: data.defaults, draft, saving: busy, now: new Date() });
-  const setSwitch = (value: boolean) =>
-    run(
-      async () => {
-        setError(null);
-        const output = await save({ key: `${mechanism}.enabled`, value });
-        onSaved(output.settings);
-        setAsking(false);
-      },
-      (failure) => setError(errorMessageOf(failure)),
-    );
   return (
     <MechanismCard
-      view={view}
+      view={rolloverCardView({ settings, defaults: data.defaults, draft, saving: busy })}
       inputs={inputs}
-      dialog={asking && mechanism !== "rollover" ? turnOnDialog(mechanism, settings) : null}
       busy={busy}
       error={error}
       narrow={narrow}
-      onToggle={() => {
-        setError(null);
-        // Rollover lets nothing act without the owner: it turns on at once, as it turns off.
-        if (view.toggle.turnsOn && mechanism !== "rollover") setAsking(true);
-        else setSwitch(view.toggle.turnsOn);
-      }}
-      onConfirm={() => setSwitch(true)}
-      onCancel={() => setAsking(false)}
+      onToggle={() => {}}
       onInput={(key, text) => {
         setError(null);
         onInput(key, text);
@@ -432,12 +401,12 @@ function MechanismGroup({ mechanism, data, draft, inputs, onInput, clearInputs, 
         run(
           async () => {
             setError(null);
-            for (const change of changedThresholds(mechanism, settings, draft)) {
+            for (const change of changedThresholds(settings, draft)) {
               const output = await save(change);
               onSaved(output.settings);
               setDraft((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== change.key)) as ThresholdDraft);
             }
-            clearInputs(MECHANISM_THRESHOLDS[mechanism]);
+            clearInputs(ROLLOVER_KEYS);
           },
           (failure) => setError(errorMessageOf(failure)),
         )
@@ -450,12 +419,13 @@ function MechanismGroup({ mechanism, data, draft, inputs, onInput, clearInputs, 
 
 /**
  * A card that is only a switch, drawn as a mechanism card with no figures, its
- * switch saved at once both ways: CI (`integration.ci`; ADR-036, delivery line
- * design §17.1) and the supervised line (`line.supervised`; ADR-045, The switch).
+ * switch saved at once both ways: the supervised line (`line.supervised`;
+ * ADR-045, The switch) and archiving finished agents (`cleanup.archive`;
+ * ADR-049, delivery line design §20.1).
  */
 function SwitchGroup({ viewOf, changeOf, data, narrow, onSaved, styles, theme }: {
-  viewOf: typeof ciCardView;
-  changeOf: typeof ciToggleChange;
+  viewOf: typeof lineCardView;
+  changeOf: typeof lineToggleChange;
   data: CoordinationSettingsOutput;
   narrow: boolean;
   onSaved: (settings: CoordinationSettingsOutput["settings"]) => void;
@@ -470,7 +440,6 @@ function SwitchGroup({ viewOf, changeOf, data, narrow, onSaved, styles, theme }:
     <MechanismCard
       view={viewOf(settings, busy)}
       inputs={{}}
-      dialog={null}
       busy={busy}
       error={error}
       narrow={narrow}
@@ -483,8 +452,6 @@ function SwitchGroup({ viewOf, changeOf, data, narrow, onSaved, styles, theme }:
           (failure) => setError(errorMessageOf(failure)),
         )
       }
-      onConfirm={() => {}}
-      onCancel={() => {}}
       onInput={() => {}}
       onSave={() => {}}
       styles={styles}
@@ -494,130 +461,12 @@ function SwitchGroup({ viewOf, changeOf, data, narrow, onSaved, styles, theme }:
 }
 
 /**
- * Archiving finished agents (ADR-049, delivery line design §20.1), drawn as a
- * mechanism card: its switch (`cleanup.archive`) saves at once both ways, its
- * window (`cleanup.idleDays`) stays a draft (held by the group, so its reset
- * can fill it) until Save.
- */
-function CleanupGroup({ data, draft, inputs, onInput, clearInputs, narrow, setDraft, onSaved, styles, theme }: {
-  data: CoordinationSettingsOutput;
-  draft: ThresholdDraft;
-  inputs: CoordinationInputs;
-  onInput: (key: CoordinationNumberKey, text: string) => void;
-  clearInputs: (keys: readonly CoordinationNumberKey[]) => void;
-  narrow: boolean;
-  setDraft: (change: (current: ThresholdDraft) => ThresholdDraft) => void;
-  onSaved: (settings: CoordinationSettingsOutput["settings"]) => void;
-  styles: Styles;
-  theme: Theme;
-}) {
-  const save = useRpc(coordinationSetRpc);
-  const { busy, run } = useBusyAction();
-  const [error, setError] = useState<string | null>(null);
-  const settings = data.settings;
-  return (
-    <MechanismCard
-      view={cleanupCardView({ settings, defaults: data.defaults, draft, saving: busy })}
-      inputs={inputs}
-      dialog={null}
-      busy={busy}
-      error={error}
-      narrow={narrow}
-      onToggle={() =>
-        run(
-          async () => {
-            setError(null);
-            onSaved((await save(cleanupToggleChange(settings))).settings);
-          },
-          (failure) => setError(errorMessageOf(failure)),
-        )
-      }
-      onConfirm={() => {}}
-      onCancel={() => {}}
-      onInput={(key, text) => {
-        setError(null);
-        onInput(key, text);
-      }}
-      onSave={() =>
-        run(
-          async () => {
-            setError(null);
-            for (const change of changedThresholds("cleanup", settings, draft)) {
-              const output = await save(change);
-              onSaved(output.settings);
-              setDraft((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== change.key)) as ThresholdDraft);
-            }
-            clearInputs(MECHANISM_THRESHOLDS.cleanup);
-          },
-          (failure) => setError(errorMessageOf(failure)),
-        )
-      }
-      styles={styles}
-      theme={theme}
-    />
-  );
-}
-
-/**
- * The review settings (delivery line design §5.6): `review.maxRereviews` and
- * `review.callsPerBatch` stay a draft (held by the group) until Save, which
- * sends one `coordination.set` per changed setting; the cap per request they
- * make is shown read-only.
- */
-function ReviewGroup({ data, draft, inputs, onInput, clearInputs, narrow, setDraft, onSaved, styles, theme }: {
-  data: CoordinationSettingsOutput;
-  narrow: boolean;
-  draft: ReviewDraft;
-  inputs: CoordinationInputs;
-  onInput: (key: CoordinationNumberKey, text: string) => void;
-  clearInputs: (keys: readonly CoordinationNumberKey[]) => void;
-  setDraft: (change: (current: ReviewDraft) => ReviewDraft) => void;
-  onSaved: (settings: CoordinationSettingsOutput["settings"]) => void;
-  styles: Styles;
-  theme: Theme;
-}) {
-  const save = useRpc(coordinationSetRpc);
-  const { busy, run } = useBusyAction();
-  const [error, setError] = useState<string | null>(null);
-  const settings = data.settings;
-  return (
-    <ReviewCard
-      view={reviewCardView({ settings, defaults: data.defaults, draft, saving: busy })}
-      inputs={inputs}
-      busy={busy}
-      error={error}
-      narrow={narrow}
-      onInput={(key, text) => {
-        setError(null);
-        onInput(key, text);
-      }}
-      onSave={() =>
-        run(
-          async () => {
-            setError(null);
-            for (const change of changedReview(settings, draft)) {
-              const output = await save(change);
-              onSaved(output.settings);
-              setDraft((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== change.key)) as ReviewDraft);
-            }
-            clearInputs(REVIEW_KEYS);
-          },
-          (failure) => setError(errorMessageOf(failure)),
-        )
-      }
-      styles={styles}
-      theme={theme}
-    />
-  );
-}
-
-/**
- * Settings → Coordination (autonomy design §G.7; change-014 outcome 5),
- * open on the screen: compaction, handoff and rollover, each a card of its
- * own, CI (ADR-036), the supervised line (ADR-045), archiving finished agents
- * (ADR-049), the review settings, then **Reset coordination to defaults**, which fills every
- * card's draft with the defaults. An edit stays a draft until its card's Save.
- * The advice cadence's card is retired (ADR-029 decision 9).
+ * Settings → Coordination (autonomy design §G.7; change-014 outcome 5;
+ * ADR-053 decision 8), open on the screen: the owner's three settings, each a
+ * card — rollover, the supervised line (ADR-045), archiving finished agents
+ * (ADR-049) — then **Reset coordination to defaults**, which fills the
+ * rollover size with its default. An edit stays a draft until its card's
+ * Save.
  */
 function CoordinationGroup({ data, narrow, onSaved, styles, theme }: {
   data: CoordinationSettingsOutput;
@@ -627,7 +476,6 @@ function CoordinationGroup({ data, narrow, onSaved, styles, theme }: {
   theme: Theme;
 }) {
   const [thresholds, setThresholds] = useState<ThresholdDraft>({});
-  const [review, setReview] = useState<ReviewDraft>({});
   // The text of the fields being typed in; a valid one is also in its draft.
   const [inputs, setInputs] = useState<CoordinationInputs>({});
   const reset = coordinationResetView(false);
@@ -635,32 +483,13 @@ function CoordinationGroup({ data, narrow, onSaved, styles, theme }: {
     setInputs((current) => ({ ...current, [key]: text }));
     const parsed = parseCoordinationInput(key, text);
     if (parsed.error !== null) return;
-    if (key.startsWith("review.")) setReview((current) => ({ ...current, [key]: parsed.value }));
-    else setThresholds((current) => ({ ...current, [key]: parsed.value }));
+    setThresholds((current) => ({ ...current, [key]: parsed.value }));
   };
   const clearInputs = (keys: readonly CoordinationNumberKey[]) =>
     setInputs((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !keys.includes(key as CoordinationNumberKey))));
-  return (
-    <View style={{ gap: narrow ? 12 : 14 }}>
-      {COORDINATION_CARDS.map((mechanism) => (
-        <MechanismGroup
-          key={mechanism}
-          mechanism={mechanism}
-          data={data}
-          draft={thresholds}
-          inputs={inputs}
-          onInput={onInput}
-          clearInputs={clearInputs}
-          narrow={narrow}
-          setDraft={setThresholds}
-          onSaved={onSaved}
-          styles={styles}
-          theme={theme}
-        />
-      ))}
-      <SwitchGroup viewOf={ciCardView} changeOf={ciToggleChange} data={data} narrow={narrow} onSaved={onSaved} styles={styles} theme={theme} />
-      <SwitchGroup viewOf={lineCardView} changeOf={lineToggleChange} data={data} narrow={narrow} onSaved={onSaved} styles={styles} theme={theme} />
-      <CleanupGroup
+  const cards: Record<CoordinationCard, ReactNode> = {
+    rollover: (
+      <RolloverGroup
         data={data}
         draft={thresholds}
         inputs={inputs}
@@ -672,30 +501,22 @@ function CoordinationGroup({ data, narrow, onSaved, styles, theme }: {
         styles={styles}
         theme={theme}
       />
-      {/* The review settings alone in their row, as wide as the mechanism cards above (the wide card is `flex: 1`). */}
-      <View style={{ flexDirection: narrow ? "column" : "row", alignItems: "stretch" }}>
-        <ReviewGroup
-          data={data}
-          narrow={narrow}
-          draft={review}
-          inputs={inputs}
-          onInput={onInput}
-          clearInputs={clearInputs}
-          setDraft={setReview}
-          onSaved={onSaved}
-          styles={styles}
-          theme={theme}
-        />
-      </View>
+    ),
+    line: <SwitchGroup viewOf={lineCardView} changeOf={lineToggleChange} data={data} narrow={narrow} onSaved={onSaved} styles={styles} theme={theme} />,
+    cleanup: <SwitchGroup viewOf={cleanupCardView} changeOf={cleanupToggleChange} data={data} narrow={narrow} onSaved={onSaved} styles={styles} theme={theme} />,
+  };
+  return (
+    <View style={{ gap: narrow ? 12 : 14 }}>
+      {COORDINATION_CARDS.map((card) => (
+        <View key={card}>{cards[card]}</View>
+      ))}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={reset.accessibilityLabel}
         accessibilityState={{ disabled: !reset.enabled }}
         disabled={!reset.enabled}
         onPress={() => {
-          const defaults = coordinationDefaultsDraft(data.defaults);
-          setThresholds(defaults.thresholds);
-          setReview(defaults.review);
+          setThresholds(defaultsDraft(data.defaults));
           setInputs({});
         }}
         style={{ alignSelf: "flex-start" }}
@@ -706,10 +527,76 @@ function CoordinationGroup({ data, narrow, onSaved, styles, theme }: {
   );
 }
 
+/** What Tools & skills is, in one line under its title. */
+export const TOOLS_MEANING = "The agent skills, what Paseo's agent tools let each role do, and the command-line tools the roles use.";
+
+/**
+ * Settings → Tools & skills (change-014 outcome 5; ADR-053 decision 8): the
+ * content of the retired Tools & skills screen, in its order — Skills, Agent
+ * tools by role, Command-line tools — and with its spacing, under its own
+ * heading. It reads `setup.status` and `skills.usage` through
+ * `useToolsQueries` (read ahead by the surface); Check again and every
+ * install's end run the tools anew (`fresh`).
+ */
+function ToolsSkillsSection({ compact, styles, theme }: { compact: boolean; styles: Styles; theme: Theme }) {
+  const queries = useToolsQueries();
+  const status = useQuery(queries.status);
+  const usage = useQuery(queries.usage);
+  const queryClient = useQueryClient();
+  const data = status.data;
+  const refetch = () => {
+    void queryClient.fetchQuery({ ...queries.status, queryFn: () => queries.read(true), staleTime: 0 });
+    void usage.refetch();
+  };
+  return (
+    <View style={{ gap: compact ? 20 : 36 }}>
+      <SettingsSectionHeading title="Tools & skills" meaning={TOOLS_MEANING} state={null} compact={compact} styles={styles} theme={theme} />
+      {status.isPending ? <ActivityIndicator color={styles.spinner.color} /> : null}
+      {status.isError ? (
+        <ToneText tone="danger" styles={styles} theme={theme}>
+          {errorMessageOf(status.error)}
+        </ToneText>
+      ) : null}
+      {data === undefined ? null : (
+        <>
+          <SkillsSection
+            status={data}
+            usage={usage.data?.skills ?? null}
+            usageError={usage.isError ? errorMessageOf(usage.error) : null}
+            testing={status.isFetching}
+            narrow={compact}
+            onTest={refetch}
+            onDone={refetch}
+            styles={styles}
+            theme={theme}
+          />
+          <View style={{ gap: compact ? 8 : 12 }}>
+            <SettingsSectionHeading title="Agent tools by role" meaning={null} state={null} size="group" compact={compact} styles={styles} theme={theme} />
+            <AgentToolsTable rows={agentToolsRows(data)} compact={compact} styles={styles} theme={theme} />
+          </View>
+          <View>
+            <View style={{ marginBottom: compact ? 8 : 12 }}>
+              <SettingsSectionHeading title="Command-line tools" meaning={null} state={null} size="group" compact={compact} styles={styles} theme={theme} />
+            </View>
+            {data.tools
+              .filter((tool) => BEADS_TOOL_IDS.has(tool.id))
+              .map((tool, index) => (
+                <ToolCard key={tool.id} tool={tool} first={index === 0} compact={compact} styles={styles} theme={theme} onInstalled={refetch} />
+              ))}
+            <Text style={{ marginTop: 12, color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              {`Newest versions as of ${data.latestCheckedOn}; paseo-bm does not look them up online.`}
+            </Text>
+          </View>
+        </>
+      )}
+    </View>
+  );
+}
+
 /**
  * `setup.status` after `setup.ensure-roles`, in one chain and under one key:
- * opening Settings or Tools & skills is a first-use trigger like opening the
- * Manager (design §7.13.2), and never shows a machine half set up.
+ * opening Settings is a first-use trigger like opening the Manager (design
+ * §7.13.2), and never shows a machine half set up.
  */
 export function useSetupStatus() {
   const getStatus = useRpc(setupStatusRpc);
@@ -758,7 +645,7 @@ export function SettingsSectionHeading({ title, meaning, state, size = "section"
   );
 }
 
-/** The content column of Settings and Tools & skills (the approved mockup): centred, at most `maxWidth` wide, 32/32/64 padding; a phone 16/16/40, 20 between sections. */
+/** The content column of Settings (the approved mockup): centred, at most `maxWidth` wide, 32/32/64 padding; a phone 16/16/40, 20 between sections. */
 export function sectionContentStyle(maxWidth: number, compact: boolean) {
   return {
     width: "100%" as const,
@@ -771,7 +658,10 @@ export function sectionContentStyle(maxWidth: number, compact: boolean) {
   };
 }
 
-export function SettingsScreen({ theme, layout, status: statusStrip, projects = [], updates }: SettingsScreenProps) {
+/** How long Settings keeps Tools & skills in sight after a hand-off asked for it, while the sections above it are still read and grow. */
+const PART_FOLLOW_MS = 3_000;
+
+export function SettingsScreen({ theme, layout, status: statusStrip, updates, opening = null }: SettingsScreenProps) {
   const styles = useMemo(() => dashboardStyles(theme, layout.compact), [theme, layout.compact]);
   const ensure = useRpc(setupEnsureRolesRpc);
   const listStored = useRpc(tracesWorkspacesRpc);
@@ -780,11 +670,6 @@ export function SettingsScreen({ theme, layout, status: statusStrip, projects = 
   const stored = useQuery({ queryKey: STORED_WORKSPACES_KEY, queryFn: () => listStored({}) });
   const readCoordination = useRpc(coordinationSettingsRpc);
   const coordination = useQuery({ queryKey: COORDINATION_KEY, queryFn: () => readCoordination({}) });
-  const readAutonomy = useRpc(autonomyPolicyRpc);
-  const autonomy = useQuery({ queryKey: AUTONOMY_POLICY_KEY, queryFn: () => readAutonomy({}) });
-  // The same query the precedents block reads: its count is the Precedents line.
-  const listPrecedents = useRpc(precedentsListRpc);
-  const precedents = useQuery({ queryKey: PRECEDENTS_QUERY_KEY, queryFn: () => listPrecedents({}) });
   const threshold = useSettings(dashboardSettings);
   const warnAboveBytes = threshold.status === "ready" ? threshold.values.warnAboveBytes : DEFAULT_WARN_ABOVE_BYTES;
 
@@ -794,6 +679,25 @@ export function SettingsScreen({ theme, layout, status: statusStrip, projects = 
   const [rolesBusy, setRolesBusy] = useState(false);
   const [releaseVersion, setReleaseVersion] = useState<string | null>(null);
 
+  // A hand-off for the retired Tools & skills screen (`openingOf`): scroll to
+  // the section, and keep it in sight while the sections above it settle,
+  // until the owner scrolls or `PART_FOLLOW_MS` passes.
+  const scroll = useRef<ScrollView>(null);
+  const toolsY = useRef<number | null>(null);
+  const followUntil = useRef(0);
+  useEffect(() => {
+    if (opening?.settingsPart !== "tools") {
+      followUntil.current = 0;
+      return;
+    }
+    followUntil.current = Date.now() + PART_FOLLOW_MS;
+    if (toolsY.current !== null) scroll.current?.scrollTo({ y: toolsY.current, animated: false });
+  }, [opening]);
+  const onToolsLayout = (y: number) => {
+    toolsY.current = y;
+    if (Date.now() < followUntil.current) scroll.current?.scrollTo({ y, animated: false });
+  };
+
   const data = status.data;
   const cleanedUp = data?.ensured?.skipped === "cleaned-up";
   const rolesError = data === undefined || data.rolesError === null ? null : errorMessageOf(data.rolesError);
@@ -802,14 +706,13 @@ export function SettingsScreen({ theme, layout, status: statusStrip, projects = 
   const refetch = () => void status.refetch();
   const refreshStorage = () => {
     void stored.refetch();
-    // Work's list and a project's Requests read the same history.
+    // The surface's project names read the same history.
     void queryClient.invalidateQueries({ queryKey: ["paseo-bm", "launcher", "stored-workspaces"] });
     void queryClient.invalidateQueries({ queryKey: ["paseo-bm", "traces"] });
   };
 
   const states: Record<SettingsGroupKey, GroupState> = {
     agents: agentsGroupState(data, { error: rolesError, cleanedUp }),
-    precedents: precedentsGroupState(precedents.data?.precedents, precedents.isError),
     data: dataGroupState(data, storage, cleanedUp),
   };
 
@@ -901,7 +804,6 @@ export function SettingsScreen({ theme, layout, status: statusStrip, projects = 
                   compact={layout.compact}
                   styles={styles}
                   workspaceId={row.workspaceId}
-                  scope="workspace"
                   workspaceState={row.state}
                   onDone={refreshStorage}
                 />
@@ -935,33 +837,20 @@ export function SettingsScreen({ theme, layout, status: statusStrip, projects = 
     />
   );
 
-  const autonomyGroup = autonomy.isError ? (
-    <ToneText tone="danger" styles={styles} theme={theme}>{errorMessageOf(autonomy.error)}</ToneText>
-  ) : autonomy.data === undefined ? (
-    <ActivityIndicator color={styles.spinner.color} />
-  ) : (
-    <AutonomyGroup
-      policy={autonomy.data.policy}
-      projects={projects}
-      compact={layout.compact}
-      onSaved={(policy) => queryClient.setQueryData<AutonomyPolicyOutput>(AUTONOMY_POLICY_KEY, { policy, levels: levelsOf(policy) })}
-      styles={styles}
-      theme={theme}
-    />
-  );
-
-  const precedentsGroup = (
-    <PrecedentsBlock projects={autonomyProjects(projects, autonomy.data?.policy)} defaultScope={null} styles={styles} theme={theme} />
-  );
-
   const bodies: Record<SettingsGroupKey, ReactNode> = {
     agents,
-    precedents: precedentsGroup,
     data: dataGroup,
   };
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={sectionContentStyle(980, layout.compact)}>
+    <ScrollView
+      ref={scroll}
+      style={styles.screen}
+      contentContainerStyle={sectionContentStyle(980, layout.compact)}
+      onScrollBeginDrag={() => {
+        followUntil.current = 0;
+      }}
+    >
       {statusStrip}
       {status.isError ? (
         <ToneText tone="danger" styles={styles} theme={theme}>{errorMessageOf(status.error)}</ToneText>
@@ -977,13 +866,12 @@ export function SettingsScreen({ theme, layout, status: statusStrip, projects = 
           theme={theme}
         />
       )}
-      <View style={{ gap: layout.compact ? 12 : 18 }}>
-        <SettingsSectionHeading title="Autonomy" meaning={AUTONOMY_MEANING} state={null} size="page" compact={layout.compact} styles={styles} theme={theme} />
-        {autonomyGroup}
-      </View>
       <View style={{ gap: layout.compact ? 12 : 14 }}>
         <SettingsSectionHeading title="Coordination" meaning={COORDINATION_MEANING} state={null} compact={layout.compact} styles={styles} theme={theme} />
         {coordinationGroup}
+      </View>
+      <View onLayout={(event) => onToolsLayout(event.nativeEvent.layout.y)}>
+        <ToolsSkillsSection compact={layout.compact} styles={styles} theme={theme} />
       </View>
       <View>
         <View style={{ marginBottom: 10 }}>

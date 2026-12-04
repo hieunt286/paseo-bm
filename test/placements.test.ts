@@ -1,37 +1,28 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { boundaryOf, challengerOf, modeOf } from "../plugin/shared/autonomy";
-import { answerDecision } from "../plugin/shared/decisions";
 import { deciderOf } from "../plugin/shared/authority";
-import { PRECEDENT_SCOPE_ALL } from "../plugin/shared/precedents";
 import { authorityFactsOf } from "../plugin/server/authority-facts";
-import { applyPreparedChange } from "../plugin/server/prepared-changes";
-import { DECISION_UI_IDLE } from "../plugin/client/chat-card-decision";
-import { precedentSuggestionView } from "../plugin/client/chat-card-precedent";
-import { createAutonomyStore, currentPolicy } from "../plugin/server/autonomy-store";
-import { handleAutonomyPolicy, handlePrecedentsList, handlePrecedentsSave } from "../plugin/server/autonomy-rpc";
+import { createMissionAutonomyStore } from "../plugin/server/mission-autonomy-store";
 import { clearJsonFileCache } from "../plugin/server/data-files";
-import { createDecisionStore } from "../plugin/server/decision-store";
-import { outsideCharterOf } from "../plugin/server/event-bus";
 import { createMemoryStore } from "../plugin/server/memory-store";
 import { missionOfWorkspace } from "../plugin/server/mission-legacy";
 import { createMissionRoster } from "../plugin/server/mission-roster";
 import { MISSIONS_DIR_NAME, MISSION_INDEX_FILE_NAME, createMissionStore, type Mission, type Placement } from "../plugin/server/mission-store";
 import { chainFor, createPeerLinkStore } from "../plugin/server/peer-links";
-import { effectivePolicy, inCharter, placementEntryOf, placementOf, policyWithPlacements, repoKeyOf } from "../plugin/server/placements";
-import { createPrecedentStore } from "../plugin/server/precedent-store";
-import { resolveByPrecedent } from "../plugin/server/precedent-resolve";
+import { charterKeysOf, inCharter, placementEntryOf, placementOf, repoKeyOf } from "../plugin/server/placements";
 import { creationProjectOf } from "../plugin/server/role-instructions";
-import { projectWorkspacesOf } from "../plugin/client/work-model";
+import { projectWorkspacesOf } from "../plugin/client/mission-projects";
 import { dataFolder, removeDataFolders } from "./helpers/data-folder";
 import { makeDecision } from "./helpers/decisions";
 
 /**
  * Placements and the repo key (delivery line design §3.1, §3.2; ADR-035
  * decision 2): with no placement every reader is as before; with one (a
- * fixture here — WP-8.2 creates them), policy, memory, precedents and charter
- * resolve through its repo, and Settings never lists it as a project.
+ * fixture here — WP-8.2 creates them), memory, charter and links resolve
+ * through its repo, and Settings never lists it as a project. The autonomy
+ * policy and precedents that also resolved through it are retired (ADR-053
+ * decisions 1 and 3).
  * Temporary data folders only.
  */
 
@@ -113,51 +104,23 @@ describe("the record and the index (§3.2)", () => {
   });
 });
 
-describe("policy (§3.1)", () => {
-  it("aliases a placement to its repo's cells, challenger and boundary for enforcement; Settings never lists it", () => {
-    const home = dataFolder();
-    missionIn(home, [placement()]);
-    const autonomy = createAutonomyStore(home);
-    autonomy.set({ workspaceId: REPO, class: "dependency", mode: "delegate", confirmed: true }, NOW.toISOString());
-    autonomy.setChallenger({ workspaceId: REPO, enabled: true });
-    autonomy.setBoundary({ workspaceId: REPO, enabled: true, confirmed: true }, NOW.toISOString());
-
-    const effective = effectivePolicy(home);
-    expect(modeOf(effective, PLACE, "dependency")).toBe("delegate");
-    expect(challengerOf(effective, PLACE)).toBe(true);
-    expect(boundaryOf(effective, PLACE)).not.toBeNull();
-    expect(modeOf(effective, OTHER, "dependency")).toBe("owner");
-
-    // The stored policy and the Settings read name the repo only.
-    expect(Object.keys(currentPolicy(home).projects)).toEqual([REPO]);
-    const read = handleAutonomyPolicy({}, { home });
-    expect(Object.keys(read.policy.projects)).toEqual([REPO]);
-    expect(Object.keys(read.levels)).toEqual([REPO]);
+describe("projects and creation (§3.1)", () => {
+  it("Settings never lists a placement as a project; with no placement it lists every workspace", () => {
     expect(projectWorkspacesOf([{ id: REPO }, { id: PLACE }, { id: OTHER }], { homes: [], placements: { [PLACE]: REPO } }, false)?.map((entry) => entry.id)).toEqual([REPO, OTHER]);
-  });
-
-  it("is the stored policy with no placement", () => {
-    const home = dataFolder();
-    missionIn(home);
-    createAutonomyStore(home).set({ workspaceId: REPO, class: "dependency", mode: "delegate", confirmed: true }, NOW.toISOString());
-    expect(effectivePolicy(home)).toEqual(currentPolicy(home));
-    const policy = currentPolicy(home);
-    expect(policyWithPlacements(policy, {})).toEqual(policy);
     expect(projectWorkspacesOf([{ id: REPO }, { id: PLACE }], { homes: [] }, false)?.map((entry) => entry.id)).toEqual([REPO, PLACE]);
   });
 
-  it("gives a creation in a placement its repo key and the repo's boundary switch", async () => {
+  it("gives a creation in a placement its repo key (ADR-053 decision 4: no boundary switch)", async () => {
     const home = dataFolder();
     missionIn(home, [placement()]);
-    createAutonomyStore(home).setBoundary({ workspaceId: REPO, enabled: true, confirmed: true }, NOW.toISOString());
-    const lookup = { repoKeyOf: (id: string) => repoKeyOf(home, id), boundaryOn: (id: string) => boundaryOf(currentPolicy(home), id) !== null };
-    expect(await creationProjectOf(undefined, { ...lookup, workspaceId: PLACE })).toEqual({ workspaceId: PLACE, repoKey: REPO, boundary: "on" });
-    expect(await creationProjectOf(undefined, { ...lookup, workspaceId: OTHER })).toEqual({ workspaceId: OTHER, repoKey: OTHER, boundary: "off" });
-    expect(await creationProjectOf(undefined, lookup)).toEqual({ workspaceId: null, repoKey: null, boundary: "unknown" });
+    const lookup = { repoKeyOf: (id: string) => repoKeyOf(home, id) };
+    expect(await creationProjectOf(undefined, { ...lookup, workspaceId: PLACE })).toEqual({ workspaceId: PLACE, repoKey: REPO });
+    expect(await creationProjectOf(undefined, { ...lookup, workspaceId: OTHER })).toEqual({ workspaceId: OTHER, repoKey: OTHER });
+    expect(await creationProjectOf(undefined, lookup)).toEqual({ workspaceId: null, repoKey: null });
   });
 });
 
-describe("memory and precedents (§3.1)", () => {
+describe("memory (§3.1)", () => {
   it("reads and adds to the repo's memory from a placement", () => {
     const home = dataFolder();
     missionIn(home, [placement()]);
@@ -168,47 +131,13 @@ describe("memory and precedents (§3.1)", () => {
     expect(memory.active(PLACE)).toEqual(memory.active(REPO));
     expect(memory.active(OTHER)).toEqual([]);
   });
-
-  it("applies the repo's precedents to a placement's decision, answered where it is stored", () => {
-    const home = dataFolder();
-    missionIn(home, [placement()]);
-    const precedents = createPrecedentStore(home, { newId: () => "p-1" });
-    precedents.save({ scope: REPO, subject: "test-db", text: "SQLite", sourceDecisionId: null, expiresInDays: 30 }, NOW);
-    expect(precedents.active(NOW, PLACE).map((entry) => entry.subject)).toEqual(["test-db"]);
-    expect(precedents.active(NOW, OTHER)).toEqual([]);
-
-    const decision = makeDecision({
-      workspaceId: PLACE,
-      subject: "test-db",
-      class: "dependency",
-      options: [
-        { key: "a", label: "SQLite", recommended: true, effects: ["none"] },
-        { key: "b", label: "Postgres", recommended: false, effects: ["dependency-install"] },
-      ],
-    });
-    const opened = createDecisionStore(home).open(decision).decision;
-    const resolved = resolveByPrecedent(opened, { home, now: NOW, log: () => undefined });
-    expect(resolved.resolved).toBe(true);
-    expect(resolved.decision.workspaceId).toBe(PLACE);
-    expect(createDecisionStore(home).get(decision.id, PLACE)?.status).toBe("answered");
-
-    // Saved from a placement's decision the owner answered, for "its own project", a precedent holds in the repo.
-    const asked = makeDecision({ requestId: "req-20261021T090000Z", workspaceId: PLACE, subject: "port-choice", class: "dependency" });
-    const store = createDecisionStore(home);
-    store.open(asked);
-    const answered = store.transition(asked.id, (current) => answerDecision(current, { by: "owner", via: "inbox", optionKey: "c", class: "dependency", at: NOW.toISOString() }), PLACE);
-    expect(answered.status).toBe("updated");
-    expect(handlePrecedentsSave({ decisionId: asked.id, scope: PLACE }, { home, now: () => NOW }).precedent.scope).toBe(REPO);
-    expect(handlePrecedentsSave({ decisionId: asked.id, scope: PRECEDENT_SCOPE_ALL }, { home, now: () => NOW }).precedent.scope).toBe(PRECEDENT_SCOPE_ALL);
-  });
 });
 
-describe("who decides, and what a prepared change writes (§3.1)", () => {
-  it("decides a q: opened in a placement as for its repo: a delegated class goes to the Main", () => {
+describe("who decides (§3.1)", () => {
+  it("decides a q: opened in a placement by its mission's switch (ADR-053 decision 3), not its repo's cells", () => {
     const home = dataFolder();
     const mission = missionIn(home, [placement()]);
     createMissionRoster(home).add(mission.missionId, { requestId: "req-20261021T100000Z", workspaceId: PLACE, topic: "inside" });
-    createAutonomyStore(home).set({ workspaceId: REPO, class: "dependency", mode: "delegate", confirmed: true }, NOW.toISOString());
     const asked = makeDecision({
       requestId: "req-20261021T100000Z",
       workspaceId: PLACE,
@@ -218,38 +147,10 @@ describe("who decides, and what a prepared change writes (§3.1)", () => {
         { key: "b", label: "Postgres", recommended: false, effects: ["none"] },
       ],
     });
-    expect(deciderOf(asked, authorityFactsOf(home))).toMatchObject({ decider: "main", rule: "delegated-main" });
-    // Read under the stored policy alone, the placement would send it to the owner.
-    expect(deciderOf(asked, { ...authorityFactsOf(home), modeOf: (workspaceId, decisionClass) => modeOf(currentPolicy(home), workspaceId, decisionClass) })).toMatchObject({ decider: "owner" });
-  });
-
-  it("writes a prepared autonomy change answered on a placement's decision under the repo's cell", () => {
-    const home = dataFolder();
-    missionIn(home, [placement()]);
-    const decision = makeDecision({
-      id: "o:place-1",
-      workspaceId: PLACE,
-      askedBy: { role: "orchestrator", agentId: "agent-orchestrator" },
-      subject: "advice",
-      options: [{ key: "a", label: "Delegate dependencies", recommended: true, effects: ["none"], action: { kind: "autonomy.set", class: "dependency", mode: "delegate" } }],
-    });
-    const answered = answerDecision(decision, { by: "owner", via: "inbox", optionKey: "a", at: NOW.toISOString() });
-    if (!answered.ok) throw new Error(answered.message);
-    expect(applyPreparedChange(answered.decision, { home, now: NOW, log: () => undefined })).toMatchObject({ applied: true, wrote: true });
-    expect(Object.keys(currentPolicy(home).projects)).toEqual([REPO]);
-    expect(modeOf(currentPolicy(home), REPO, "dependency")).toBe("delegate");
-  });
-
-  it("suggests the repo's precedent on a placement's card: precedents.list names the repo key", () => {
-    const home = dataFolder();
-    missionIn(home, [placement()]);
-    createPrecedentStore(home).save({ scope: REPO, subject: "test-db", text: "SQLite", sourceDecisionId: null, expiresInDays: 30 }, NOW);
-    const listed = handlePrecedentsList({ workspaceId: PLACE }, { home, now: () => NOW });
-    expect(listed.repoKey).toBe(REPO);
-    expect(handlePrecedentsList({ workspaceId: REPO }, { home, now: () => NOW }).repoKey).toBeUndefined();
-    const decision = makeDecision({ workspaceId: PLACE, subject: "test-db" });
-    expect(precedentSuggestionView(decision, listed.precedents, DECISION_UI_IDLE, NOW)).toBeNull();
-    expect(precedentSuggestionView(decision, listed.precedents, DECISION_UI_IDLE, NOW, listed.repoKey)?.line).toContain("SQLite");
+    // No repo cell decides it any more: at technical, a dependency question is the owner's.
+    expect(deciderOf(asked, authorityFactsOf(home))).toMatchObject({ decider: "owner", rule: "owner" });
+    createMissionAutonomyStore(home).setSwitch(mission.missionId, "effects");
+    expect(deciderOf(asked, authorityFactsOf(home))).toMatchObject({ decider: "main", rule: "mission-switch" });
   });
 });
 
@@ -260,10 +161,9 @@ describe("charter membership and links (§3.1)", () => {
     expect(inCharter(home, mission, PLACE)).toBe(true);
     expect(inCharter(home, mission, REPO)).toBe(true);
     expect(inCharter(home, mission, "wks_far_place")).toBe(false);
-    const roster = createMissionRoster(home);
-    roster.add(mission.missionId, { requestId: "req-20261021T100000Z", workspaceId: PLACE, topic: "inside" });
-    roster.add(mission.missionId, { requestId: "req-20261021T100100Z", workspaceId: "wks_far_place", topic: "outside" });
-    expect(outsideCharterOf(home, mission).map((event) => [event.workspaceId, event.requestId])).toEqual([["wks_far", "req-20261021T100100Z"]]);
+    // The governor's mission.scope event is retired (ADR-053 decision 1); the repo of a placement outside is still its key.
+    expect(repoKeyOf(home, "wks_far_place")).toBe("wks_far");
+    expect(charterKeysOf(home, mission)).toEqual([REPO, OTHER]);
   });
 
   it("finds the mission of a placement exactly, so no legacy mission is made there", () => {

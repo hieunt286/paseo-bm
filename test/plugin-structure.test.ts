@@ -118,13 +118,16 @@ describe("payload layout", () => {
     "server/manager-instructions.ts",
     "server/worker-instructions.ts",
     "server/reviewer-instructions.ts",
-    "server/orchestrator-instructions.ts",
     "server/role-hook.ts",
     "client",
     "server",
     "roles",
   ])("ships %s", (relativePath) => {
     expect(exists(relativePath)).toBe(true);
+  });
+
+  it.each(["server/orchestrator-instructions.ts", "roles/orchestrator.md"])("no longer ships %s: the Orchestrator is retired (ADR-053 decision 1)", (relativePath) => {
+    expect(exists(relativePath)).toBe(false);
   });
 
   it("keeps the payload free of node_modules", () => {
@@ -178,17 +181,18 @@ describe("shared/contracts.ts", () => {
     "agents.list",
     "roles.describe",
     "traces.list",
-    "traces.get",
     "traces.delete",
     "traces.reassign",
-    "beads.stats",
     "beads.list",
     "beads.get",
     "beads.action",
     "traces.workspaces",
-    "links.why",
   ])("defines the %s RPC", (name) => {
     expect(source).toContain(`name: "${name}"`);
+  });
+
+  it("no longer defines links.why: the Why? chain is retired with the Orchestrator (ADR-053 decision 1)", () => {
+    expect(source).not.toContain(`name: "links.why"`);
   });
 });
 

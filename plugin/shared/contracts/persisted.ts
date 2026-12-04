@@ -18,19 +18,13 @@ import { z } from "zod";
  * The three roles with a fallback chain: the value of the `bm.role` label of a
  * Manager, a Worker or a Reviewer.
  *
- * Kept at three when `bm-orchestrator` came (orchestrator design §3.2): this
- * enum is also the schema of the fallback chain (`fallbackSettingsSchema`,
- * `roles.save-fallback`) and of `fallbackIncidentSchema`, which 0.4.1 reads
- * back from `role-fallback-state.json`. A place that lists every role uses
- * `setupRoleWithOrchestratorSchema`.
+ * Every role the plugin registers: the Orchestrator, the fourth, is retired
+ * (ADR-053 decision 1). This enum is also the schema of the fallback chain
+ * (`fallbackSettingsSchema`, `roles.save-fallback`) and of
+ * `fallbackIncidentSchema`, which 0.4.1 reads back from
+ * `role-fallback-state.json`.
  */
 export const bmRoleSchema = z.enum(["manager", "worker", "reviewer"]);
-
-/**
- * Every role the plugin registers: the three of `bmRoleSchema` and the
- * assessment role `orchestrator` (`bm-orchestrator`, orchestrator design §3.1).
- */
-export const setupRoleWithOrchestratorSchema = z.enum(["manager", "worker", "reviewer", "orchestrator"]);
 
 /** Identifier of a Paseo workspace, as returned by the Paseo SDK. */
 export const workspaceIdSchema = z.string().min(1);
@@ -39,14 +33,14 @@ export const workspaceIdSchema = z.string().min(1);
 export const agentIdSchema = z.string().min(1);
 
 /**
- * Role shown for a listed agent: one of the four roles, or `unknown` when the
+ * Role shown for a listed agent: one of the roles, or `unknown` when the
  * `bm.role` label is missing or holds another value (Technical Design §7.3).
+ * `orchestrator` stays readable: a stored record of an earlier build may hold
+ * it, though this build records none (ADR-053 decision 1).
  */
 export const agentRoleSchema = z.enum(["manager", "worker", "reviewer", "orchestrator", "unknown"]);
 
 export type BmRole = z.infer<typeof bmRoleSchema>;
-/** Any registered role, the Orchestrator included. */
-export type SetupRoleWithOrchestrator = z.infer<typeof setupRoleWithOrchestratorSchema>;
 
 // ---------------------------------------------------------------------------
 // The pieces a trace record is made of (Dashboard design §4.1).
@@ -302,7 +296,7 @@ export const traceRuntimeSchema = z.object({
   boundary: z.enum(["on", "off"]).optional(),
 });
 
-/** What started a turn (delivery line design §8.4): `turnTriggerOf`, `shared/eval-metrics/mains.ts`. */
+/** What started a turn (delivery line design §8.4): `turnTriggerOf`, `shared/turn-trigger.ts`. */
 export const turnTriggerSchema = z.enum(["owner", "report", "plugin", "agent"]);
 
 /** One line of `events-<YYYYMM>.jsonl`: everything one agent turn produced. */

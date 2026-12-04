@@ -1,12 +1,13 @@
 /**
  * The "Beads" pill above the composer of every paseo-bm agent's chat (owner
- * decision 2026-10-25): the way into the Beads tab on a phone.
+ * decision 2026-10-25): the way to a mission's beads on a phone.
  *
  * Paseo 0.12's mobile workspace header (`CompactWorkspaceHeader`) draws no
  * plugin header buttons, so the header "Beads" button
  * (`beads-header-button.ts`) shows only on desktop. A composer pill is drawn
  * on both, above the composer of the agent it belongs to, and opens the Beads
- * tab of that agent's workspace.
+ * Manager surface on the beads of the mission that owns that agent's
+ * workspace, or on the Missions list when none does (ADR-053 decision 8).
  *
  * A pill belongs to ONE agent, so one is added per live bm-* agent (a
  * provider `bm-…`, not archived) and removed when the agent goes or moves,
@@ -18,7 +19,9 @@
  * fake client.
  */
 import type { PluginButton, PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
-import { BEADS_TAB_PANEL_ID } from "./surface-view";
+import { BEADS_BUTTON_TITLE } from "./beads-header-button";
+import { LAUNCHER_SURFACE_ID } from "./launch-manager";
+import { openMissionOfWorkspace } from "./surface-view";
 
 /** One id for every agent's pill: Paseo keys a composer pill by id, workspace AND agent. */
 export const BEADS_COMPOSER_PILL_ID = "bm-beads-pill";
@@ -26,13 +29,13 @@ export const BEADS_COMPOSER_PILL_ID = "bm-beads-pill";
 /** How often the list of agents is read again. */
 export const BEADS_PILL_POLL_MS = 15_000;
 
-/** The pill itself: the Beads tab's icon and its name. */
-export function beadsComposerPill(openTab: () => void): PluginButton {
+/** The pill itself: the Beads icon and its name. */
+export function beadsComposerPill(open: () => void): PluginButton {
   return {
-    title: "Open the Beads tab: this workspace's requests, beads and agents",
+    title: BEADS_BUTTON_TITLE,
     label: "Beads",
     icon: "ListChecks",
-    behavior: { kind: "action", onPress: openTab },
+    behavior: { kind: "action", onPress: open },
   };
 }
 
@@ -67,7 +70,7 @@ export function planComposerPills(
 }
 
 /** The slice of the client the pills use; `addComposerPill` is absent before Paseo had pills. */
-type PillClient = Pick<PluginClientContext, "openPanel"> & {
+type PillClient = Pick<PluginClientContext, "openSurface"> & {
   addComposerPill?: PluginClientContext["addComposerPill"];
   paseo: {
     agents: {
@@ -77,8 +80,15 @@ type PillClient = Pick<PluginClientContext, "openPanel"> & {
   };
 };
 
-/** Starts the pills; returns the cleanup that stops following and removes them all. */
-export function registerBeadsComposerPills(client: PluginClientContext): () => void {
+/**
+ * Starts the pills; returns the cleanup that stops following and removes them
+ * all. `open` is what a pill does with its workspace: by default, the surface
+ * on that workspace's mission's beads.
+ */
+export function registerBeadsComposerPills(
+  client: PluginClientContext,
+  open: (workspaceId: string) => void = (workspaceId) => openMissionOfWorkspace(client, LAUNCHER_SURFACE_ID, workspaceId, "beads"),
+): () => void {
   const host = client as unknown as PillClient;
   if (typeof host.addComposerPill !== "function") return () => {};
   const shown = new Map<string, PluginButtonRegistration>();
@@ -94,7 +104,7 @@ export function registerBeadsComposerPills(client: PluginClientContext): () => v
       id: BEADS_COMPOSER_PILL_ID,
       workspaceId,
       agentId,
-      button: beadsComposerPill(() => host.openPanel(BEADS_TAB_PANEL_ID, { workspaceId })),
+      button: beadsComposerPill(() => open(workspaceId)),
     });
 
   const refresh = async () => {

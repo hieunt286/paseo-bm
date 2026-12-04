@@ -2,18 +2,21 @@
  * The Missions screen's model (missions design §10; the approved mockup
  * `docs/design/mockups/missions-screen.html`, artboards A–F): what the list
  * card, a mission's page, the New mission form and a project's memory show,
- * and the words of §10.3 — the mission classes, the level sentences, one
- * sentence per governor figure, the Main's state chip.
+ * and the words of §10.3 — the mission's switch (who answers Workers'
+ * questions, ADR-053 decision 3) and the Main's state chip.
  *
  * The data comes from `missions.list`, `mission.get` and `memory.list`
- * (`shared/contracts/missions.ts`); `missions.tsx` reads it and draws this.
+ * (`shared/contracts/missions.ts`) — a mission's requests with their phase
+ * and tier from `mission.get` —, and its repositories' beads from
+ * `beads.list` (ADR-053 decision 8). `missions.tsx` reads it and draws this.
  *
  * Pure: no React, no React Native, no `server/` import.
  */
-import type { MemoryListOutput, MissionFigure, MissionGetOutput, MissionLane, MissionLine, MissionPlacement, MissionRow, MissionSignal, MissionSummary, MissionWaiting, MissionsCreateInput } from "../shared/contracts";
-import { MISSION_CLASSES, DEFAULT_MISSION_LEVEL, type MissionClass, type MissionLevel } from "../shared/autonomy";
+import type { BeadRow, BeadStats, MemoryListOutput, MissionGetOutput, MissionLane, MissionLine, MissionPlacement, MissionRow, MissionSummary, MissionWaiting, MissionsCreateInput } from "../shared/contracts";
+import { ANSWER_SWITCHES, DEFAULT_ANSWER_SWITCH, type AnswerSwitch } from "../shared/autonomy";
 import { MISSION_CHANGE_CODE_PATTERN } from "../shared/mission-change";
-import { ago, clockText, localTimeText, ordinal, shortRequestOf, shortSpan } from "./format";
+import { sortBeads } from "./bead-row-model";
+import { clockText, localTimeText, ordinal, shortRequestOf, shortSpan } from "./format";
 import type { Badge, Tone } from "./tone";
 import type { ConfirmDialog } from "./ui-types";
 
@@ -24,51 +27,41 @@ export type NameOf = (workspaceId: string) => string | null;
 // The words (§10.3).
 // ---------------------------------------------------------------------------
 
-/** What each mission class lets the Main do, on the page's level card. */
-export const MISSION_CLASS_WORDS: Readonly<Record<MissionClass, string>> = {
-  proceed: "going on to the next step",
-  staffing: "creating Workers",
-  "scope-repo": "adding a repository",
-  "answer-technical": "Workers' technical questions your repos keep for you",
-  "answer-effects": "Workers' questions with effects your repos keep for you",
-  split: "splitting the mission",
+/** The switch's three positions as the page offers them (ADR-053 decision 3), in `ANSWER_SWITCHES` order. */
+export const ANSWER_SWITCH_LABELS: Readonly<Record<AnswerSwitch, string>> = {
+  owner: "You",
+  technical: "Main: technical",
+  effects: "Main: technical + effects",
 };
 
-/** The list card's short words. */
-export const MISSION_CLASS_SHORT: Readonly<Record<MissionClass, string>> = {
-  proceed: "proceed",
-  staffing: "staffing",
-  "scope-repo": "scope",
-  "answer-technical": "answers",
-  "answer-effects": "effects",
-  split: "split",
+/** What each position means, in one sentence under the switch. */
+export const ANSWER_SWITCH_SENTENCES: Readonly<Record<AnswerSwitch, string>> = {
+  owner: "You answer every Worker question.",
+  technical: "The Main answers scope inside the goal, preference and reversible-technical questions, with a choice that has no effect; you answer the rest.",
+  effects: "The Main also answers security, data, release, cost, dependency and environment questions, only with a choice that has no effect. Choices with effects stay yours.",
 };
 
-/** Both answer classes on the same side read as one phrase (the artboard's "Yours:"). */
-const BOTH_ANSWERS = "Workers' questions your repos keep for you";
-
-/** What the Main does by itself at each level. */
-export const MISSION_LEVEL_SENTENCES: Readonly<Record<MissionLevel, string>> = {
-  0: "The Main asks you before each step.",
-  1: "The Main goes on to next steps by itself.",
-  2: "The Main goes on to next steps and creates Workers by itself.",
-  3: "The Main goes on to next steps, creates Workers and decides Workers' technical questions by itself.",
-  4: "The Main goes on to next steps, creates Workers, decides Workers' technical questions, adds repositories, decides questions with effects and lets the governor split the mission.",
+/** The list card's short line: "Main answers technical". */
+export const ANSWER_SWITCH_SHORT: Readonly<Record<AnswerSwitch, string>> = {
+  owner: "You answer all",
+  technical: "Main answers technical",
+  effects: "Main answers technical + effects",
 };
 
-/** The form's line under the level: "Level 2: the Main goes on to next steps and creates Workers by itself." */
-export function levelSentenceOf(level: MissionLevel): string {
-  const sentence = MISSION_LEVEL_SENTENCES[level];
-  return `Level ${level}: ${sentence.charAt(0).toLowerCase()}${sentence.slice(1)}`;
+/** The switch's positions, in order, for the cells. */
+export const ANSWER_SWITCH_OPTIONS: readonly AnswerSwitch[] = ANSWER_SWITCHES;
+
+/** Whether choosing `answers` waits for an in-place confirmation: only `effects`. */
+export function answersNeedConfirmation(answers: AnswerSwitch): boolean {
+  return answers === "effects";
 }
 
-/** The in-place confirmation of level 3 or 4 (`levelNeedsConfirmation`, `shared/autonomy.ts`); `code` names the mission (null in the New mission form). */
-export function levelConfirmDialog(level: MissionLevel, code: string | null): ConfirmDialog {
-  const answers = level === 4 ? "its Workers' questions, those with effects included, and add repositories" : "its Workers' technical questions";
+/** The in-place confirmation of `effects`; `code` names the mission (null in the New mission form). */
+export function answersConfirmDialog(code: string | null): ConfirmDialog {
   return {
-    title: code === null ? `Use level ${level}?` : `Set ${code} to level ${level}?`,
-    body: `At level ${level} the Main decides ${answers} that your repos keep for you. What an answer lets a Worker do still passes each repo's action boundary. You can lower the level at any time.`,
-    confirmLabel: `Set level ${level}`,
+    title: code === null ? "Let the Main answer effect questions?" : `Let the Main of ${code} answer effect questions?`,
+    body: "The Main will also answer Workers' security, data, release, cost, dependency and environment questions, but only with a choice that has no effect. A choice with an effect, a push or a merge request stays yours. You can turn this down at any time.",
+    confirmLabel: "Let the Main answer",
     cancelLabel: "Cancel",
     defaultAction: "cancel",
   };
@@ -87,24 +80,6 @@ export function closeMissionDialog(code: string): ConfirmDialog {
   };
 }
 
-/** Class words joined with " · ", the two answer classes as one phrase when both are on the same side. */
-export function classWordsOf(classes: readonly MissionClass[]): string {
-  const both = classes.includes("answer-technical") && classes.includes("answer-effects");
-  const words: string[] = [];
-  for (const name of MISSION_CLASSES) {
-    if (!classes.includes(name)) continue;
-    if (both && name === "answer-effects") continue;
-    words.push(both && name === "answer-technical" ? BOTH_ANSWERS : MISSION_CLASS_WORDS[name]);
-  }
-  return words.join(" · ");
-}
-
-/** The list card's "level 2 · proceed, staffing". */
-export function levelLineOf(summary: Pick<MissionSummary, "level" | "delegated">): string {
-  if (summary.delegated.length === 0) return `level ${summary.level} · nothing delegated`;
-  return `level ${summary.level} · ${MISSION_CLASSES.filter((name) => summary.delegated.includes(name)).map((name) => MISSION_CLASS_SHORT[name]).join(", ")}`;
-}
-
 /** The Main's state chip (§10.2): its Paseo status in words and a square's tone. */
 export const MAIN_STATE_CHIPS: Readonly<Record<MissionSummary["main"]["state"], Badge>> = {
   idle: { text: "Main idle", tone: "success" },
@@ -113,230 +88,9 @@ export const MAIN_STATE_CHIPS: Readonly<Record<MissionSummary["main"]["state"], 
   none: { text: "No Main", tone: "muted" },
 };
 
-/** The governor's families as the page names them. */
-const FAMILY_LABELS: Readonly<Record<MissionSignal["family"], string>> = {
-  mess: "Mess",
-  overengineering: "Overengineering",
-  drift: "Drift",
-  stuck: "Stuck",
-  budget: "Budget",
-};
-const FAMILIES = ["mess", "overengineering", "drift", "stuck", "budget"] as const;
-
 /** `1 Worker`, `3 Workers`. */
 function count(value: number, one: string, many = `${one}s`): string {
   return `${value} ${value === 1 ? one : many}`;
-}
-
-// ---------------------------------------------------------------------------
-// Figures in words (§10.3): one sentence per `GOVERNOR_FIGURES` id.
-// ---------------------------------------------------------------------------
-
-/** What a figure's sentence reads from: its value, threshold and detail, and the repos' names. */
-interface FigureWords {
-  /** The list chip's words: "4 Workers on one area". */
-  short: (figure: MissionFigure, nameOf: NameOf) => string;
-  /** The page's sentence, without the threshold: "4 Workers wrote docs/01-prd.md today". */
-  long: (figure: MissionFigure, nameOf: NameOf) => string;
-}
-
-/** The part of a detail after `<id>: ` (the writers' and re-asks' details lead with a workspace or request id). */
-function afterKey(detail: string | null): string | null {
-  if (detail === null) return null;
-  const at = detail.indexOf(": ");
-  return at === -1 ? detail : detail.slice(at + 2);
-}
-
-/** A list of workspace ids by their names. */
-function namesOf(detail: string | null, nameOf: NameOf): string | null {
-  if (detail === null) return null;
-  return detail
-    .split(", ")
-    .map((id) => nameOf(id) ?? id)
-    .join(", ");
-}
-
-const of = (detail: string | null, lead = " of ") => (detail === null ? "" : `${lead}${detail}`);
-
-function budget(name: string): FigureWords {
-  return {
-    short: (figure) => `${name} budget at ${figure.value}%`,
-    long: (figure) => `${figure.value}% of the ${name} budget used${figure.detail === null ? "" : ` (${figure.detail})`}`,
-  };
-}
-
-/** Every figure id of `GOVERNOR_FIGURES` (`server/governor-figures.ts`), in its order, with its words. */
-export const FIGURE_WORDS: Readonly<Record<string, FigureWords>> = {
-  writersOnOneFile: {
-    short: (figure) => `${count(figure.value, "Worker")} on one area`,
-    long: (figure) => `${count(figure.value, "Worker")} wrote ${afterKey(figure.detail) ?? "one file"} today`,
-  },
-  workersInOneRepo: {
-    short: (figure, nameOf) => `${count(figure.value, "Worker")} in ${figure.detail === null ? "one repository" : (nameOf(figure.detail) ?? figure.detail)}`,
-    long: (figure, nameOf) => `${count(figure.value, "Worker")} at work in ${figure.detail === null ? "one repository" : (nameOf(figure.detail) ?? figure.detail)}`,
-  },
-  reAsks: {
-    short: (figure) => count(figure.value, "re-ask"),
-    long: (figure) => `${count(figure.value, "re-ask")} of one subject in a request${of(afterKey(figure.detail), ": ")}`,
-  },
-  dropped: {
-    short: (figure) => `${figure.value} dropped`,
-    long: (figure) => `${figure.value} ${figure.value === 1 ? "delivery or command" : "deliveries or commands"} dropped`,
-  },
-  uncommittedHours: {
-    short: () => "uncommitted work left",
-    long: (figure, nameOf) => `work left uncommitted${of(namesOf(figure.detail, nameOf), " in ")} for ${figure.value} h with no Worker`,
-  },
-  processDocsPerCriterion: {
-    short: (figure) => `${figure.value} documents per criterion`,
-    long: (figure) => `${figure.value} process documents per done criterion`,
-  },
-  beadsPerFinishedRequest: {
-    short: (figure) => `${figure.value} beads per request`,
-    long: (figure) => `${figure.value} beads per finished request`,
-  },
-  tierRaised: {
-    short: (figure) => count(figure.value, "tier raise"),
-    long: (figure) => `${count(figure.value, "request")} raised their tier after received`,
-  },
-  reviewCapReached: {
-    short: (figure) => `${count(figure.value, "review cap")} reached`,
-    long: (figure) => `${count(figure.value, "request")} reached their review cap`,
-  },
-  unconvergedBatches: {
-    short: (figure) => `${count(figure.value, "batch", "batches")} not converging`,
-    long: (figure) => `${count(figure.value, "review batch", "review batches")} stopped converging in 24 h`,
-  },
-  openApprovals: {
-    short: (figure) => `${count(figure.value, "approval")} waiting`,
-    long: (figure) => `${count(figure.value, "approval")} wait on you`,
-  },
-  mainTurnsSinceCriterion: {
-    short: (figure) => `${count(figure.value, "turn")} without progress`,
-    long: (figure) => `${count(figure.value, "Main turn")} since a done criterion moved`,
-  },
-  finishedSinceCriterion: {
-    short: (figure) => `${count(figure.value, "request")} without progress`,
-    long: (figure) => `${count(figure.value, "request")} finished since a done criterion moved`,
-  },
-  outsideCharter: {
-    short: (figure) => `${figure.value} outside the charter`,
-    long: (figure, nameOf) => `${figure.value} ${figure.value === 1 ? "request or link" : "requests or links"} outside the charter${of(namesOf(figure.detail, nameOf), ": ")}`,
-  },
-  behindIntegration: {
-    short: (figure) => `${count(figure.value, "commit")} behind`,
-    long: (figure, nameOf) => `the mission branch${of(namesOf(figure.detail, nameOf), " of ")} is ${count(figure.value, "commit")} behind its integration branch`,
-  },
-  stalled: {
-    short: (figure) => `${figure.value} stalled`,
-    long: (figure) => `${count(figure.value, "request")} stalled${of(figure.detail, ": ")}`,
-  },
-  unansweredLinks: {
-    short: (figure) => count(figure.value, "unanswered link"),
-    long: (figure) => `${count(figure.value, "link")} unanswered${of(figure.detail, ": ")}`,
-  },
-  oldCards: {
-    short: (figure) => `${count(figure.value, "old card")}`,
-    long: (figure) => `${count(figure.value, "card")} waiting on you for over a day${of(figure.detail, ": ")}`,
-  },
-  unpushedNoMr: {
-    short: () => "no merge request",
-    long: (figure, nameOf) => `the mission branch${of(namesOf(figure.detail, nameOf), " of ")} has had commits with no merge request for ${figure.value} h`,
-  },
-  ciRed: {
-    short: () => "CI red",
-    long: (figure, nameOf) => `CI red${of(namesOf(figure.detail, nameOf), " in ")} for ${figure.value} min`,
-  },
-  mrConflicting: {
-    short: (figure) => `${count(figure.value, "merge request")} conflicting`,
-    long: (figure, nameOf) => `${count(figure.value, "merge request")} cannot merge for conflicts${of(namesOf(figure.detail, nameOf), ": ")}`,
-  },
-  requestsBudget: budget("requests"),
-  workersBudget: budget("Workers"),
-  reviewCallsBudget: budget("review calls"),
-  daysBudget: budget("days"),
-};
-
-/** A figure the screen has no words for (a newer server's): its id and value. */
-const FALLBACK_WORDS: FigureWords = { short: (figure) => `${figure.id} ${figure.value}`, long: (figure) => `${figure.id} ${figure.value}` };
-
-/** The page's sentence of a figure: "4 Workers wrote docs/01-prd.md today (threshold 2)". */
-export function figureSentenceOf(figure: MissionFigure, nameOf: NameOf, threshold = true): string {
-  const words = (FIGURE_WORDS[figure.id] ?? FALLBACK_WORDS).long(figure, nameOf);
-  return threshold ? `${words} (threshold ${figure.threshold})` : words;
-}
-
-/** The list chip's words of a figure. */
-function figureShortOf(figure: MissionFigure, nameOf: NameOf): string {
-  return (FIGURE_WORDS[figure.id] ?? FALLBACK_WORDS).short(figure, nameOf);
-}
-
-/** The governor's last action in words, as the page says it. */
-const ACTION_WORDS: Readonly<Record<string, string>> = {
-  record: "recorded",
-  nudge: "Main nudged",
-  "nudge-failed": "nudge not delivered",
-  "replan-due": "re-plan due",
-  replan: "Main asked to re-plan",
-  arbitrate: "arbitrated",
-};
-
-/** "Main nudged 12 min ago" (page), "nudged 12 min ago" (list), "Main nudged" (phone, `withAge` false); null for none. */
-function actionOf(signal: MissionSignal, now: Date, form: "page" | "list" | "phone"): string | null {
-  const word = signal.lastAction === null ? undefined : ACTION_WORDS[signal.lastAction.kind];
-  if (word === undefined || signal.lastAction === null) return null;
-  if (form === "phone") return word;
-  const said = `${form === "list" ? word.replace(/^Main /, "") : word} ${ago(signal.lastAction.at, now)}`;
-  if (form === "list" || signal.replanDueAt === null) return said;
-  const due = Date.parse(signal.replanDueAt) - now.getTime();
-  if (Number.isNaN(due)) return said;
-  return `${said}, re-plan due ${due <= 0 ? "now" : `in ${shortSpan(due)}`}`;
-}
-
-/** The tone of a family at a step: escalated or stopping (4) is danger, else warning. */
-function signalTone(signal: MissionSignal): Tone {
-  return signal.step >= 4 ? "danger" : "warning";
-}
-
-/** The list card's governor chip: "Governor: 4 Workers on one area — nudged 12 min ago". */
-function signalChipOf(signal: MissionSignal, now: Date, nameOf: NameOf): Badge {
-  const first = signal.crossed[0];
-  const what = first === undefined ? FAMILY_LABELS[signal.family].toLowerCase() : figureShortOf(first, nameOf);
-  const action = actionOf(signal, now, "list");
-  return { text: `Governor: ${what}${action === null ? "" : ` — ${action}`}`, tone: signalTone(signal) };
-}
-
-/** One line of the page's Governor: the family, its first crossed figure, and what the governor did. */
-export interface GovernorLine {
-  label: string;
-  text: string;
-  tone: Tone;
-}
-
-/** The page's governor lines (step ≥ 1), then the quiet families as one line (§10.2). */
-export function governorLinesOf(
-  governor: readonly MissionSignal[],
-  now: Date,
-  nameOf: NameOf,
-  compact = false,
-): { lines: GovernorLine[]; quiet: GovernorLine | null } {
-  const active = FAMILIES.map((family) => governor.find((signal) => signal.family === family && signal.step >= 1)).filter((signal) => signal !== undefined);
-  const lines = active.map((signal) => {
-    const first = signal.crossed[0];
-    const sentence = first === undefined ? "signalled" : figureSentenceOf(first, nameOf, !compact);
-    const action = actionOf(signal, now, compact ? "phone" : "page");
-    return { label: `${FAMILY_LABELS[signal.family]}:`, text: action === null ? sentence : `${sentence} — ${action}`, tone: signalTone(signal) };
-  });
-  const quietFamilies = FAMILIES.filter((family) => !active.some((signal) => signal.family === family));
-  const quiet =
-    quietFamilies.length === 0
-      ? null
-      : {
-          label: `${quietFamilies.map((family, index) => (index === 0 ? FAMILY_LABELS[family] : FAMILY_LABELS[family].toLowerCase())).join(", ")}:`,
-          text: "within the charter",
-          tone: "success" as const,
-        };
-  return { lines, quiet };
 }
 
 // ---------------------------------------------------------------------------
@@ -349,20 +103,21 @@ export interface MissionCardView {
   name: string;
   open: boolean;
   main: Badge;
-  level: string;
+  /** Who answers Workers' questions, short: "Main answers technical". */
+  answers: string;
   repos: string[];
   /** "3 live Workers · 7 requests". */
   counts: string;
   /** Met criteria of those not dropped, 0..1. */
   progress: number;
   criteria: string;
-  /** "2 questions for you", one governor chip per family at step ≥ 1. */
+  /** "2 questions for you". */
   attention: Badge[];
-  /** "No questions · no signals" when there is nothing to attend; else null. */
+  /** "No questions" when there is nothing to attend; else null. */
   quiet: string | null;
   /** A closed card's one line: "closed 2026-10-08 · xspace-ai-assistant". */
   closedLine: string | null;
-  /** The phone's lines: "2 repositories · 3 live Workers · Main idle", then "Done 5 of 11 · 2 questions · 1 signal". */
+  /** The phone's lines: "2 repositories · 3 live Workers · Main idle", then "Done 5 of 11 · 2 questions". */
   phoneLine: string;
   phoneParts: Badge[];
 }
@@ -370,41 +125,35 @@ export interface MissionCardView {
 const dateOf = (at: string | null) => (at === null ? "—" : at.slice(0, 10));
 
 /** A list card's view of one mission. */
-export function missionCardOf(summary: MissionSummary, now: Date, nameOf: NameOf = () => null): MissionCardView {
+export function missionCardOf(summary: MissionSummary): MissionCardView {
   const names = summary.repos.map((repo) => repo.name);
-  const lookup: NameOf = (id) => summary.repos.find((repo) => repo.workspaceId === id)?.name ?? nameOf(id);
   const { met, total } = summary.criteria;
-  const attention: Badge[] = [
-    ...(summary.questions > 0 ? [{ text: `${count(summary.questions, "question")} for you`, tone: "warning" as const }] : []),
-    ...summary.signals.filter((signal) => signal.step >= 1).map((signal) => signalChipOf(signal, now, lookup)),
-  ];
-  const signals = summary.signals.filter((signal) => signal.step >= 1).length;
+  const attention: Badge[] = summary.questions > 0 ? [{ text: `${count(summary.questions, "question")} for you`, tone: "warning" }] : [];
   return {
     missionId: summary.missionId,
     code: summary.code,
     name: summary.name,
     open: summary.state === "open",
     main: MAIN_STATE_CHIPS[summary.main.state],
-    level: levelLineOf(summary),
+    answers: ANSWER_SWITCH_SHORT[summary.answers],
     repos: names,
     counts: `${count(summary.liveWorkers, "live Worker")} · ${count(summary.requests, "request")}`,
     progress: total === 0 ? 0 : Math.min(1, met / total),
     criteria: `Done criteria ${met} of ${total}`,
     attention,
-    quiet: attention.length === 0 ? "No questions · no signals" : null,
+    quiet: attention.length === 0 ? "No questions" : null,
     closedLine: summary.state === "closed" ? [`closed ${dateOf(summary.closedAt)}`, ...(names.length === 0 ? [] : [names.join(", ")])].join(" · ") : null,
     phoneLine: `${count(names.length, "repository", "repositories")} · ${count(summary.liveWorkers, "live Worker")} · ${MAIN_STATE_CHIPS[summary.main.state].text}`,
     phoneParts: [
       { text: `Done ${met} of ${total}`, tone: "plain" },
       ...(summary.questions > 0 ? [{ text: count(summary.questions, "question"), tone: "warning" as const }] : []),
-      ...(signals > 0 ? [{ text: count(signals, "signal"), tone: "warning" as const }] : []),
     ],
   };
 }
 
 /** The list: open missions, then closed ones, in the server's order (§10.4). */
-export function missionListOf(missions: readonly MissionSummary[], now: Date, nameOf?: NameOf): { open: MissionCardView[]; closed: MissionCardView[] } {
-  const cards = missions.map((summary) => missionCardOf(summary, now, nameOf));
+export function missionListOf(missions: readonly MissionSummary[]): { open: MissionCardView[]; closed: MissionCardView[] } {
+  const cards = missions.map((summary) => missionCardOf(summary));
   return { open: cards.filter((card) => card.open), closed: cards.filter((card) => !card.open) };
 }
 
@@ -429,7 +178,8 @@ export interface CriterionView {
   status: "open" | "met" | "dropped";
 }
 
-export interface WorkerRowView {
+/** One row of the Requests card (ADR-053 decision 8): a request of the mission, newest first. */
+export interface RequestRowView {
   requestId: string;
   repo: string;
   /** "req-…042844Z". */
@@ -438,10 +188,13 @@ export interface WorkerRowView {
   /** The Worker's first 7; null when the request has none. */
   worker: string | null;
   workerId: string | null;
+  /** "working", "blocked · Q1 for you", "finished", "stopped", in its tone. */
   phase: Badge;
-  /** "↔ ai-assistant · 3", or "—". */
-  links: string;
-  /** Still at work (not finished, not stopped): the phone lists only these. */
+  /** "Small", "Medium" or "Large", as `mission.get` reads it from the request registry; "—" until a report sized it. */
+  tier: string;
+  /** When it started, from its id: "09:41" today, "yesterday 18:02", "Thu 8 Oct 14:20"; "—" when the id does not say. */
+  time: string;
+  /** Still at work (not finished, not stopped). */
   active: boolean;
 }
 
@@ -462,17 +215,10 @@ export interface MissionPageView {
     nonGoals: string | null;
     criteria: CriterionView[];
   };
-  level: {
-    level: MissionLevel;
-    decides: string;
-    yours: string;
-    sentence: string;
-  };
-  governor: { lines: GovernorLine[]; quiet: GovernorLine | null };
-  phoneGovernor: GovernorLine[];
-  rows: WorkerRowView[];
-  /** The phone's "+ 1 finished" under its active rows; null when there is none. */
-  restLine: string | null;
+  /** The mission's switch (ADR-053 decision 3) and what it means. */
+  answers: { value: AnswerSwitch; sentence: string };
+  /** The Requests card (ADR-053 decision 8): every request of the mission, newest first. */
+  requests: RequestRowView[];
   contracts: Array<{ id: string; title: string; parties: string; version: string }>;
   journal: Array<{ time: string; text: string }>;
   plan: { text: string; meta: string };
@@ -680,9 +426,22 @@ export const JOURNAL_PHONE = 20;
 
 const PHASE_TONES: Readonly<Record<MissionRow["phase"], Tone>> = { working: "info", finished: "success", stopped: "muted", blocked: "warning" };
 
-/** One row of "Workers by repository". */
-function workerRowOf(row: MissionRow): WorkerRowView {
+/** How many requests the Requests card shows before "+ N more"; the rest on demand. */
+export const REQUESTS_SHOWN = 8;
+
+/** A request id's own time (`req-YYYYMMDDTHHMMSSZ`, minted when the request was made); null for another shape. */
+export function requestTimeOf(requestId: string): Date | null {
+  const match = /^req-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(requestId);
+  if (match === null) return null;
+  const [year, month, day, hours, minutes, seconds] = match.slice(1).map(Number) as [number, number, number, number, number, number];
+  const at = new Date(Date.UTC(year, month - 1, day, hours, minutes, seconds));
+  return Number.isNaN(at.getTime()) ? null : at;
+}
+
+/** One row of the Requests card. */
+function requestRowOf(row: MissionRow, now: Date): RequestRowView {
   const questions = row.ownerQuestions.length === 0 ? "" : ` · ${row.ownerQuestions.join(", ")} for you`;
+  const started = requestTimeOf(row.requestId);
   return {
     requestId: row.requestId,
     repo: row.repo.name,
@@ -691,16 +450,102 @@ function workerRowOf(row: MissionRow): WorkerRowView {
     worker: row.workerId === null ? null : row.workerId.slice(0, 7),
     workerId: row.workerId,
     phase: { text: `${row.phase}${questions}`, tone: PHASE_TONES[row.phase] },
-    links: row.links.length === 0 ? "—" : row.links.map((link) => `↔ ${link.repo.name} · ${link.messages}`).join(", "),
+    tier: row.tier ?? "—",
+    time: started === null ? "—" : localTimeText(started, now) || "—",
     active: row.phase === "working" || row.phase === "blocked",
   };
 }
 
-/** Why a Main changed, in words (mission runtime design §7). */
+/** The Requests card's rows: newest first, by the time in each id (ids of one shape sort as their times do). Pure. */
+export function requestRowsOf(rows: readonly MissionRow[], now: Date): RequestRowView[] {
+  return [...rows].sort((a, b) => b.requestId.localeCompare(a.requestId)).map((row) => requestRowOf(row, now));
+}
+
+// ---------------------------------------------------------------------------
+// Beads by repository (ADR-053 decision 8).
+// ---------------------------------------------------------------------------
+
+/** How many ready beads a repository shows before "+ N more ready". */
+export const READY_SHOWN = 5;
+
+/** One repository of the Beads card. */
+export interface RepoBeadsView {
+  /** The repository (the charter's workspace). */
+  repo: string;
+  name: string;
+  /** "3 open · 1 in progress · 12 closed"; null when there is nothing to count. */
+  counts: string | null;
+  /** "Ready · 2", "Nothing ready"; null when there is nothing to count. */
+  readyLabel: string | null;
+  /** The ready beads, most urgent first: id and title. */
+  ready: Array<{ id: string; title: string }>;
+  /** "+ 4 more ready"; null when every ready bead shows. */
+  more: string | null;
+  /** What stands in place of the counts: reading, no store, or the error; null with counts. */
+  note: Badge | null;
+}
+
+/** One repository to read the beads of: its name, and the workspace whose bead store is the mission's. */
+export interface BeadsSource {
+  repo: string;
+  name: string;
+  workspaceId: string;
+}
+
+/**
+ * Where each repository's beads are read (ADR-053 decision 8): a repo the
+ * mission has a worktree of is read in lane 1, the mission branch's own
+ * placement (delivery line design §19.1), whose bead store the mission's
+ * Workers write; any other repo in its own workspace. Pure.
+ */
+export function beadsSourcesOf(repos: MissionSummary["repos"]): BeadsSource[] {
+  return repos.map((repo) => ({
+    repo: repo.workspaceId,
+    name: repo.name,
+    workspaceId: repo.placement?.lanes?.find((lane) => lane.lane === 1)?.workspaceId ?? repo.workspaceId,
+  }));
+}
+
+/** One read of `beads.list`: its answer, or why there is none yet. */
+export interface BeadsRead {
+  data: { beads: readonly BeadRow[]; stats: BeadStats } | undefined;
+  /** The failure, in words; null when the read did not fail. */
+  error: string | null;
+}
+
+/** A repository's beads: open, in progress and closed, and the ready ones, most urgent first. Pure. */
+export function repoBeadsOf(source: Pick<BeadsSource, "repo" | "name">, read: BeadsRead): RepoBeadsView {
+  const empty = { repo: source.repo, name: source.name, counts: null, readyLabel: null, ready: [], more: null };
+  if (read.data === undefined) {
+    return { ...empty, note: read.error === null ? { text: "Reading…", tone: "muted" } : { text: `Could not read the beads: ${read.error}`, tone: "danger" } };
+  }
+  const { stats } = read.data;
+  if (!stats.present) return { ...empty, note: { text: "No beads in this repository.", tone: "muted" } };
+  if (stats.total === 0) return { ...empty, note: { text: "No beads yet.", tone: "muted" } };
+  const ready = sortBeads(read.data.beads.filter((bead) => bead.ready && bead.status !== "closed"), "priority");
+  const shown = ready.slice(0, READY_SHOWN);
+  return {
+    repo: source.repo,
+    name: source.name,
+    counts: `${stats.open} open · ${stats.inProgress} in progress · ${stats.closed} closed`,
+    readyLabel: ready.length === 0 ? "Nothing ready" : `Ready · ${ready.length}`,
+    ready: shown.map((bead) => ({ id: bead.id, title: bead.title ?? "" })),
+    more: ready.length > shown.length ? `+ ${ready.length - shown.length} more ready` : null,
+    note: null,
+  };
+}
+
+/**
+ * Why a Main changed, in words (mission runtime design §7). A `handoff` is an
+ * outdated Main handed over when idle (`main-upgrade.ts`, delivery line design
+ * §19.12); an entry an older build stored may be a Main handed over for its
+ * full context instead (ADR-053 decision 6 retired that), and the record does
+ * not say which, so the words name both.
+ */
 const MAIN_REASON_WORDS: Readonly<Record<string, string>> = {
   created: "created with the mission",
   replaced: "replaced",
-  handoff: "handoff — its context was full; this Main carries on",
+  handoff: "handed over — outdated instructions, or a full context in an older build; this Main carries on",
   fallback: "fallback — its provider plan stopped it",
   owner: "you asked",
 };
@@ -815,7 +660,7 @@ export function inFlightOf(state: MissionState | undefined, now: Date, lanes: La
     const yours = question.decider === "owner" || question.recommend;
     const who: Badge = yours
       ? { text: "you decide", tone: "warning" }
-      : { text: question.decider === "main" ? "the Main decides" : question.decider === "orchestrator" ? "the Orchestrator decides" : "paseo-bm", tone: "muted" };
+      : { text: question.decider === "main" ? "the Main decides" : "paseo-bm", tone: "muted" };
     const recommended = question.recommended === null ? [] : [`recommended: ${question.recommended}`];
     return {
       id: question.id,
@@ -1099,18 +944,9 @@ export function revokeLocalMergeDialog(code: string, row: Pick<RepoRowView, "nam
 }
 
 /** A mission's page from `mission.get`. */
-export function missionPageOf(page: MissionGetOutput, now: Date, nameOf: NameOf = () => null): MissionPageView {
+export function missionPageOf(page: MissionGetOutput, now: Date): MissionPageView {
   const { summary, charter } = page;
-  const lookup: NameOf = (id) => summary.repos.find((repo) => repo.workspaceId === id)?.name ?? nameOf(id);
-  // `mission.get` checks the level is 0–4 (`shared/contracts/missions.ts`).
-  const level = summary.level as MissionLevel;
-  const { delegated } = summary;
-  const yours = MISSION_CLASSES.filter((name) => !summary.delegated.includes(name));
   const workersBudget = charter.budget?.workers ?? null;
-  const rows = page.rows.map(workerRowOf);
-  const finished = rows.filter((row) => row.phase.tone === "success").length;
-  const stopped = rows.filter((row) => !row.active && row.phase.tone !== "success").length;
-  const rest = [...(finished > 0 ? [`${finished} finished`] : []), ...(stopped > 0 ? [`${stopped} stopped`] : [])];
   // Delivery line design §19.8: In flight names each request's lane and lists what waits.
   const inFlight = inFlightOf(page.inFlight, now, laneIndexOf(summary), page.waiting, page.line);
   return {
@@ -1136,19 +972,8 @@ export function missionPageOf(page: MissionGetOutput, now: Date, nameOf: NameOf 
         status: criterion.status,
       })),
     },
-    level: {
-      level,
-      decides: delegated.length === 0 ? "nothing on its own" : classWordsOf(delegated),
-      yours: yours.length === 0 ? "nothing — every class is the Main's" : classWordsOf(yours),
-      sentence: MISSION_LEVEL_SENTENCES[level],
-    },
-    governor: governorLinesOf(page.governor, now, lookup),
-    phoneGovernor: (() => {
-      const phone = governorLinesOf(page.governor, now, lookup, true);
-      return phone.lines.length > 0 ? phone.lines : phone.quiet === null ? [] : [phone.quiet];
-    })(),
-    rows,
-    restLine: rest.length === 0 ? null : `+ ${rest.join(" · ")}`,
+    answers: { value: summary.answers, sentence: ANSWER_SWITCH_SENTENCES[summary.answers] },
+    requests: requestRowsOf(page.rows, now),
     contracts: page.contracts.map((contract) => ({
       id: contract.id,
       title: `${contract.id} ${contract.title}`,
@@ -1190,10 +1015,19 @@ export interface MissionDraft {
   code: string;
   goal: string;
   repos: string[];
-  level: MissionLevel;
+  /**
+   * Who answers Workers' questions (ADR-053 decision 3), as the owner chose it in the form; null until they choose:
+   * the mission then starts where new missions start (`missions.list`'s `newMissionAnswers`, `draftAnswersOf`).
+   */
+  answers: AnswerSwitch | null;
 }
 
-export const EMPTY_MISSION_DRAFT: MissionDraft = { name: "", code: "", goal: "", repos: [], level: DEFAULT_MISSION_LEVEL };
+export const EMPTY_MISSION_DRAFT: MissionDraft = { name: "", code: "", goal: "", repos: [], answers: null };
+
+/** The switch the form shows: the owner's choice, else where new missions start (`technical` from a server that does not say). */
+export function draftAnswersOf(draft: Pick<MissionDraft, "answers">, start: AnswerSwitch | null | undefined): AnswerSwitch {
+  return draft.answers ?? start ?? DEFAULT_ANSWER_SWITCH;
+}
 
 export const MAX_MISSION_NAME = 80;
 export const MAX_MISSION_GOAL = 4_000;
@@ -1221,10 +1055,11 @@ export function missionDraftErrors(draft: MissionDraft): string[] {
   ];
 }
 
-/** `missions.create`'s input from a valid draft. */
+/** `missions.create`'s input from a valid draft: the switch only when the owner chose it, confirmed for `effects` (the form asked). */
 export function createInputOf(draft: MissionDraft): MissionsCreateInput {
   const goal = draft.goal.trim();
-  return { name: draft.name.trim(), code: draft.code, repos: [...draft.repos], ...(goal === "" ? {} : { goal }) };
+  const answers = draft.answers === null ? {} : { answers: draft.answers, ...(answersNeedConfirmation(draft.answers) ? { confirmed: true } : {}) };
+  return { name: draft.name.trim(), code: draft.code, repos: [...draft.repos], ...(goal === "" ? {} : { goal }), ...answers };
 }
 
 /** A project toggled in the draft (its row's checkbox). */

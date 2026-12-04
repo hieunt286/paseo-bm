@@ -1,24 +1,22 @@
 /**
- * `bm_repo` (Orchestrator design §6B.4; code review 2026-09-30 §4): the
- * Orchestrator's one look at a project's repository. It runs a fixed
+ * The reader behind `bm_repo` (Orchestrator design §6B.4; code review
+ * 2026-09-30 §4): one look at a project's repository. It runs a fixed
  * read-only `git` command (`execFile`, no shell) in the project's folder or a
  * folder inside it, or reads one file there. Nothing here writes to a
  * repository, fetches, pushes or runs a hook, and no file whose name marks it
  * as a secret is read: credentials are untouchable (AGENTS.md).
  *
- * The Main's `bm_repo` (missions design §4) is the same reader (`repoIn`),
+ * The Main's `bm_repo` (missions design §4) is this reader (`repoIn`),
  * limited to its mission's charter repos (`memory-tools.ts`), plus `read`: a
  * window of lines of one file.
  */
 import { execFile } from "node:child_process";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-import { cutText } from "./request-render";
+import { cutText } from "../shared/text";
 import { redactText } from "./collector";
-import { directoryIn, listedWorkspaces } from "./paseo-directory";
-import { refuse, requireProject, type ServerToolResult, type ToolContext } from "./orchestrator-tool-context";
 import { firstLine } from "./request-trace";
-import { readWorkspaceMeta } from "./trace-store";
+import { refuse, type ServerToolResult } from "./tool-kit";
 import type { MainRepoAction } from "../shared/bm-tools";
 import { errorText } from "./rpc-kit";
 
@@ -112,24 +110,6 @@ function gitFailure(error: unknown, command: string, env: NodeJS.ProcessEnv): st
   if (failure.killed === true || typeof failure.signal === "string") return `git ${command} took longer than ${REPO_TIMEOUT_MS / 1000} seconds`;
   const said = firstLine(typeof failure.stderr === "string" ? failure.stderr : "", env) ?? firstLine(errorText(error), env) ?? "no reason given";
   return `git ${command} failed: ${said}`;
-}
-
-/**
- * `bm_repo` (design §6B.4): one fixed read-only git command in the project's
- * folder — or a folder inside it, `path` — or one file read. The folder is the
- * one Paseo lists for the workspace (else the one the trace store last saw);
- * `path` and `file` are resolved through symlinks and refused when they leave
- * it or reach into `.git`. A file whose name marks it as a secret (`.env`, a
- * key, a credential store) is never read, nor a working-tree file git
- * ignores. Output is redacted and capped at 20,000 characters; a file or
- * output above 200 KB is refused. Nothing is written: `status` runs with
- * `GIT_OPTIONAL_LOCKS=0`, and no command fetches, pushes or runs a hook.
- */
-export async function bmRepo(input: RepoInput, context: ToolContext, deps: RepoToolDeps): Promise<ServerToolResult> {
-  await requireProject(input.workspaceId, context);
-  const listed = await listedWorkspaces(context.paseo);
-  const directory = directoryIn(listed, input.workspaceId) ?? readWorkspaceMeta(context.location, input.workspaceId)?.lastKnownDirectory ?? null;
-  return repoIn(input, directory, context.env, deps);
 }
 
 /**

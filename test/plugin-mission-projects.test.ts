@@ -12,8 +12,7 @@ import {
   type ListedWorkspaceEntry,
   type MissionProject,
 } from "../plugin/client/mission-projects";
-import { listedWorkspaces, titleIn, type DashboardPaseo } from "../plugin/server/paseo-directory";
-import { workspaceLabelOf } from "../plugin/server/orchestrator-state";
+import { listedWorkspaces, titleIn, workspaceLabelOf, type DashboardPaseo } from "../plugin/server/paseo-directory";
 
 /**
  * The projects a mission chooses from (mockup `mission-projects.html`,
@@ -88,7 +87,7 @@ describe("missionProjectsOf: one row per Paseo project", () => {
       // The Mission-List project: its root (a home) and a mission's own workspace in it, not a home by id here.
       entry({ id: "ws-mission-list", projectId: "p-ml", projectRootPath: `${DATA}/missions/Mission-List` }),
       entry({ id: "ws-mission-aix", projectId: "p-ml", projectRootPath: `${DATA}/missions/Mission-List`, workspaceKind: "directory", workspaceDirectory: `${DATA}/missions/Mission-List/mis-1` }),
-      // The earlier shared home and the Orchestrator's home, known by their folders alone.
+      // The earlier shared home and the retired Orchestrator's home, known by their folders alone.
       entry({ id: "ws-old-home", projectId: "p-old", projectRootPath: `${DATA}/missions/home` }),
       entry({ id: "ws-orch", projectId: "p-orch", projectRootPath: `${DATA}/orchestrator/home` }),
       // A home whose project root is elsewhere: every workspace of a project rooted at the home's folder goes too.

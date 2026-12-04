@@ -9,7 +9,7 @@
  * anywhere below the data folder is refused (`E_TRACE_STORE_UNWRITABLE`, as a
  * failed write).
  *
- * **No lock, on purpose, as in `orchestrator-store.ts`:** every operation here
+ * **No lock, on purpose:** every operation here
  * is synchronous and the plugin server is one thread, so a read-modify-write
  * of one workspace's file cannot interleave with another. Keep it that way —
  * an `await` inside a mutation would need `withWorkspaceLock`.

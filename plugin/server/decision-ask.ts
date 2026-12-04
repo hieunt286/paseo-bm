@@ -3,22 +3,21 @@
  * decision a question from its card; the asker replies; the decision stays
  * open. The thread lives beside the decision (`decision-thread-store.ts`).
  *
- * - **`decisions.ask { id, text }`** — only for an unsettled `q:` or `o:`
- *   decision (`askableKindOf`): a held request's Worker is mid-call, a
- *   fallback incident and an override have no agent to ask. The owner's text
+ * - **`decisions.ask { id, text }`** — only for an unsettled `q:` decision
+ *   (`askableKindOf`): a held request's Worker is mid-call, a fallback
+ *   incident and an override have no agent to ask, and the retired
+ *   Orchestrator's `o:` decisions are withdrawn (ADR-053 decision 1). The owner's text
  *   is masked and appended to the thread, then delivered as a `BM-ASK` notice
  *   (`askNoticeOf`) through the notice queue — never into a running turn (the
  *   queue's K10 rule: a `send()` replaces a running turn, ADR-024) — with the
  *   kind `ask:<decisionId>`, so a newer ask replaces one still queued.
  * - **Who is asked.** A Worker question goes to the Worker that asked
  *   (`askedBy.agentId`), else to the request's sole live Worker, found as the
- *   answers' delivery finds it (`soleWorkerOfRequest`). An Orchestrator
- *   decision goes to the Orchestrator open now (`findOrchestratorAgent`), as
- *   its answer does. None found: the question stays in the thread, `failed`.
+ *   answers' delivery finds it (`soleWorkerOfRequest`). None found: the
+ *   question stays in the thread, `failed`.
  * - **`decisions.thread { id }`** reads the thread.
  * - **`bm_reply { decisionId, text }`** — the Worker's face (`q:` only, at
- *   `/mcp/worker`, `createWorkerTools`) and the Orchestrator's (`o:` only, in
- *   `orchestrator-tools.ts`). The Worker's path does not say which agent
+ *   `/mcp/worker`, `createWorkerTools`). The Worker's path does not say which agent
  *   calls, so a reply is accepted only while the decision is unsettled and
  *   its thread's last entry is the owner's: one reply per ask. It answers
  *   nothing.
@@ -27,8 +26,7 @@
  *   reply in its own chat. At a recorded Worker turn end
  *   (`createReplyFallback`), a message of the Worker's own (`received`) whose
  *   first line is `BM-REPLY <decisionId>` is appended the same way, by the
- *   same rule, and only from the agent the ask went to. The Orchestrator's
- *   turns are not recorded, so it replies with its tool only.
+ *   same rule, and only from the agent the ask went to.
  *
  * Nothing here throws into a turn end; the RPCs answer coded errors.
  */
@@ -53,9 +51,8 @@ import { createDecisionStore } from "./decision-store";
 import { createDecisionThreadStore } from "./decision-thread-store";
 import type { ServerToolAnswer, ServerTools } from "./decision-tools";
 import { noticeQueue, type NoticeOutcome, type NoticePaseo, type NoticeQueue } from "./notice-queue";
-import { findOrchestratorAgent, type OrchestratorAgentPaseo } from "./orchestrator-agent";
 import type { DashboardPaseo } from "./paseo-directory";
-import { cutText } from "./request-render";
+import { cutText } from "../shared/text";
 import { READ_FAILED, coded, errorText, logOf, requireDataHome, type RpcHomeDeps, type RpcLogDeps } from "./rpc-kit";
 import { fixThese } from "./tool-kit";
 
@@ -98,8 +95,6 @@ export interface DecisionAskDeps extends RpcHomeDeps, RpcLogDeps {
   queue?: Pick<NoticeQueue, "enqueue">;
   /** The request's sole live Worker, for a question whose asker is not recorded; `soleWorkerOfRequest` by default. */
   workerOf?: (input: { workspaceId: string; requestId: string; home: string }, paseo: DashboardPaseo) => Promise<string | null>;
-  /** The Orchestrator open now; `findOrchestratorAgent` by default. */
-  orchestratorOf?: (paseo: unknown) => Promise<string | null>;
 }
 
 const reading = <T>(what: string, operation: () => T): T => coded(READ_FAILED, what, operation);
@@ -110,14 +105,11 @@ const NOT_ASKABLE: Record<string, string> = {
   held: "a held action has no Ask back: its Worker is waiting inside the call; allow or deny it",
   fallback: "a fallback incident has no agent to ask; choose one of its actions",
   override: "an override is your own correction; answer it",
+  orchestrator: "the Beads Orchestrator is retired and its decisions are withdrawn; the mission's Main coordinates",
 };
 
 /** The agent the ask goes to, or null when none can be found now. */
-async function askerOf(decision: Decision, kind: AskableKind, paseo: unknown, home: string, deps: DecisionAskDeps): Promise<string | null> {
-  if (kind === "orchestrator") {
-    const lookup = deps.orchestratorOf ?? (async (handle: unknown) => (await findOrchestratorAgent(handle as OrchestratorAgentPaseo))?.id ?? null);
-    return isNoticePaseo(paseo) || deps.orchestratorOf !== undefined ? lookup(paseo) : null;
-  }
+async function askerOf(decision: Decision, paseo: unknown, home: string, deps: DecisionAskDeps): Promise<string | null> {
   if (decision.askedBy.agentId !== null) return decision.askedBy.agentId;
   if (decision.requestId === null || !isNoticePaseo(paseo)) return null;
   return (deps.workerOf ?? soleWorkerOfRequest)({ workspaceId: decision.workspaceId, requestId: decision.requestId, home }, paseo);
@@ -144,7 +136,7 @@ export async function handleDecisionsAsk(input: DecisionsAskInput, paseo: unknow
 
   let target: string | null = null;
   try {
-    target = await askerOf(decision, kind, paseo, home, deps);
+    target = await askerOf(decision, paseo, home, deps);
   } catch (error) {
     log(`[paseo-bm] could not find who asked ${decision.id}: ${errorText(error)}`);
   }
@@ -155,7 +147,7 @@ export async function handleDecisionsAsk(input: DecisionsAskInput, paseo: unknow
   );
   if (thread === null) throw new DashboardError("E_DECISION_ASK_INVALID", "the question is empty once masked");
   if (target === null) {
-    log(`[paseo-bm] the question about ${decision.id} is stored, but no ${kind === "question" ? "Worker" : "Beads Orchestrator"} was found to ask.`);
+    log(`[paseo-bm] the question about ${decision.id} is stored, but no Worker was found to ask.`);
     return { thread, delivery: "failed" };
   }
   const ownerText = thread.entries.at(-1)!.text;
@@ -185,7 +177,7 @@ export function handleDecisionsThread(input: DecisionsThreadInput, deps: RpcHome
 
 export interface ReplyContext {
   home: string;
-  /** The kind of decision this asker may reply about: a Worker's `q:`, the Orchestrator's `o:`. */
+  /** The kind of decision this asker may reply about: a Worker's `q:`. */
   kind: AskableKind;
   /** Who replies, when known. */
   agentId?: string | null;
@@ -196,7 +188,7 @@ export interface ReplyContext {
   log?: (message: string) => void;
 }
 
-const KIND_IDS: Record<AskableKind, string> = { question: "q:…", orchestrator: "o:…" };
+const KIND_IDS: Record<AskableKind, string> = { question: "q:…" };
 
 /**
  * Appends the asker's reply to a decision's thread: only for an unsettled

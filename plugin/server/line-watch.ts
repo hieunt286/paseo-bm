@@ -1,11 +1,11 @@
 /**
  * The lines of the open missions, read at most once a minute (delivery line
- * design §4.7, §4.9): what the mission state, the governor's figures and its
- * early merge-conflict signal read of each placement, without running git on
- * every recorded turn.
+ * design §4.7, §4.9): what the mission state reads of each placement, without
+ * running git on every recorded turn.
  *
- * - `refreshLines` — the governor's 60-second pass (and the conflict pass
- *   after it): for each ready placement of an open mission whose line is
+ * - `refreshLines` — the minute pass over the mission lines (`line-pass.ts`,
+ *   from the stall watcher's `beforePass`; the retired governor's pass ran it
+ *   before, ADR-053 decision 1): for each ready placement of an open mission whose line is
  *   older than `LINE_REFRESH_MS`, `lineStateOf` (read-only git), when it is
  *   ahead the time of its oldest commit not in `origin/<target>`, and, only
  *   for a repo two open placements share, `git diff --name-only
@@ -194,12 +194,6 @@ export function reportedLineOf(record: { text: string; at: string }): ReportedLi
   return integration === undefined ? null : { at: record.at, integration };
 }
 
-/** A placement's line with what the governor reads besides (§4.9): since when it is ahead, and since when CI is red. */
-export interface PlacementFacts extends MissionStatePlacement {
-  firstAheadAt: string | null;
-  ciSince: string | null;
-}
-
 const CI_OF_CHECKS = new Set(["success", "failure", "pending"]);
 
 /** The forge's CI from Paseo's descriptor, when its checks name one; else null. */
@@ -237,16 +231,5 @@ export function placementStateOf(placement: Placement, cached: PlacementLine | n
     ci: ci === "off" ? null : (checksCiOf(cached) ?? reported?.integration.ci ?? null),
     grant: placement.integration?.state === "granted" ? { at: placement.integration.grantedAt } : null,
     readAt: cached?.at ?? null,
-  };
-}
-
-/** `placementStateOf` with since when the line is ahead and since when its CI is red: the descriptor's first red read, else the report's time. Pure. */
-export function placementFactsOf(placement: Placement, cached: PlacementLine | null, reported: ReportedLine | null, name: string | null, ci: IntegrationCi): PlacementFacts {
-  const state = placementStateOf(placement, cached, reported, name, ci);
-  const fromChecks = checksCiOf(cached) !== null;
-  return {
-    ...state,
-    firstAheadAt: cached?.firstAheadAt ?? null,
-    ciSince: state.ci !== "failure" ? null : fromChecks ? (cached?.redSince ?? null) : (reported?.at ?? null),
   };
 }

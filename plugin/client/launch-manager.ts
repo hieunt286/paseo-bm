@@ -16,7 +16,7 @@
  *   and `openSurface(id)`, but no way to open an agent.
  * So the Command Center item queues its workspace with `selectFromCommandCenter`
  * and opens the surface, which runs the launch; opened from the sidebar the
- * surface shows the Inbox, and a project's page in Work opens its Manager.
+ * surface shows the Inbox.
  */
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { z } from "zod";

@@ -42,12 +42,11 @@ import { parseReports, parseReviews, requestIdFromText } from "./bm-report";
 import { pluginSentMatcher } from "./compaction-store";
 import { isPluginNotice } from "./notices";
 import { originOf } from "../shared/message-origin";
-import { turnTriggerOf } from "../shared/eval-metrics/mains";
+import { turnTriggerOf } from "../shared/turn-trigger";
 import { stripNewRequestMarker } from "../shared/new-request";
 import { resolveDataHome } from "./data-home";
 import { roleOfProvider, type BmRole } from "./agent-role";
 import { providerId } from "./provider-id";
-import { BOUNDARY_LABEL } from "./role-mode";
 import { REQUEST_ID_PATTERN, createRequestRegistry, knownRequestIdOf, sightRequestId } from "./request-registry";
 import { requestIndex } from "./mission-roster";
 import { recordsCreatedBy, type OutboxRecord } from "./outbox";
@@ -167,8 +166,8 @@ export function outboxBlocksOf(records: readonly OutboxRecord[], agentId: string
 
 /**
  * The send log beside the trace store `location` (the data folder is its
- * parent, `data-home.ts`); none without a store. Work's live view reads the
- * timelines with it too (`live-timeline.ts`).
+ * parent, `data-home.ts`); none without a store. The fallback handover reads
+ * the timelines with it too (`fallback-handover.ts`).
  */
 export function pluginSentBeside(location: TraceStoreLocation | null): (agentId: string, text: string, at: string | null) => boolean {
   return pluginSentMatcher(location === null ? null : dirname(location.tracesDir));
@@ -309,7 +308,7 @@ function shellFactsOf(item: TimelineItem, cwd: string, env: NodeJS.ProcessEnv): 
  * sub-agents started.
  *
  * This is the raw material for "did this request create beads?" (REQ-044b) and
- * the workflow table (REQ-045), so it records what was *observed*, never a
+ * the labelled finish (autonomy design §C.2), so it records what was *observed*, never a
  * conclusion drawn from it. Every `detail` — command, file path, skill name,
  * sub-agent label — and a command's folder are masked with `redactText` before
  * they are kept, as messages are (REQ-048b, autonomy design §C.1).
@@ -421,12 +420,6 @@ interface RefetchEntry {
 
 const nonEmpty = (value: unknown): string | null => (typeof value === "string" && value.trim() !== "" ? value : null);
 
-/** `{ boundary }` from an agent's `bm.boundary` label, or nothing when it carries none. */
-function boundaryOfLabels(labels: unknown): { boundary?: "on" | "off" } {
-  const value = labels !== null && typeof labels === "object" ? (labels as Record<string, unknown>)[BOUNDARY_LABEL] : undefined;
-  return value === "on" || value === "off" ? { boundary: value } : {};
-}
-
 /**
  * What the agent ran on this turn, from the snapshot `timeline.refetch` returns
  * (delta 20260918 §4.2). The provider's running values (`runtimeInfo`) come
@@ -438,8 +431,8 @@ function boundaryOfLabels(labels: unknown): { boundary?: "on" | "off" } {
  * reduced to the provider id the way every other paseo-bm reader does
  * (`bm-worker/<model>` → `bm-worker`), so a later price lookup can hand it to
  * `providers.listModels` as is. `null` when the snapshot names none.
- * `boundary` is its `bm.boundary` label, when it has one (autonomy design
- * §D.2, change-010 C9).
+ * `boundary` is never written any more (ADR-053 decision 4): a `bm.boundary`
+ * label an older build left is ignored; older records keep theirs.
  */
 export function runtimeOf(snapshot: unknown): TraceRuntime | null {
   try {
@@ -452,8 +445,6 @@ export function runtimeOf(snapshot: unknown): TraceRuntime | null {
         nonEmpty(info["thinkingOptionId"]) ?? nonEmpty(agent["effectiveThinkingOptionId"]) ?? nonEmpty(agent["thinkingOptionId"]),
       modeId: nonEmpty(info["modeId"]) ?? nonEmpty(agent["currentModeId"]),
       provider: nonEmpty(providerId(agent["provider"])),
-      // Autonomy design §D.2 (change-010 C9): whether it ran under the action boundary, for the replay's split.
-      ...boundaryOfLabels(agent["labels"]),
     };
   } catch {
     return null;
@@ -524,14 +515,11 @@ export function toolCallsOf(timed: readonly TimedItem[], hookItems: readonly unk
 
 /**
  * The role a turn of this provider is recorded under, or null when it is not
- * recorded: not a paseo-bm agent, or the Orchestrator's assessment agent. An
- * assessment is not part of the request it assesses, its result has a store of
- * its own, and a 0.4.1 plugin reading the trace store must never meet a role it
- * cannot parse (orchestrator design §3.2).
+ * recorded: not a paseo-bm agent. A retired Orchestrator (`bm-orchestrator`)
+ * has no role, so its turns are not recorded either (ADR-053 decision 1).
  */
-export function recordedRoleOf(provider: unknown): Exclude<BmRole, "orchestrator"> | null {
-  const role = roleOfProvider(provider);
-  return role === null || role === "orchestrator" ? null : role;
+export function recordedRoleOf(provider: unknown): BmRole | null {
+  return roleOfProvider(provider);
 }
 
 /** In-memory start marks, keyed by agent and turn. Lost on reload, which is fine. */

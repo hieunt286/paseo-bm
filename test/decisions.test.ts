@@ -25,8 +25,6 @@ import {
   deliveryKindOf,
   effectsOfAnswer,
   expireDecision,
-  grantRefusal,
-  heldDecisionId,
   isAnswerable,
   markNeedsConfirmation,
   needsOwnerConfirmation,
@@ -39,7 +37,6 @@ import {
   recordReversal,
   riskierClass,
   supersedeDecision,
-  useGrant,
   withdrawDecision,
   type Decision,
   type TransitionResult,
@@ -119,7 +116,6 @@ describe("vocabulary", () => {
     expect(decisionKindOf(`q:${DECISION_REQUEST}:4`)).toBeNull();
     expect(decisionKindOf("q:has space:Q1")).toBeNull();
     // Autonomy design §D.2, §D.4: a held permission request, a kind of its own (change-009 C6).
-    expect(heldDecisionId("agent-1", "toolu_01ABC")).toBe("h:agent-1:toolu_01ABC");
     expect(decisionKindOf("h:agent-1:toolu_01ABC")).toBe("held");
     expect(deliveryKindOf({ id: "h:agent-1:toolu_01ABC", supersedes: null })).toBe("held");
     expect(decisionKindOf("h:agent 1:x")).toBeNull();
@@ -369,11 +365,11 @@ describe("the Orchestrator's Phase 1 answer (change-004): read, never written", 
     expect(parsed.answer).not.toHaveProperty("reason");
   });
 
-  it("refuses a new by: orchestrator answer: the Orchestrator decides through the policy, whose reason is 1-300 characters", () => {
+  it("refuses a new by: orchestrator answer: the Orchestrator is retired; a policy answer's reason is 1-300 characters", () => {
     const open = makeDecision();
     const refused = answerDecision(open, { by: "orchestrator" as never, via: "autopilot", optionKey: "c", reason: "Hold.", at: AT });
     expect(refusalOf(refused)).toBe("invalid-answer");
-    expect(refused.ok ? "" : refused.message).toContain("decides through the policy (bm_decide)");
+    expect(refused.ok ? "" : refused.message).toContain("the Orchestrator is retired and answers no decision");
     const decide = { by: "policy", via: "inbox", optionKey: "c", at: AT } as const;
     expect(refusalOf(answerDecision(open, { ...decide, reason: "   " }))).toBe("invalid-answer");
     expect(refusalOf(answerDecision(open, { ...decide, reason: "x".repeat(MAX_ANSWER_REASON_CHARS + 1) }))).toBe("invalid-answer");
@@ -489,14 +485,7 @@ describe("delegated answers, predictions and reversals (autonomy design §B.3, �
     expect(policyPredictorOf({ id: `q:${DECISION_REQUEST}:Q1`, answer: null })).toBeNull();
   });
 
-  it("shows the Orchestrator's prediction as its proposal only when the project's level is 1 or more (proposalShown)", () => {
-    const open = makeDecision({ prediction: predicted });
-    expect(ownerViewOfDecision(open, true)).toBe(open);
-    expect(ownerViewOfDecision(open, true).prediction?.orchestrator).toEqual({ optionKey: "c", reason: "Hold until the review is in.", at: AT });
-    expect(ownerViewOfDecision(open, false).prediction?.orchestrator).toBeNull();
-  });
-
-  it("hides the challenger's prediction from the owner until the decision is settled, at level 0", () => {
+  it("hides a retired Orchestrator's stored prediction from the owner until the decision is settled (ADR-053 decision 3)", () => {
     const open = makeDecision({ prediction: predicted });
     expect(ownerViewOfDecision(open).prediction).toEqual({ recommended: { optionKey: "a" }, orchestrator: null });
     expect(open.prediction).toEqual(predicted);
@@ -507,15 +496,14 @@ describe("delegated answers, predictions and reversals (autonomy design §B.3, �
     expect(ownerViewOfDecision(plain)).toBe(plain);
   });
 
-  it("hides a Main's recommendation (prediction.main, missions design §8) the same way: shown only at a level of 1 or more, until it is settled", () => {
+  it("keeps a Main's recommendation (prediction.main, missions design §8) for the owner while the decision can be answered, so the card can draw \"Main suggests\"", () => {
     const main = { optionKey: "b", reason: "The charter asks for the smaller change.", at: AT };
     const open = makeDecision({ prediction: { recommended: { optionKey: "a" }, orchestrator: null, main } });
-    expect(ownerViewOfDecision(open, true)).toBe(open);
-    expect(ownerViewOfDecision(open).prediction).toEqual({ recommended: { optionKey: "a" }, orchestrator: null, main: null });
-    expect(open.prediction?.main).toEqual(main);
-    expect(ownerViewOfDecision(ok(markNeedsConfirmation(open, { via: "chat-worker", at: AT }))).prediction?.main).toBeNull();
+    expect(ownerViewOfDecision(open)).toBe(open);
+    expect(ownerViewOfDecision(ok(markNeedsConfirmation(open, { via: "chat-worker", at: AT }))).prediction?.main).toEqual(main);
+    // Beside a retired Orchestrator's stored prediction, only that one is left out.
     const both = makeDecision({ prediction: { ...predicted, main } });
-    expect(ownerViewOfDecision(both).prediction).toEqual({ recommended: { optionKey: "a" }, orchestrator: null, main: null });
+    expect(ownerViewOfDecision(both).prediction).toEqual({ recommended: { optionKey: "a" }, orchestrator: null, main });
     const answered = ok(answerDecision(open, { via: "inbox", optionKey: "b", at: AT }));
     expect(ownerViewOfDecision(answered)).toBe(answered);
   });
@@ -574,35 +562,10 @@ describe("the other transitions", () => {
   });
 });
 
-describe("grant arithmetic (REQ-112 b)", () => {
-  const answered = () => ok(answerDecision(makeDecision(), { via: "inbox", optionKey: "b", at: AT }));
-
-  it("covers the granted effects until the hour is over, and only them", () => {
-    const decision = answered();
-    expect(decision.grant?.effects).toEqual(["push", "publish"]);
-    expect(grantRefusal(decision, ["push"], AT)).toBeNull();
-    expect(grantRefusal(decision, ["push", "publish", "none"], plus(GRANT_TTL_MS - 1))).toBeNull();
-    expect(grantRefusal(decision, ["push"], plus(GRANT_TTL_MS))?.refusal).toBe("grant-expired");
-    expect(grantRefusal(decision, ["deploy"], AT)?.refusal).toBe("effect-not-granted");
-    expect(grantRefusal(decision, ["push", "deploy"], AT)?.message).toContain("deploy");
-  });
-
-  it("is spent by one use", () => {
-    const used = ok(useGrant(answered(), { effects: ["push"], at: plus(60_000) }));
-    expect(used.grant?.usedAt).toBe(plus(60_000));
-    expect(refusalOf(useGrant(used, { effects: ["push"], at: plus(120_000) }))).toBe("grant-used");
-    expect(grantRefusal(used, ["push"], plus(120_000))?.refusal).toBe("grant-used");
-  });
-
-  it("refuses a use after expiry, for an undeclared effect, or without a grant", () => {
-    expect(refusalOf(useGrant(answered(), { effects: ["push"], at: plus(GRANT_TTL_MS + 1) }))).toBe("grant-expired");
-    expect(refusalOf(useGrant(answered(), { effects: ["cost"], at: AT }))).toBe("effect-not-granted");
-    expect(refusalOf(useGrant(makeDecision(), { effects: ["push"], at: AT }))).toBe("no-grant");
-    const nothing = ok(answerDecision(makeDecision(), { via: "inbox", optionKey: "c", at: AT }));
-    expect(refusalOf(useGrant(nothing, { effects: [], at: AT }))).toBe("no-grant");
-  });
-
-  it("treats an unparsable time as expired", () => {
-    expect(grantRefusal(answered(), ["push"], "not a time")?.refusal).toBe("grant-expired");
+describe("the grant an answer writes (REQ-112 b)", () => {
+  it("names the chosen option's effects; an open decision, or an answer that grants nothing, carries none", () => {
+    expect(ok(answerDecision(makeDecision(), { via: "inbox", optionKey: "b", at: AT })).grant?.effects).toEqual(["push", "publish"]);
+    expect(makeDecision().grant).toBeNull();
+    expect(ok(answerDecision(makeDecision(), { via: "inbox", optionKey: "c", at: AT })).grant).toBeNull();
   });
 });

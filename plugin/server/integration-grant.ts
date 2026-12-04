@@ -18,11 +18,9 @@
  *   placement's `integration` becomes `granted`, scoped to its branch and
  *   target; the journal, the Main and the placement's live Workers
  *   (`BM-SETTINGS`) are told.
- * - **Used** (`integrationCoverOf`): the action boundary allows a request
- *   whose findings are all `integration` or `forgeRead` while the grant is
- *   `granted` and its scope matches the placement; each use is a journal
- *   line, nothing is spent. The Worker watch reads the same grant
- *   (`integrationWindowOf`): a push it covers raises no `danger`.
+ * - **Held** (`grantHolds`): while the grant is `granted` and its scope
+ *   matches the placement's branch and target on `origin`; the Runtime facts
+ *   line (`integrationFactLine`) then reads `push/MR: yes`.
  * - **Revoked** (`revokeIntegration`, RPC `mission.integration.revoke`):
  *   `revokedAt` is set, the placement's live Workers get `BM-SETTINGS`, the
  *   journal a `decision` line.
@@ -39,29 +37,14 @@
  * Never throws: a failure is a refusal or one log line.
  */
 import { UNSETTLED_STATUSES, type Decision } from "../shared/decisions";
-import type { HeldFinding, MissionBranch } from "../shared/effectful-actions";
 import type { IntegrationGrantAction, IntegrationLocalMergeAction } from "../shared/mission-change";
 import { INTEGRATION_SUBJECT, LOCAL_MERGE_SUBJECT } from "../shared/question-subjects";
 import { createMissionDecisionStore, missionOfDecisionId } from "./mission-decisions";
 import { createMissionStore, journalQuietly, type Mission, type Placement } from "./mission-store";
 import { tellMain, type MissionAnswerDeps } from "./mission-tools";
-import { laneOf, placementEntryOf } from "./placements";
+import { laneOf } from "./placements";
 import { errorText } from "./rpc-kit";
 import { integrationNotice, notifyPlacementWorkers, type SettingsNoticeDeps, type SettingsPaseo } from "./settings-notices";
-
-/** The placement a workspace is, with its mission and the boundary's view of it (§4.2); null for any other workspace. Never throws. */
-export function missionBranchOf(home: string | null, workspaceId: string | null): { missionId: string; placement: Placement; mission: MissionBranch } | null {
-  if (home === null || workspaceId === null) return null;
-  try {
-    const entry = placementEntryOf(home, workspaceId);
-    if (entry === null) return null;
-    const placement = (createMissionStore(home).get(entry.missionId)?.placements ?? []).filter((place) => place.workspaceId === workspaceId).at(-1);
-    if (placement === undefined || placement.directory === null) return null;
-    return { missionId: entry.missionId, placement, mission: { directory: placement.directory, branch: placement.branch, target: placement.target, remote: "origin" } };
-  } catch {
-    return null;
-  }
-}
 
 /** True while the placement's grant is `granted` and scoped to its branch and target on `origin`. Pure. */
 export function grantHolds(placement: Pick<Placement, "branch" | "target" | "integration">): boolean {
@@ -69,32 +52,9 @@ export function grantHolds(placement: Pick<Placement, "branch" | "target" | "int
   return grant !== null && grant.state === "granted" && grant.scope.remote === "origin" && grant.scope.branch === placement.branch && grant.scope.target === placement.target;
 }
 
-/**
- * The boundary's step after the one-time grants, before the policy (§4.3):
- * true when every finding is `integration` or `forgeRead` and the grant
- * holds. An unreadable finding is never covered. Pure.
- */
-export function integrationCoverOf(findings: readonly HeldFinding[], placement: Pick<Placement, "branch" | "target" | "integration">): boolean {
-  return grantHolds(placement) && findings.length > 0 && findings.every((finding) => !finding.unreadable && (finding.integration === true || finding.forgeRead === true));
-}
-
-/** When the placement's grant covered pushes: from `grantedAt`, until `revokedAt`; null when it never did (§4.3, the Worker watch). Pure. */
-export function integrationWindowOf(placement: Pick<Placement, "branch" | "target" | "integration">): { grantedAt: string; revokedAt: string | null } | null {
-  const grant = placement.integration;
-  if (grant === null || grant.scope.branch !== placement.branch || grant.scope.target !== placement.target) return null;
-  return { grantedAt: grant.grantedAt, revokedAt: grant.state === "revoked" ? (grant.revokedAt ?? grant.grantedAt) : null };
-}
-
 /** The Runtime facts line of a placement (design §3.4): `Integration: <branch> → <target>; commit: yes; push/MR: yes|no.`, the Runtime facts line's own text (`role-instructions.ts` `integrationLine`). Pure. */
 export function integrationFactLine(placement: Pick<Placement, "branch" | "target" | "integration">): string {
   return `Integration: ${placement.branch} → ${placement.target}; commit: yes; push/MR: ${grantHolds(placement) ? "yes" : "no"}.`;
-}
-
-/** Journals one use of the grant by the boundary (§4.3): nothing is spent. Never throws. */
-export function journalIntegrationUse(home: string, missionId: string, placement: Placement, use: { agentId: string; requestId: string | null; what: readonly string[] }, log: (message: string) => void): void {
-  const decisionId = placement.integration?.decisionId;
-  const text = `The integration grant${decisionId === undefined ? "" : ` ${decisionId}`} allowed ${use.what.join("; ")} for ${use.agentId}${use.requestId === null ? "" : ` (request ${use.requestId})`}.`;
-  journalQuietly(createMissionStore(home), missionId, { kind: "decision", by: "plugin", text, ...(decisionId === undefined ? {} : { ref: decisionId }) }, log);
 }
 
 /** The card's question, word for word (§4.3). */

@@ -6,10 +6,9 @@
  * - A **placement** is the workspace a request's agents run in; for a
  *   mission, its worktree of a repo (`Mission.placements`, §3.2).
  *   Request-level stores (bindings, the registry, the roster, the outbox,
- *   traces, `writers-watch`, decisions, `h:` grants) stay keyed by it.
+ *   traces, decisions) stay keyed by it.
  * - The **repo key** is the repo's root workspace. Owner-level settings
- *   follow it: policy cells, levels and the action boundary, precedents,
- *   project memory, charter membership, contracts and peer links.
+ *   follow it: project memory, charter membership, contracts and peer links.
  *
  * Fed by the `placements` map of `missions/index.json`, rebuilt with the
  * index. A workspace that is no placement is its own repo key, so with no
@@ -19,8 +18,6 @@
  */
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import type { AutonomyPolicy } from "../shared/autonomy";
-import { currentPolicy } from "./autonomy-store";
 import { MISSIONS_DIR_NAME, MISSION_INDEX_FILE_NAME, createMissionStore, type Mission, type Placement, type PlacementIndex } from "./mission-store";
 
 /** The placements map of each data folder, kept while its index file is unchanged. */
@@ -143,50 +140,3 @@ export function inCharter(home: string | null, mission: Pick<Mission, "charter">
 
 /** The charter's repos by key (ADR-047): a live id and its key are one repo. */
 export const charterKeysOf = (home: string | null, mission: Pick<Mission, "charter">): string[] => [...new Set(mission.charter.repos.map((repo) => repoKeyOf(home, repo)))];
-
-/**
- * `policy` with each placement read as its repo: a read-only alias of the
- * repo's cells, challenger and boundary under the placement's id. Pure.
- */
-export function policyWithPlacements(policy: AutonomyPolicy, placements: PlacementIndex): AutonomyPolicy {
-  const projects = { ...policy.projects };
-  const challenger = { ...policy.challenger };
-  const boundary = policy.boundary === undefined ? undefined : { ...policy.boundary };
-  for (const [placement, { repo }] of Object.entries(placements)) {
-    if (policy.projects[repo] !== undefined) projects[placement] = policy.projects[repo];
-    if (policy.challenger[repo] !== undefined) challenger[placement] = policy.challenger[repo];
-    if (boundary !== undefined && policy.boundary![repo] !== undefined) boundary[placement] = policy.boundary![repo];
-  }
-  return { projects, challenger, ...(boundary === undefined ? {} : { boundary }) };
-}
-
-/**
- * `policy` with each repo alias (ADR-043) reading exactly as its repo: what the
- * repo has, and nothing the alias's id held of its own, so a reopened workspace
- * is never allowed more than its repo. Pure.
- */
-export function policyWithAliases(policy: AutonomyPolicy, aliases: Readonly<Record<string, string>>): AutonomyPolicy {
-  const entries = Object.entries(aliases);
-  if (entries.length === 0) return policy;
-  const read = <T>(of: Record<string, T>): Record<string, T> => {
-    const out = { ...of };
-    for (const [alias, repo] of entries) {
-      if (of[repo] === undefined) delete out[alias];
-      else out[alias] = of[repo]!;
-    }
-    return out;
-  };
-  return { projects: read(policy.projects), challenger: read(policy.challenger), ...(policy.boundary === undefined ? {} : { boundary: read(policy.boundary) }) };
-}
-
-/**
- * The owner's policy as the enforcement readers apply it (§3.1): the stored
- * policy (`currentPolicy`) with each placement aliased to its repo. Settings
- * keeps `currentPolicy`, so a placement never shows as a project. Never throws.
- */
-export function effectivePolicy(home: string, onUnreadable?: (reason: string) => void): AutonomyPolicy {
-  const policy = currentPolicy(home, onUnreadable);
-  const placements = placementIndexIn(home);
-  const placed = Object.keys(placements).length === 0 ? policy : policyWithPlacements(policy, placements);
-  return policyWithAliases(placed, repoAliasesIn(home));
-}

@@ -14,8 +14,8 @@
  * label can be changed after creation (`update_agent`), the provider cannot.
  *
  * An agent without a creator agent — started by the user from the app, or by
- * the plugin itself (the Manager from `manager.ensure`, the Orchestrator and
- * its assessment agent) — is not subject to the rule. A fallback alias runs the
+ * the plugin itself (the Manager from `manager.ensure`) — is not subject to
+ * the rule. A fallback alias runs the
  * role in its name (`roleOfProvider`), so a Manager's fallback Worker and a
  * Worker's replacement Reviewer pair correctly.
  *
@@ -35,7 +35,6 @@ const ROLE_NAME: Readonly<Record<BmRole, string>> = {
   manager: "Beads Manager",
   worker: "Beads Worker",
   reviewer: "Reviewer",
-  orchestrator: "Orchestrator",
 };
 
 /** The fields of the `agent.created` event's agent this check reads. */

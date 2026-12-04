@@ -9,12 +9,14 @@ import {
   MAX_PEER_MESSAGES,
   PEERS_DIR_NAME,
   PEER_LINK_ID_PATTERN,
+  RETIRED_LINK_ROUTES,
   actOf,
   capPeerLinks,
   chainFor,
   createPeerLinkStore,
   gistOf,
   isLiveLink,
+  isRetiredRoute,
   linkViewOf,
   newLinkId,
   resolveProject,
@@ -597,6 +599,32 @@ describe("routes (missions design §2.6)", () => {
     const view = linkViewOf(link(), A);
     expect(routeOf(link())).toBe("project");
     expect("route" in view).toBe(false);
+  });
+
+  it("retireLinks closes every live project and mission link by paseo-bm in one write, and leaves the links of a mission and closed ones (ADR-053 decision 5)", () => {
+    expect(RETIRED_LINK_ROUTES).toEqual(["project", "mission"]);
+    expect([link(), link({ route: "mission" }), link({ route: "ask-main" }), link({ route: "worker" })].map(isRetiredRoute)).toEqual([true, true, false, false]);
+    const events: Array<[string, string, string | null]> = [];
+    const links = createPeerLinkStore(dataFolder(), { now: () => T0, newId: ids(), env: {}, onEvent: (event, changed) => events.push([event, changed.linkId, changed.closedBy]) });
+    const project = created(links.createLink(ask()));
+    const across = created(links.createLink(ask({ route: "mission", missionId: MIS, from: { workspaceId: "wks_home", requestId: null, agentId: "main-1", role: "manager" }, to: { workspaceId: "wks_home", managerId: "main-2" } })));
+    const asked = created(links.createLink(ask({ route: "ask-main", missionId: MIS, to: { workspaceId: B, managerId: "main-1" } })));
+    const paired = created(links.createLink(ask({ route: "worker", missionId: MIS, to: { workspaceId: C, managerId: "main-1", requestId: REQ_C, workerId: "wrk-c" } })));
+    const closed = created(links.createLink(ask({ to: { workspaceId: D, managerId: "mgr-d" } })));
+    links.closeLink(closed.linkId, "asker");
+    events.length = 0;
+    const retired = links.retireLinks();
+    expect(retired.map((entry) => entry.linkId)).toEqual([project.linkId, across.linkId]);
+    for (const entry of [project, across]) expect(links.get(entry.linkId)).toMatchObject({ state: "closed", closedAt: T0.toISOString(), closedBy: null });
+    expect(links.get(asked.linkId)!.state).toBe("open");
+    expect(links.get(paired.linkId)!.state).toBe("taken");
+    expect(links.get(closed.linkId)).toMatchObject({ state: "closed", closedBy: "asker" });
+    expect(events).toEqual([
+      ["closed", project.linkId, null],
+      ["closed", across.linkId, null],
+    ]);
+    // Nothing is left to retire.
+    expect(links.retireLinks()).toEqual([]);
   });
 });
 

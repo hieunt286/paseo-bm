@@ -71,6 +71,13 @@ describe("a link's events are each mission's history (design §2.3)", () => {
     expect(linesOf(ANSWERER, "link")).toHaveLength(1);
   });
 
+  it("a link paseo-bm closed because its route is retired reads so on both sides (ADR-053 decision 5)", () => {
+    const links = createPeerLinkStore(home, { newId: () => "peer-000000000004", now: () => NOW });
+    links.createLink({ kind: "work", route: "mission", missionId: ANSWERER, from: { workspaceId: "wks_home", requestId: null, agentId: "main-a", role: "manager" }, to: { workspaceId: "wks_home", managerId: "main-b" }, text: "Take XSPA's remaining work" });
+    expect(links.retireLinks().map((link) => link.linkId)).toEqual(["peer-000000000004"]);
+    for (const missionId of [ASKER, ANSWERER]) expect(linesOf(missionId, "link").at(-1)).toBe("Link peer-000000000004 closed by paseo-bm: links run only inside a mission now");
+  });
+
   it("a store given its own sink tells it instead, and a refused change tells nothing", () => {
     const told: string[] = [];
     const links = createPeerLinkStore(home, { newId: () => "peer-000000000003", now: () => NOW, onEvent: (event, link) => told.push(`${event} ${link.linkId}`) });

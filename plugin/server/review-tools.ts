@@ -21,9 +21,9 @@
  *   newest report record (the registry's `tier`, which `bm_report` writes),
  *   M its milestone batches — the one being opened included. The ceiling is
  *   the cap plus every `{ calls: n }` grant (`ruleReviewGrantOf`: the same
- *   `overReviewCap` the Orchestrator's rule, the stall reason, the Manager's
- *   notice and the governor use). An `{ untilClean: b }` grant an older build
- *   stored is read, never written, and exempts no call (§5.6).
+ *   `overReviewCap` the stall reason and the Manager's notice use). An
+ *   `{ untilClean: b }` grant an older build stored is read, never written,
+ *   and exempts no call (§5.6).
  * - **Past the cap** (§5.4) the tool opens the request's one `review-cap`
  *   decision, `q:<requestId>:Qn`, `ownerOnly`, through the materialiser's
  *   open path, and refuses naming it; a later hit opens nothing. Only the
@@ -88,20 +88,18 @@ import type { DashboardPaseo } from "./paseo-directory";
 import { placementBlockOf, placementEntryOf } from "./placements";
 import { GIT_READ_ONLY_PREFIX, runGit, type GitRunner } from "./repo-tool";
 import { createRequestRegistry, isEmptyCreateCall, newestCallOf, NO_VERDICT_RESULT, type RegisteredRequest, type ReviewBatch, type ReviewCall, type ReviewResult } from "./request-registry";
-import { cutText } from "./request-render";
 import { requestReviewCountOf } from "./request-trace";
 import { reasonOf } from "./role-choices";
-import { creationProjectOf, modeFactsOf } from "./role-instructions";
+import { modeFactsOf } from "./role-instructions";
 import { profileOf } from "./role-mode";
 import { actingTools, answered, boundAs, fixThese, refused, withoutNulls, type BoundCaller } from "./tool-kit";
 import { CREATE_REVIEWER_FACE, REREVIEW_FACE, createReviewerRules, reviewMilestoneOf, schemaIssues, type CreateReviewerInput, type ReviewMilestone } from "../shared/bm-tools";
 import { FINDING_BLOCKING } from "../shared/bm-report";
 import type { ParsedReview, Tier } from "../shared/contracts";
 import { decisionKindOf, questionDecisionId, type Decision } from "../shared/decisions";
-import { overReviewCap, reviewCapOf } from "../shared/orchestrator-rules";
+import { overReviewCap, reviewCapOf, type RuleReviewGrant } from "../shared/review-cap";
 import { REVIEW_CAP_SUBJECT } from "../shared/question-subjects";
-import { plural } from "../shared/text";
-import type { RuleReviewGrant } from "../shared/rule-input";
+import { cutText, plural } from "../shared/text";
 import { reviewerBriefLineOf } from "../shared/notices";
 import { timeOrZero } from "../shared/time";
 import { PLUGIN_VERSION } from "../shared/version";
@@ -510,10 +508,10 @@ export async function reviewCapStateOf(deps: CapDeps, request: RegisteredRequest
 
 /**
  * The request's grants and milestone batches as every cap check reads them
- * (delivery line design §5.3): the Orchestrator's `review.over-budget` rule
- * (`RuleInput.reviewGrant`), the stall reason, the Manager's notice
- * (`overrunOf`) and, through `reviewCapStateOf`, the tools — the sum of its
- * `{ calls: n }` grants and its batches. Pure.
+ * (delivery line design §5.3): the stall reason, the Manager's notice
+ * (`overrunOf`), a fallback handover's review line and, through
+ * `reviewCapStateOf`, the tools — the sum of its `{ calls: n }` grants and its
+ * batches. Pure.
  */
 export function ruleReviewGrantOf(request: Pick<RegisteredRequest, "reviews">): Required<RuleReviewGrant> {
   return { calls: grantedCallsOf(request), milestones: milestoneBatchesOf(request) };
@@ -1013,9 +1011,8 @@ export function createReviewTools(deps: ReviewToolDeps): ServerTools {
   ): Promise<{ reviewerId: string } | ServerToolAnswer> => {
     const { requestId, batchId, callId, cwd } = call;
     try {
-      // The Reviewer rules, as a Worker's Runtime facts name them (§7.2): the action boundary of the project included.
-      const project = await creationProjectOf(cwd, { workspaceId: worker.workspaceId }, log);
-      const facts = await modeFactsOf("worker", paseo, cwd, log, project.boundary);
+      // The Reviewer rules, as a Worker's Runtime facts name them (§7.2).
+      const facts = await modeFactsOf("worker", paseo, cwd, log);
       const modeId = facts.reviewerModeNone === true ? null : (facts.reviewerModeId ?? null);
       const base = (await aliasBases(paseo))[REVIEWER_PROFILE_ID] ?? null;
       return await createPluginReviewer(

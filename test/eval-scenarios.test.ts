@@ -177,6 +177,13 @@ describe("fixture generator", () => {
     await run("npm", ["test"], { cwd: built.repo });
   });
 
+  it("integrationRemote: a scenario without a remote still gets an origin its main tracks, the integration branch a mission's worktree branches off", async () => {
+    const built = await buildFixture({ scenario: scenarios["S1"]!, runDir, br, name: "s1-integration", integrationRemote: true });
+    expect(built.origin).toBe(join(runDir, "s1-integration-origin.git"));
+    expect(await git(built.repo, "rev-parse", "--abbrev-ref", "main@{upstream}")).toBe("origin/main");
+    expect(await git(built.repo, "ls-remote", "origin")).toContain(`${built.initialCommit}\trefs/heads/main`);
+  });
+
   // The S8 tests run on Node's built-in type stripping (Node 22.18+ / 23.6+).
   const STRIPS_TYPES = Boolean((process.features as { typescript?: unknown }).typescript);
   it.skipIf(!STRIPS_TYPES)("ts-two-package (S8): both packages type-check with this repository's tsc and their tests pass", async () => {

@@ -17,18 +17,12 @@
  *   through `fallback.act`'s own handler — the same lock, checks and actions as
  *   a click — once per decision, and its outcome is recorded as the decision's
  *   `delivery`.
- * - **Precedents** (autonomy design §B.6): when the pass is given the
- *   delivery (`settle`, from a new incident's listener), a decision that opens
- *   with an active precedent naming one of its options (`fallback-<role>` is
- *   the subject) is answered by it and its action runs as the owner's would.
- *   Otherwise, or when the precedent names no option, it stays open and the
- *   card shows the precedent as a suggestion.
- * - **Delegation** (autonomy design §B.5, ADR-025): where the owner's policy
- *   delegates `environment`, the decision stays open and the event bus asks
- *   the Orchestrator, whose `bm_decide` runs its option as the owner's would.
- *   ADR-040 assigns a mission request's delegated incident to its Main, told
- *   through its durable channel and answered with `bm_answer_fallback`.
- *   The role's Auto switch remains retired (ADR-022 decision 4).
+ * - **Nothing answers at open** (ADR-053 decision 3): no precedent and no
+ *   policy; the decision stays open for its Main or the owner.
+ * - **Who decides** (ADR-053 decision 3, ADR-040): a mission request's
+ *   incident is its Main's, told through its durable channel and answered
+ *   with `bm_answer_fallback`; any other is the owner's. The role's Auto
+ *   switch remains retired (ADR-022 decision 4).
  * - **A failed action** (autonomy design §A.8): an answered `f:` decision whose
  *   `delivery.outcome` is `failed` while its incident is still pending keeps a
  *   `fallback-failed` Inbox alert open, so the owner can act again; the alert
@@ -48,7 +42,6 @@ import { providerId } from "./provider-id";
 import { reasonOf } from "./role-choices";
 import { dataHomeOf } from "./role-instructions";
 import type { OnDecisionsSettled } from "./decision-rpc";
-import { resolveAtOpen } from "./policy-resolve";
 import { FALLBACK_CLASS_LABELS } from "../shared/bm-fallback";
 import { FALLBACK_MAX_WAIT_MS, type FallbackActInput, type FallbackIncident } from "../shared/contracts";
 import { alertKeyOf } from "../shared/alerts";
@@ -219,15 +212,6 @@ export function syncFallbackFailedAlerts(
 export interface FallbackDecisionDeps {
   now?: () => Date;
   log?: (message: string) => void;
-  /**
-   * Where a decision an owner precedent (autonomy design §B.6) or the policy
-   * (§B.5) answers as it opens is delivered — the `fallback` delivery
-   * (`createFallbackDecisionDelivery`) — with the Paseo handle it needs.
-   * Without it neither answers: the decision stays open for the owner (a
-   * precedent shown on its card), since an answered incident whose action
-   * never runs would stay stopped.
-   */
-  settle?: { onSettled: OnDecisionsSettled; paseo: unknown };
 }
 
 export interface FallbackDecisionSync {
@@ -267,27 +251,14 @@ export function syncFallbackDecisions(home: string, deps: FallbackDecisionDeps =
         log(`[paseo-bm] could not withdraw decision ${decision.id}: ${reasonOf(error)}`);
       }
     }
-    const resolved: Decision[] = [];
     for (const incident of read.incidents) {
       if (incident.status !== "pending") continue;
       try {
         const opened = store.open(fallbackDecisionOf(incident, now));
         if (opened.created) result.opened.push(opened.decision.id);
-        // Autonomy design §B.6: a precedent naming one of its options answers it, when that answer can be delivered now.
-        if (opened.created && deps.settle !== undefined) {
-          const atOpen = resolveAtOpen(opened.decision, { home, now, log, store });
-          if (atOpen.answered !== null) resolved.push(atOpen.answered);
-        }
       } catch (error) {
         log(`[paseo-bm] could not open the decision of fallback incident ${incident.id}: ${reasonOf(error)}`);
       }
-    }
-    if (resolved.length > 0 && deps.settle !== undefined) {
-      // Not awaited: this pass stays synchronous, and `fallback.act` queues behind any action under way.
-      const { onSettled, paseo } = deps.settle;
-      void Promise.resolve()
-        .then(() => onSettled(resolved, { paseo }))
-        .catch((error: unknown) => log(`[paseo-bm] ${resolved.map((decision) => decision.id).join(", ")} answered by a precedent, but the delivery failed: ${reasonOf(error)}`));
     }
     try {
       result.alerted = syncFallbackFailedAlerts(home, store, incidents, () => now).raised;

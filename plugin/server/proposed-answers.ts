@@ -72,12 +72,6 @@ export function dropProposedAnswersOf(managerId: string): boolean {
   return held.delete(managerId);
 }
 
-/** What is held for one Manager turn, without taking it; tests only. */
-export function proposedAnswersOf(managerId: string, turnStartedAt: string): ProposedAnswers[] {
-  const current = held.get(managerId);
-  return current?.startedAt === turnStartedAt ? current.list : [];
-}
-
 /** Forgets every proposal, as a plugin reload does; tests only. */
 export function clearProposedAnswers(): void {
   held.clear();

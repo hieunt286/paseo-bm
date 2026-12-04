@@ -1,52 +1,50 @@
 /**
- * Tools & skills, a section of the management surface (change-014 outcome 5;
- * experience concept §4.4; the approved mockup `Tools.dc.html`), on one
- * scrolling column at most 1040 wide:
+ * The pieces of Settings' Tools & skills section (change-014 outcome 5;
+ * experience concept §4.4; the approved mockup `Tools.dc.html`; ADR-053
+ * decision 8: a section of Settings since its own screen went).
+ * `settings-section.tsx` places them, in this order:
  *
- * - **Skills** — where they are installed and what Used counts, Update all
- *   (the skills CLI, behind its confirmation, Cancel first; "Install skills…"
- *   while one is missing) and Check again; then a table — Skill (with its
- *   install state per agent), Used by, Used (how many Worker reports named it
- *   in the last 30 days, every project) and Manage, which opens the skill's
- *   install state per agent, its problem and the command to run yourself.
- * - **Agent tools by role** — a table: what Paseo's agent tools let each role
- *   do (in the warning colour when the last one had none), and paseo-bm's own.
- * - **Command-line tools** — `br` and `bv`, one row each: installed, the
- *   update available, or Install… behind its confirmation.
+ * - **Skills** (`SkillsSection`) — where they are installed and what Used
+ *   counts, Update all (the skills CLI, behind its confirmation, Cancel
+ *   first; "Install skills…" while one is missing) and Check again; then a
+ *   table — Skill (with its install state per agent), Used by, Used (how many
+ *   Worker reports named it in the last 30 days, every project) and Manage,
+ *   which opens the skill's install state per agent, its problem and the
+ *   command to run yourself.
+ * - **Agent tools by role** (`AgentToolsTable`) — a table: what Paseo's agent
+ *   tools let each role do (in the warning colour when the last one had
+ *   none), and paseo-bm's own.
+ * - **Command-line tools** — `br` and `bv`, one row each (`ToolCard`,
+ *   `settings-blocks.tsx`): installed, the update available, or Install…
+ *   behind its confirmation.
  *
- * On a phone (`layout.compact`, `MobileTools.dc.html`) the tables become
- * stacked rows: a skill's name and install state with its count and Manage at
- * the right; each role a block of three lines; each tool its name over its
- * version line, its state at the right.
+ * On a phone (`compact`, `MobileTools.dc.html`) the tables become stacked
+ * rows: a skill's name and install state with its count and Manage at the
+ * right; each role a block of three lines.
  *
- * It reads `setup.status` through Settings' `useSetupStatus` (the same query,
- * so opening it ensures the roles too). What it says is
- * `tools-screen-model.ts`; `SkillsTable` and `AgentToolsTable` are hook-free
- * and tested with the element-tree helper.
+ * The section reads `setup.status` alone and `skills.usage` through
+ * `useToolsQueries`. What it says is `tools-screen-model.ts`; `SkillsTable`
+ * and `AgentToolsTable` are hook-free and tested with the element-tree
+ * helper. This file imports nothing from `settings-section.tsx`, which
+ * imports it.
  *
  * Client rules: React Native primitives only, colours from the theme, no Node
  * import, no `server/` import.
  */
 import { useRpc } from "@getpaseo/plugin/client";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { setupStatusRpc, skillsUsageRpc, type SetupStatus } from "../shared/contracts";
-import { errorMessageOf } from "./errors";
 import { localTimeText } from "./format";
 import { SKILLS_COMMAND_LABEL, anySkillMissing, skillsRunLine } from "./settings-machine-model";
-import { CommandLine, SkillsInstallBlock, ToolCard } from "./settings-blocks";
-import { SettingsSectionHeading, sectionContentStyle, type SettingsScreenProps } from "./settings-section";
-import { dashboardStyles } from "./styles";
+import { CommandLine, SkillsInstallBlock } from "./settings-blocks";
 import { MONO } from "./text-tabs";
 import { toneColor } from "./tone";
 import {
-  BEADS_TOOL_IDS,
   SKILLS_USAGE_DAYS,
   SKILLS_USAGE_QUERY_KEY,
   TOOLS_STALE_MS,
   TOOLS_STATUS_QUERY_KEY,
-  agentToolsRows,
   skillRowsView,
   skillsHeaderText,
   type AgentToolsRowView,
@@ -290,11 +288,12 @@ export function AgentToolsTable({ rows, compact = false, theme }: { rows: readon
 }
 
 /**
- * The Skills section: the title with where they are installed, Check again
- * and Update all (its confirmation opens under the title), the table, the
- * last run and a failed usage read.
+ * The Skills part of Tools & skills: the title — at the size of the
+ * section's other titles, Agent tools by role and Command-line tools — with
+ * where they are installed, Check again and Update all (its confirmation
+ * opens under the title), the table, the last run and a failed usage read.
  */
-function SkillsSection({ status, usage, usageError, testing, narrow, onTest, onDone, styles, theme }: {
+export function SkillsSection({ status, usage, usageError, testing, narrow, onTest, onDone, styles, theme }: {
   status: SetupStatus;
   usage: Parameters<typeof skillRowsView>[1];
   usageError: string | null;
@@ -338,7 +337,7 @@ function SkillsSection({ status, usage, usageError, testing, narrow, onTest, onD
       {narrow ? (
         <View style={{ gap: 6, marginBottom: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <Text accessibilityRole="header" style={{ flex: 1, color: colors.foreground, fontSize: 20, fontWeight: "600" }}>
+            <Text accessibilityRole="header" style={{ flex: 1, color: colors.foreground, fontSize: 15, fontWeight: "600" }}>
               Skills
             </Text>
             {checkAgain}
@@ -348,7 +347,7 @@ function SkillsSection({ status, usage, usageError, testing, narrow, onTest, onD
         </View>
       ) : (
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", columnGap: 12, rowGap: 6, marginBottom: 12 }}>
-          <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 22, fontWeight: "600" }}>
+          <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>
             Skills
           </Text>
           <Text style={{ flex: 1, minWidth: 200, color: colors.foregroundMuted, fontSize: 14 }}>{skillsHeaderText(status.skills.dirs)}</Text>
@@ -396,62 +395,4 @@ export function useToolsQueries() {
       usage: { queryKey: SKILLS_USAGE_QUERY_KEY, queryFn: () => readUsage({ sinceDays: SKILLS_USAGE_DAYS }), staleTime: TOOLS_STALE_MS },
     };
   }, [getStatus, readUsage]);
-}
-
-export function ToolsScreen({ theme, layout, status: statusStrip }: SettingsScreenProps) {
-  const styles = useMemo(() => dashboardStyles(theme, layout.compact), [theme, layout.compact]);
-  const queries = useToolsQueries();
-  const status = useQuery(queries.status);
-  const usage = useQuery(queries.usage);
-  const queryClient = useQueryClient();
-  const data = status.data;
-  // Check again, and every install's end: the tools are run anew (`fresh`), not read from the server's keep.
-  const refetch = () => {
-    void queryClient.fetchQuery({ ...queries.status, queryFn: () => queries.read(true), staleTime: 0 });
-    void usage.refetch();
-  };
-
-  return (
-    <ScrollView style={styles.screen} contentContainerStyle={sectionContentStyle(1040, layout.compact)}>
-      {statusStrip}
-      {status.isPending ? <ActivityIndicator color={styles.spinner.color} /> : null}
-      {status.isError ? (
-        <ToneText tone="danger" styles={styles} theme={theme}>
-          {errorMessageOf(status.error)}
-        </ToneText>
-      ) : null}
-      {data === undefined ? null : (
-        <>
-          <SkillsSection
-            status={data}
-            usage={usage.data?.skills ?? null}
-            usageError={usage.isError ? errorMessageOf(usage.error) : null}
-            testing={status.isFetching}
-            narrow={layout.compact}
-            onTest={refetch}
-            onDone={refetch}
-            styles={styles}
-            theme={theme}
-          />
-          <View style={{ gap: layout.compact ? 8 : 12 }}>
-            <SettingsSectionHeading title="Agent tools by role" meaning={null} state={null} size="group" compact={layout.compact} styles={styles} theme={theme} />
-            <AgentToolsTable rows={agentToolsRows(data)} compact={layout.compact} styles={styles} theme={theme} />
-          </View>
-          <View>
-            <View style={{ marginBottom: layout.compact ? 8 : 12 }}>
-              <SettingsSectionHeading title="Command-line tools" meaning={null} state={null} size="group" compact={layout.compact} styles={styles} theme={theme} />
-            </View>
-            {data.tools
-              .filter((tool) => BEADS_TOOL_IDS.has(tool.id))
-              .map((tool, index) => (
-                <ToolCard key={tool.id} tool={tool} first={index === 0} compact={layout.compact} styles={styles} theme={theme} onInstalled={refetch} />
-              ))}
-            <Text style={{ marginTop: 12, color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              {`Newest versions as of ${data.latestCheckedOn}; paseo-bm does not look them up online.`}
-            </Text>
-          </View>
-        </>
-      )}
-    </ScrollView>
-  );
 }

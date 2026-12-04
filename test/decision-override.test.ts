@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { INBOX_DIR_NAME, createAlertStore } from "../plugin/server/alert-store";
-import { createAutonomyStore } from "../plugin/server/autonomy-store";
 import { createQuestionDecisionDelivery } from "../plugin/server/decision-delivery";
 import { handleDecisionsOverride, type DecisionOverrideDeps } from "../plugin/server/decision-override";
 import { handleDecisionsAnswer, registerDecisionRpcs, settledByKind, type OnDecisionsSettled } from "../plugin/server/decision-rpc";
@@ -19,12 +18,8 @@ import {
 } from "../plugin/server/inbox-seen-store";
 import { handleInboxDigest, handleInboxSeen, type InboxRpcDeps } from "../plugin/server/inbox-rpc";
 import { createNoticeQueue } from "../plugin/server/notice-queue";
-import { answerNoticeOf, createOrchestratorDecisionDelivery } from "../plugin/server/orchestrator-decisions";
 import { createOverrideDelivery, overrideAnswersMessageOf, overrideKindOf } from "../plugin/server/override-delivery";
-import { resolveAtOpen } from "../plugin/server/policy-resolve";
-import { createPrecedentStore } from "../plugin/server/precedent-store";
-import { decideRefusalOf, levelOf, modeOf } from "../plugin/shared/autonomy";
-import { agreementLedger } from "../plugin/shared/autonomy-ledger";
+import { createMissionAutonomyStore } from "../plugin/server/mission-autonomy-store";
 import { DashboardError, INBOX_DIGEST_MAX, decisionsOverrideRpc, inboxDigestRpc, inboxSeenRpc } from "../plugin/shared/contracts";
 import { isDecidedForOwner, overrideDecisionOf, overrideIdOf, overrideRefusalOf } from "../plugin/shared/decision-override";
 import {
@@ -38,7 +33,6 @@ import {
   type Decision,
   type DecisionOption,
 } from "../plugin/shared/decisions";
-import { precedentResolutionOf } from "../plugin/shared/precedents";
 import { MANAGER, WORKER, WORKSPACE_ID, msg, turn } from "./fixtures/orchestrator-traces";
 import { fakePaseo } from "./helpers/fake-paseo";
 
@@ -46,12 +40,12 @@ import { fakePaseo } from "./helpers/fake-paseo";
  * The Inbox's Decided for you and its Override (autonomy design §B.7, §B.9;
  * PRD REQ-125, REQ-123 b; bead `bm-autonomy-phase2-t9lm.15`):
  *
- * - `inbox.seen` / `inbox.digest`: what the owner's policy and precedents
- *   answered since the owner last looked, the last look kept on disk.
+ * - `inbox.seen` / `inbox.digest`: what the mission's Main answered since the
+ *   owner last looked, the last look kept on disk (ADR-053 decision 3).
  * - `decisions.override`: a new owner decision `r:<uuid>` that supersedes the
  *   delegated one, counts as an override (reversal `overridden`, recorded
- *   only: no cell or level changes, ADR-025), is never answered by a precedent, the policy or the
- *   Orchestrator, and whose answer reaches the agent concerned.
+ *   only: no switch, cell or level changes, ADR-025), stays open for the owner, and whose
+ *   answer reaches the agent concerned.
  *
  * A temporary data folder, the one fake Paseo and a private notice queue.
  * Never the real HOME or a daemon.
@@ -155,10 +149,6 @@ function storeAnswered(decision: Decision, answer: Omit<AnswerInput, "at">, minu
   return stored(decision.id);
 }
 
-function delegate(decisionClass: "scope" | "environment" | "reversible-technical"): void {
-  createAutonomyStore(home).set({ workspaceId: WORKSPACE_ID, class: decisionClass, mode: "delegate", confirmed: true }, minutesBefore(60));
-}
-
 function codeOf(run: () => unknown): string | null {
   try {
     run();
@@ -238,7 +228,6 @@ describe("the override record (shared/decision-override.ts)", () => {
 
 describe("decisions.override (autonomy design §B.7, §B.9)", () => {
   it("opens a new owner decision that supersedes the delegated one and is open for the owner; the delegated answer stands", () => {
-    delegate("scope");
     const delegated = storeAnswered(scopeQuestion(), BY_POLICY);
 
     const out = handleDecisionsOverride({ id: delegated.id }, deps());
@@ -254,24 +243,21 @@ describe("decisions.override (autonomy design §B.7, §B.9)", () => {
     expect(decisions().list({ statuses: ["open"] }).map((decision) => decision.id)).toEqual(["r:override-1"]);
   });
 
-  it("counts as an override and is only recorded (ADR-025): the cells, the level and the alerts are untouched", () => {
-    createAutonomyStore(home).setLevel({ workspaceId: WORKSPACE_ID, level: 2 }, minutesBefore(60));
-    const policyBefore = readFileSync(join(home, "autonomy", "policy.json"), "utf8");
-    const delegated = storeAnswered(scopeQuestion(), BY_POLICY);
+  it("counts as an override and is only recorded (ADR-025): the mission's switch, its cells and level, and the alerts are untouched", () => {
+    const mission = "mis-00000000a1";
+    createMissionAutonomyStore(home, { now: () => new Date(minutesBefore(60)) }).setSwitch(mission, "effects");
+    const switchFile = join(home, "missions", "autonomy.json");
+    const switchBefore = readFileSync(switchFile, "utf8");
+    const delegated = storeAnswered(scopeQuestion(), BY_MAIN);
     handleDecisionsOverride({ id: delegated.id }, deps());
 
-    expect(readFileSync(join(home, "autonomy", "policy.json"), "utf8")).toBe(policyBefore);
-    const policy = createAutonomyStore(home).read();
-    expect(modeOf(policy, WORKSPACE_ID, "scope")).toBe("delegate");
-    expect(levelOf(policy, WORKSPACE_ID)).toBe(2);
+    expect(readFileSync(switchFile, "utf8")).toBe(switchBefore);
+    expect(createMissionAutonomyStore(home).switchOf(mission)).toBe("effects");
     expect(createAlertStore(home).list()).toEqual([]);
-    // A-4's figure: the ledger counts it as a delegated decision overridden from the digest, the Orchestrator's.
-    const [cell] = agreementLedger(decisions().list()).delegated;
-    expect(cell).toMatchObject({ class: "scope", by: "policy", predictor: "orchestrator", count: 1, overridden: 1, reversals: 1 });
+    expect(stored(delegated.id).reversals).toEqual([{ kind: "overridden", at: NOW.toISOString(), ref: "r:override-1" }]);
   });
 
   it("pressed again, returns the same override", () => {
-    delegate("scope");
     const delegated = storeAnswered(scopeQuestion(), BY_POLICY);
     const first = handleDecisionsOverride({ id: delegated.id }, deps());
     const again = handleDecisionsOverride({ id: delegated.id }, deps());
@@ -289,20 +275,10 @@ describe("decisions.override (autonomy design §B.7, §B.9)", () => {
     expect(stored(delegated.id).reversals).toHaveLength(1);
   });
 
-  it("overrides a precedent's answer too; a class that was not delegated stays as it is", () => {
+  it("overrides a precedent's answer an earlier build stored too", () => {
     const delegated = storeAnswered(scopeQuestion(), { by: "precedent", via: "inbox", optionKey: "a", class: "scope", precedentId: "p:1", reason: 'The owner\'s precedent on "date-format", saved 2026-09-20' });
     const out = handleDecisionsOverride({ id: delegated.id }, deps());
     expect(out.decision).toMatchObject({ status: "open", supersedes: delegated.id });
-    expect(modeOf(createAutonomyStore(home).read(), WORKSPACE_ID, "scope")).toBe("owner");
-  });
-
-  it("the owner's answer to the override of a precedent's answer supersedes that precedent (REQ-124 c)", async () => {
-    const precedent = createPrecedentStore(home).save({ scope: WORKSPACE_ID, subject: "date-format", text: "dd/mm/yyyy", sourceDecisionId: null, expiresInDays: 30 }, new Date(minutesBefore(60))).precedent;
-    const delegated = storeAnswered(scopeQuestion(), { by: "precedent", via: "inbox", optionKey: "a", class: "scope", precedentId: precedent.id, reason: "The owner's precedent" });
-    const { decision: override } = handleDecisionsOverride({ id: delegated.id }, deps());
-    await handleDecisionsAnswer({ id: override.id, optionKey: "b" }, undefined, { home, now: () => NOW, log });
-    expect(createPrecedentStore(home).get(precedent.id)?.supersededBy).toBe(override.id);
-    expect(createPrecedentStore(home).active(NOW, WORKSPACE_ID)).toEqual([]);
   });
 
   it("overrides a mission Main's answer: the override supersedes it, open for the owner; the Main's answer stands, delivered", () => {
@@ -316,12 +292,10 @@ describe("decisions.override (autonomy design §B.7, §B.9)", () => {
   });
 
   it("is refused, writing nothing, for a decision the owner answered (negative)", () => {
-    delegate("scope");
     const owners = storeAnswered(scopeQuestion(), { via: "inbox", optionKey: "b" });
     const before = readFileSync(join(home, "decisions", `${WORKSPACE_ID}.json`), "utf8");
     expect(codeOf(() => handleDecisionsOverride({ id: owners.id }, deps()))).toBe("E_DECISION_NOT_DELEGATED");
     expect(readFileSync(join(home, "decisions", `${WORKSPACE_ID}.json`), "utf8")).toBe(before);
-    expect(modeOf(createAutonomyStore(home).read(), WORKSPACE_ID, "scope")).toBe("delegate");
     expect(createAlertStore(home).list()).toEqual([]);
   });
 
@@ -343,33 +317,6 @@ describe("decisions.override (autonomy design §B.7, §B.9)", () => {
   });
 });
 
-describe("the override is the owner's own: never answered for them", () => {
-  it("resolveAtOpen skips it, even with a delegated cell and an active precedent on its subject", () => {
-    delegate("scope");
-    const delegated = storeAnswered(scopeQuestion(), BY_POLICY);
-    const { decision: override } = handleDecisionsOverride({ id: delegated.id }, deps());
-    // The owner delegates the class again and saves a precedent on the subject before answering.
-    delegate("scope");
-    createPrecedentStore(home).save({ scope: WORKSPACE_ID, subject: "date-format", text: "dd/mm/yyyy", sourceDecisionId: null, expiresInDays: 30 }, NOW);
-    const precedents = createPrecedentStore(home).active(NOW, WORKSPACE_ID);
-    expect(precedentResolutionOf({ ...override, id: "q:x:Q1" }, precedents, NOW)?.kind).toBe("resolve");
-
-    const atOpen = resolveAtOpen(override, { home, now: NOW, log });
-    expect(atOpen).toEqual({ decision: override, answered: null, by: null, precedent: null });
-    expect(stored(override.id)).toMatchObject({ status: "open", answer: null });
-    expect(precedentResolutionOf(override, precedents, NOW)).toBeNull();
-  });
-
-  it("the Orchestrator neither decides nor predicts it", () => {
-    delegate("scope");
-    const delegated = storeAnswered(scopeQuestion(), { ...BY_POLICY, reason: "The owner writes dates day first." });
-    const { decision: override } = handleDecisionsOverride({ id: delegated.id }, deps());
-    delegate("scope");
-    const policy = { ...createAutonomyStore(home).read(), challenger: { [WORKSPACE_ID]: true } };
-    expect(decideRefusalOf(policy, override)).toContain("is the owner's override of an answer made for them");
-  });
-});
-
 // ---------------------------------------------------------------------------
 // Delivery of the owner's answer to an override.
 // ---------------------------------------------------------------------------
@@ -388,13 +335,11 @@ const FALLBACK_REFUSES: FallbackAct = async () => {
 function world(act: FallbackAct = FALLBACK_REFUSES, agents: ReadonlyArray<(typeof AGENTS)[number]> = AGENTS) {
   const fake = fakePaseo({ agents, workspaces: [{ id: WORKSPACE_ID, directory: "/work/invoice-app" }] });
   const queue = createNoticeQueue({ log });
-  const orchestrator = createOrchestratorDecisionDelivery({ home: () => home, now: () => NOW, log, queue });
   const fallback = createFallbackDecisionDelivery(act, { home: () => home, now: () => NOW, log });
-  const overrideDelivery = createOverrideDelivery({ home: () => home, now: () => NOW, log, queue, orchestrator, fallback });
+  const overrideDelivery = createOverrideDelivery({ home: () => home, now: () => NOW, log, queue, fallback });
   const onSettled: OnDecisionsSettled = settledByKind(
     {
       question: createQuestionDecisionDelivery({ home: () => home, now: () => NOW, log, queue }).onSettled,
-      orchestrator,
       fallback,
       override: overrideDelivery.onSettled,
     },
@@ -406,7 +351,6 @@ function world(act: FallbackAct = FALLBACK_REFUSES, agents: ReadonlyArray<(typeo
 
 describe("the owner's answer to an override reaches the agent concerned", () => {
   it("a Worker's question: the Worker gets the corrected answer as a BM-ANSWERS block, and the override records it", async () => {
-    delegate("scope");
     const delegated = storeAnswered(scopeQuestion(), BY_POLICY);
     const { decision: override } = handleDecisionsOverride({ id: delegated.id }, deps());
     const { fake, answer } = world();
@@ -476,7 +420,7 @@ describe("the owner's answer to an override reaches the agent concerned", () => 
     await vi.waitFor(() => expect(createAlertStore(home).list({ open: true, kinds: ["delivery-dropped"] })).toHaveLength(1));
   });
 
-  it("an Orchestrator decision: the new choice's prepared command goes on the override's authority", async () => {
+  it("an Orchestrator decision an earlier build stored: no override is opened or answered, and the retired Orchestrator's command is never sent (ADR-053 decision 1)", async () => {
     const hold: DecisionOption = {
       key: "b",
       label: "Keep the fix on its branch",
@@ -502,23 +446,27 @@ describe("the owner's answer to an override reaches the agent concerned", () => 
       prediction: openingPrediction([merge, hold]),
     });
     const delegated = storeAnswered(asked, { ...BY_POLICY, class: "reversible-technical", reason: "The review passed." });
-    const { decision: override } = handleDecisionsOverride({ id: delegated.id }, deps());
-    expect(override.id).toBe("r:override-1");
-    const { fake, answer } = world();
+    const before = readFileSync(join(home, "decisions", `${WORKSPACE_ID}.json`), "utf8");
+    // A new override of it is refused, writing nothing: nobody is left to take the corrected answer.
+    expect(overrideRefusalOf(delegated)).toEqual({
+      refusal: "settled",
+      message: `decision ${delegated.id} went to the retired Orchestrator; nothing would deliver a corrected answer, so it cannot be overridden`,
+    });
+    expect(codeOf(() => handleDecisionsOverride({ id: delegated.id }, deps()))).toBe("E_DECISION_SETTLED");
+    expect(readFileSync(join(home, "decisions", `${WORKSPACE_ID}.json`), "utf8")).toBe(before);
 
-    await answer({ id: override.id, optionKey: "b" });
-    expect(fake.sends).toHaveLength(1);
-    expect(fake.sends[0]!.id).toBe(MANAGER);
-    const block = fake.sends[0]!.text;
-    expect(block).toContain("BM-COMMAND");
-    expect(block).toContain("authority: decision:r:override-1");
-    expect(block).toContain("Keep the invoice fix on its branch for now; do not merge it yet.");
-    expect(stored(override.id).delivery).toMatchObject({ to: MANAGER, outcome: "sent" });
+    // An override an earlier build opened is never answered: nothing is recorded or sent.
+    const opened = decisions().open(overrideDecisionOf(delegated, { id: "r:override-earlier", at: minutesBefore(10) })).decision;
+    const { fake, answer, overrideDelivery } = world();
+    await expect(answer({ id: opened.id, optionKey: "b" })).rejects.toMatchObject({ code: "E_DECISION_SETTLED" });
+    expect(stored(opened.id)).toMatchObject({ status: "open", answer: null, delivery: null });
 
-    // Without a command, the Orchestrator's BM-ANSWER names what the override replaces.
-    const notice = answerNoticeOf({ ...stored(override.id), options: [{ ...hold, action: undefined }] });
-    expect(notice).toContain(`decisionId: ${override.id}`);
-    expect(notice).toContain(`overrides: ${delegated.id}, answered earlier for the owner; this answer replaces that one`);
+    // One an earlier build answered that reaches the delivery anyway is only logged.
+    const answered = answerDecision(opened, { via: "inbox", optionKey: "b", at: minutesBefore(5) });
+    if (!answered.ok) throw new Error("fixture");
+    await overrideDelivery.onSettled([answered.decision], { paseo: fake.paseo });
+    expect(fake.sends).toEqual([]);
+    expect(logs).toContain(`[paseo-bm] override ${opened.id} corrects a decision of the retired Beads Orchestrator; nothing was delivered.`);
   });
 
   it("a fallback incident: the chosen action goes to fallback.act for the same incident, recorded failed once the incident moved on", async () => {
@@ -558,7 +506,6 @@ describe("a corrected answer to a Worker has a Worker answer's guarantees (§A.6
 
   /** The owner overrides the policy's answer to Q1 and answers the override with b, in this world. */
   async function overrideAnswered(w: ReturnType<typeof world>): Promise<string> {
-    delegate("scope");
     const delegated = storeAnswered(scopeQuestion(), BY_POLICY);
     const { decision: override } = handleDecisionsOverride({ id: delegated.id }, deps());
     await w.answer({ id: override.id, optionKey: "b" });
@@ -594,7 +541,6 @@ describe("a corrected answer to a Worker has a Worker answer's guarantees (§A.6
 
   it("is delivered again once per plugin run, through the materialiser's afterTurn, while undelivered or queued", async () => {
     // Left by an earlier run: one queued when the plugin reloaded, one answered with no Paseo handle to deliver it.
-    delegate("scope");
     const queuedId = handleDecisionsOverride({ id: storeAnswered(scopeQuestion(1), BY_POLICY).id }, deps()).decision.id;
     const lostId = handleDecisionsOverride({ id: storeAnswered(scopeQuestion(2), BY_POLICY).id }, deps()).decision.id;
     for (const id of [queuedId, lostId]) decisions().transition(id, (decision) => answerDecision(decision, { via: "inbox", optionKey: "b", at: NOW.toISOString() }), WORKSPACE_ID);
@@ -624,12 +570,14 @@ describe("an override of a Worker's question expires with its request (§A.3; be
   const finished = (requestId: string) => ["BM-REPORT", `requestId: ${requestId}`, "phase: finished", "tier: Medium", "buildAndTests: npm test: pass", "blockers: none"].join("\n");
 
   it("at the request's finished report, as its open questions; not one asked after it, another request's, nor an Orchestrator decision's", async () => {
-    delegate("scope");
     const override = (decision: Decision, at = NOW) => handleDecisionsOverride({ id: storeAnswered(decision, BY_POLICY).id }, deps({ now: () => at })).decision.id;
     const expiring = override(scopeQuestion(1));
     const askedAfter = override(scopeQuestion(2), new Date(later(10)));
     const otherRequest = override(scopeQuestion(1, { id: `q:${OTHER_REQUEST}:Q1`, requestId: OTHER_REQUEST }));
-    const ofOrchestrator = override(scopeQuestion(1, { id: "o:merge-1", askedBy: { role: "orchestrator", agentId: ORCHESTRATOR }, round: null }));
+    // An override of an Orchestrator decision is no longer opened (ADR-053 decision 1): this one an earlier build opened.
+    const ofOrchestrator = decisions().open(
+      overrideDecisionOf(storeAnswered(scopeQuestion(1, { id: "o:merge-1", askedBy: { role: "orchestrator", agentId: ORCHESTRATOR }, round: null }), BY_POLICY), { id: "r:override-o", at: NOW.toISOString() }),
+    ).decision.id;
 
     const record = turn({ agentId: MANAGER, role: "manager", workspaceId: WORKSPACE_ID, endedAt: later(5), sent: [msg(MANAGER, later(5), finished(REQUEST), "agent")] });
     const outcome = await materialiseTurn(record, { home, now: () => new Date(later(6)), log });
@@ -707,13 +655,13 @@ describe("inbox.seen: when the owner last looked, kept on disk (§B.9)", () => {
   });
 });
 
-describe("inbox.digest: what was decided for the owner since they last looked (§B.7; REQ-125 a)", () => {
+describe("inbox.digest: what the mission's Main decided for the owner since they last looked (§B.7; REQ-125 a; ADR-053 decision 3)", () => {
   const rpcDeps: () => InboxRpcDeps = () => ({ home, log });
 
-  it("lists the policy's and the precedents' answers after `since`, the latest first; never an owner's answer", () => {
-    storeAnswered(scopeQuestion(1), BY_POLICY, 30);
-    storeAnswered(scopeQuestion(2), { by: "precedent", via: "inbox", optionKey: "a", class: "scope", precedentId: "p:1", reason: "The owner's precedent" }, 10);
-    storeAnswered(scopeQuestion(3), { ...BY_POLICY, reason: "Day first, as the owner writes." }, 5);
+  it("lists the Main's answers after `since`, the latest first; never an owner's answer", () => {
+    storeAnswered(scopeQuestion(1), BY_MAIN, 30);
+    storeAnswered(scopeQuestion(2), BY_MAIN, 10);
+    storeAnswered(scopeQuestion(3), { ...BY_MAIN, reason: "Day first, as the owner writes." }, 5);
     storeAnswered(scopeQuestion(4), { via: "inbox", optionKey: "b" }, 2);
     decisions().open(scopeQuestion(5));
 
@@ -721,26 +669,26 @@ describe("inbox.digest: what was decided for the owner since they last looked (�
     expect(inboxDigestRpc.output.parse(all)).toEqual(all);
     expect(all.decisions.map((decision) => decision.id)).toEqual([3, 2, 1].map((n) => `q:${REQUEST}:Q${n}`));
     expect(all.truncated).toBe(false);
-    expect(all.decisions[0]!.answer).toMatchObject({ by: "policy", reason: "Day first, as the owner writes." });
+    expect(all.decisions[0]!.answer).toMatchObject({ by: "main", reason: "Day first, as the owner writes." });
 
     expect(handleInboxDigest({ since: minutesBefore(15) }, rpcDeps()).decisions.map((decision) => decision.id)).toEqual([`q:${REQUEST}:Q3`, `q:${REQUEST}:Q2`]);
     expect(handleInboxDigest({ since: minutesBefore(1) }, rpcDeps()).decisions).toEqual([]);
     expect(handleInboxDigest({ workspaceId: "wks_other" }, rpcDeps()).decisions).toEqual([]);
   });
 
-  it("lists a mission Main's answer (missions design §8) beside the policy's, as stored", () => {
+  it("lists a mission Main's answer (missions design §8) as stored, and no longer an earlier build's answer by the policy or a precedent", () => {
     storeAnswered(scopeQuestion(1), BY_POLICY, 30);
     storeAnswered(scopeQuestion(2), BY_MAIN, 10);
     storeAnswered(scopeQuestion(3), { via: "inbox", optionKey: "b" }, 5);
+    storeAnswered(scopeQuestion(4), { by: "precedent", via: "inbox", optionKey: "a", class: "scope", precedentId: "p:1", reason: "The owner's precedent" }, 4);
     const out = handleInboxDigest({}, rpcDeps());
     expect(inboxDigestRpc.output.parse(out)).toEqual(out);
-    expect(out.decisions.map((decision) => decision.id)).toEqual([`q:${REQUEST}:Q2`, `q:${REQUEST}:Q1`]);
+    expect(out.decisions.map((decision) => decision.id)).toEqual([`q:${REQUEST}:Q2`]);
     expect(out.decisions[0]!.answer).toMatchObject({ by: "main", via: "main", reason: "The mission's charter writes dates day first." });
   });
 
   it("keeps an overridden decision, naming its override; the override itself is the owner's", () => {
-    delegate("scope");
-    const delegated = storeAnswered(scopeQuestion(), BY_POLICY);
+    const delegated = storeAnswered(scopeQuestion(), BY_MAIN);
     const { decision: override } = handleDecisionsOverride({ id: delegated.id }, deps());
     const out = handleInboxDigest({}, rpcDeps());
     expect(out.decisions.map((decision) => decision.id)).toEqual([delegated.id]);
@@ -750,7 +698,7 @@ describe("inbox.digest: what was decided for the owner since they last looked (�
   it("stops at INBOX_DIGEST_MAX and reads as none without a usable data folder", () => {
     // Written in one file, as the store writes it: one write per decision would only make the test slow.
     const entries = Array.from({ length: INBOX_DIGEST_MAX + 1 }, (_, index) => {
-      const answered = answerDecision(scopeQuestion(index + 1), { ...BY_POLICY, at: minutesBefore(index % 50) });
+      const answered = answerDecision(scopeQuestion(index + 1), { ...BY_MAIN, at: minutesBefore(index % 50) });
       if (!answered.ok) throw new Error("fixture");
       return answered.decision;
     });
@@ -759,7 +707,7 @@ describe("inbox.digest: what was decided for the owner since they last looked (�
     const out = handleInboxDigest({}, rpcDeps());
     expect(out.decisions).toHaveLength(INBOX_DIGEST_MAX);
     expect(out.truncated).toBe(true);
-    expect(handleInboxDigest({}, { env: { PASEO_BM_HOME: "relative/path" }, homedir: () => root })).toEqual({ decisions: [], truncated: false, interventions: [], interventionsTruncated: false });
+    expect(handleInboxDigest({}, { env: { PASEO_BM_HOME: "relative/path" }, homedir: () => root })).toEqual({ decisions: [], truncated: false });
   });
 
   it("refuses a `since` that is not a time", () => {

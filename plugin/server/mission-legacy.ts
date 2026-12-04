@@ -40,9 +40,9 @@ import type { EnsureRolesResult } from "./setup-roles";
 import { createBindingStore, type BindingStore } from "./agent-bindings";
 import { listAllAgents, roleOfAgent, roleOfProvider } from "./agent-role";
 import { VERSION_LABEL, ensureManager, ensureRolesFor, findLiveManagers, findMain, setupNoticeFor, type EnsureManagerResult, type ManagerAgentSnapshot } from "./manager";
+import { startNewMissionSwitch } from "./mission-autonomy-store";
 import { createMissionRoster, requestIndexOf } from "./mission-roster";
 import { replaceMain } from "./mission-replace";
-import { offerMerges } from "./mission-ownership";
 import { MISSION_CODE_PATTERN, createMissionStore, journalQuietly, type Mission } from "./mission-store";
 import { placementEntryOf } from "./placements";
 import { newWorkerPlaceOf, type NewWorkerPlace } from "./placement-create";
@@ -126,6 +126,8 @@ function writeLegacyMission(home: string, workspaceId: string, folder: string | 
   const code = legacyCodeOf(name, (candidate) => open.has(candidate));
   const made = store.create({ code, name, goal: "", repos: [workspaceId], createdBy: "legacy", legacyWorkspaceId: workspaceId, mainId });
   if (!made.ok) throw new Error(made.reasons.join("; "));
+  // ADR-053 decision 3: a new mission starts where the owner's earlier repository policy implied.
+  startNewMissionSwitch(home, made.mission.missionId, undefined, { log: logOf(deps), ...(deps.now === undefined ? {} : { now: deps.now }) });
   journalQuietly(
     store,
     made.mission.missionId,
@@ -200,9 +202,7 @@ export function createLegacyMigration(deps: MissionsHomeDeps = {}) {
         const agents = await listAllAgents((options) => handle.agents.list(options), { includeArchived: false });
         const workspaces = new Set(agents.filter((agent) => roleOfAgent(agent)?.role === "manager").map((agent) => agent.workspaceId));
         for (const workspaceId of workspaces) if (typeof workspaceId === "string" && workspaceId !== "") await migrateWorkspace(handle, workspaceId, deps);
-        // Mission runtime design §5.2: every open mission is offered the merge of an older one-repo mission of its repos, once per pair.
         const home = dataHome(deps);
-        if (home !== null) for (const entry of createMissionStore(home).list()) if (entry.state === "open") offerMerges(home, entry.missionId, { now: deps.now?.() ?? new Date(), log: logOf(deps) });
         // ADR-034 decision 6: the Mission-List project, and a workspace for every open mission of the owner or the orchestrator.
         if (home !== null && typeof handle.workspaces?.open === "function") {
           await ensureMissionsHome(handle, deps);

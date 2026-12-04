@@ -45,7 +45,7 @@
  * Never throws: a failure is one log line.
  */
 import { sliceLastTurn } from "./collector";
-import { agentsOf, type OrchestratorStatePaseo } from "./orchestrator-state";
+import { agentsOf, type AgentWalkPaseo } from "./agent-walk";
 import { baseProviderOf } from "./role-instructions";
 import { enqueue as enqueueNotice, type NoticeOutcome, type NoticePaseo } from "./notice-queue";
 import { dataHome, errorText } from "./rpc-kit";
@@ -194,7 +194,7 @@ export function createInterruptionWatch(deps: InterruptionWatchDeps = {}): Inter
     if (last !== undefined && now() - last < INTERRUPT_COOLDOWN_MS) return;
     const base = await baseProvider(paseo, alias);
     if (base === null || !PROVIDERS.has(base)) return;
-    const snapshot = await agentsOf(paseo as Pick<OrchestratorStatePaseo, "agents">);
+    const snapshot = await agentsOf(paseo as Pick<AgentWalkPaseo, "agents">);
     if (generation.get(agentId) !== seen) return;
     const self = snapshot.bm.find((entry) => entry.facts.id === agentId)?.facts.status ?? null;
     if (self === null || self === "running" || self === "initializing") return;

@@ -18,22 +18,25 @@ import type {
   RolesSaveFallbackInput,
   RolesSaveSettingsInput,
   RolesSettings,
-  SetupRoleWithOrchestrator,
 } from "../shared/contracts";
 import { MAX_FALLBACK_ENTRIES } from "../shared/fallback";
 import { modelFamily } from "../shared/model-family";
 import type { Badge, RoleMarkKind } from "./tone";
 import { errorMessageOf } from "./errors";
 
-/** Every role Settings → Agents shows a card for, the Orchestrator included (orchestrator design §3.1). */
-export type SetupRole = SetupRoleWithOrchestrator;
+/** Every role Settings → Agents shows a card for: the Manager, the Worker and the Reviewer (ADR-053 decision 1: no Orchestrator). */
+export type SetupRole = BmRole;
 
 export const SETUP_ROLES: ReadonlyArray<{ role: SetupRole; label: string; mark: RoleMarkKind }> = [
   { role: "manager", label: "Manager", mark: "request" },
   { role: "worker", label: "Worker", mark: "worker" },
   { role: "reviewer", label: "Reviewer", mark: "reviewer" },
-  { role: "orchestrator", label: "Orchestrator", mark: "orchestrator" },
 ];
+
+/** True for a role Settings → Agents shows; a retired role an older store still lists (the Orchestrator) is not. */
+function isSetupRole(role: string): role is SetupRole {
+  return SETUP_ROLES.some((entry) => entry.role === role);
+}
 
 // ---------------------------------------------------------------------------
 // Roles & models (delta 20260921 §4.3.1, REQ-064 a/d, REQ-063 h).
@@ -53,19 +56,11 @@ export function instructionsButtonLabel(open: boolean): string {
 
 /**
  * Above a role's instructions: what the text holds for this role, and what a
- * creation adds to it (`runtimeFactsText`): a project's own precedents for the
- * Manager and the Worker, and for the Worker and the Reviewer a line on the
- * project's action boundary when its provider has one (`boundaryPostureOf`).
+ * creation adds to it (`runtimeFactsText`): the runtime facts of the Manager
+ * and the Worker.
  */
 export function instructionsNote(role: SetupRole, label: string): string {
-  const parts =
-    role === "manager"
-      ? "its role instructions, its runtime facts and your global precedents. Created in a project, it also gets that project's precedents"
-      : role === "worker"
-        ? "its role instructions, its runtime facts and your global precedents. Created in a project, it also gets that project's precedents and may get a line on its action boundary"
-        : role === "reviewer"
-          ? "its role instructions. Created in a project, it may also get a line on its action boundary"
-          : "its role instructions";
+  const parts = role === "manager" || role === "worker" ? "its role instructions and its runtime facts" : "its role instructions";
   return `What a new ${label} is created with now: ${parts}. Running agents keep the instructions they started with.`;
 }
 
@@ -136,22 +131,26 @@ export interface RoleRow {
 
 /**
  * The rows of the section, one per role, in the order `roles.settings`
- * returned them. The Orchestrator's row has no fallback chain (orchestrator
- * design §3.1), whatever the server sends.
+ * returned them. A role Settings no longer shows (the retired Orchestrator,
+ * which an older server still lists) has no row.
  */
 export function roleRows(settings: RolesSettings, optionsOf: (provider: string) => RolesOptions | undefined): RoleRow[] {
   const chains = fallbackBlocks(settings);
-  return settings.roles.map((setting) => {
-    const known = SETUP_ROLES.find((entry) => entry.role === setting.role);
+  return settings.roles.flatMap((setting): RoleRow[] => {
+    const role: string = setting.role;
+    if (!isSetupRole(role)) return [];
+    const known = SETUP_ROLES.find((entry) => entry.role === role);
     const options = setting.baseProvider === null ? undefined : optionsOf(setting.baseProvider);
-    return {
-      role: setting.role,
-      label: known?.label ?? setting.role,
-      mark: known?.mark ?? "worker",
-      setting,
-      text: roleSettingText(setting, options),
-      fallback: chains.find((chain) => chain.role === setting.role) ?? null,
-    };
+    return [
+      {
+        role,
+        label: known?.label ?? role,
+        mark: known?.mark ?? "worker",
+        setting,
+        text: roleSettingText(setting, options),
+        fallback: chains.find((chain) => chain.role === role) ?? null,
+      },
+    ];
   });
 }
 
@@ -170,32 +169,6 @@ export function reviewerFamilyNote(settings: RolesSettings): Badge | null {
   };
   const worker = familyOf("worker");
   return worker !== null && worker === familyOf("reviewer") ? { text: SAME_FAMILY_NOTICE, tone: "warning" } : null;
-}
-
-/** The providers whose Workers and Reviewers the action boundary can hold (autonomy design §D.2; `server/role-mode.ts` `BOUNDARY_MODES`). */
-export const BOUNDARY_BASE_PROVIDERS: readonly string[] = ["claude", "codex"];
-
-/** Where the action boundary is turned on, named in each line below. */
-export const BOUNDARY_SETTINGS_POINTER = "Settings → Autonomy, per project";
-
-/**
- * Under the Worker's and the Reviewer's rows (autonomy design §D.2, §D.4,
- * change-010 C6): whether the action boundary can apply to the role. It does
- * not for a mode set by hand on the profile (the owner's mode wins) or a
- * provider left on detection — a warning; otherwise one info line pointing to
- * Settings → Autonomy, where it is turned on per project. `null` for the
- * Manager and the Orchestrator, which it never covers.
- */
-export function roleBoundaryNote(setting: RoleSetting): Badge | null {
-  if (setting.role !== "worker" && setting.role !== "reviewer") return null;
-  if (setting.modeId !== null) {
-    return { text: `Action boundary: off for this role — its mode is set by hand, so its actions are only watched, even where the boundary is on (${BOUNDARY_SETTINGS_POINTER}).`, tone: "warning" };
-  }
-  if (setting.baseProvider === null || !BOUNDARY_BASE_PROVIDERS.includes(setting.baseProvider)) {
-    const provider = setting.baseProvider === null ? "this provider" : providerLabel(setting.baseProvider);
-    return { text: `Action boundary: off for this role — ${provider} is only watched, even where the boundary is on (${BOUNDARY_SETTINGS_POINTER}).`, tone: "warning" };
-  }
-  return { text: `Action boundary: held before it runs in the projects where you turn it on (${BOUNDARY_SETTINGS_POINTER}); watched elsewhere.`, tone: "muted" };
 }
 
 /** What the Edit form holds. `null` thinking / mode means "not set". */
@@ -247,12 +220,12 @@ export function thinkingChoices(model: RoleModelOption | null | undefined): Role
 /**
  * Mode choices of a provider for a role: "Not set" first. None (the field is
  * hidden) for capability `none` or when the provider lists no mode. The
- * Reviewer and the Orchestrator on a `tiered` provider are never offered a
- * `dangerous` or `planning` mode (§4.3.3; orchestrator design §3.1).
+ * Reviewer on a `tiered` provider is never offered a `dangerous` or
+ * `planning` mode (§4.3.3).
  */
 export function modeChoices(role: SetupRole, options: RolesOptions | undefined): RoleChoice[] {
   if (options === undefined || options.capability === "none") return [];
-  const guarded = role === "reviewer" || role === "orchestrator";
+  const guarded = role === "reviewer";
   const modes = options.modes.filter((mode) => {
     if (!guarded || options.capability !== "tiered") return true;
     const tier = (mode.colorTier ?? "").toLowerCase();
@@ -399,7 +372,8 @@ export function applySavedRole(settings: RolesSettings, result: { revision: stri
 /**
  * The policy row under a role: `On a usage limit: (•) Ask me ( ) Off`. "Ask
  * me" is the default. The Auto switch was retired (ADR-022 decision 4): an
- * incident answers itself only where the owner delegates the Environment class.
+ * incident goes to its mission's Main as the mission's answer switch allows,
+ * else to the owner (ADR-053 decision 3).
  */
 export const FALLBACK_POLICY_CHOICES: ReadonlyArray<{ id: FallbackDraft["policy"]; label: string }> = [
   { id: "ask", label: "Ask me" },
@@ -408,7 +382,7 @@ export const FALLBACK_POLICY_CHOICES: ReadonlyArray<{ id: FallbackDraft["policy"
 
 /** Shown once under a role whose saved chain still had the retired Auto switch, until that chain is saved again. */
 export const FALLBACK_AUTO_RETIRED_NOTICE =
-  "Auto switch was retired: this role now asks you. Set the project to Cruise or above in Settings → Autonomy to let the Orchestrator answer it.";
+  "Auto switch was retired: this role now asks you, or its mission's Main as the mission's answer switch allows.";
 
 /** The button beside that notice: saves the chain as shown, which ends the notice. */
 export const FALLBACK_AUTO_RETIRED_ACK = "Got it";
@@ -422,13 +396,13 @@ export function fallbackAutoRetiredNotice(chain: FallbackSettings): string | nul
  * The chains to show, in role order: one block per role present in
  * `roles.settings.fallback`. The server decides which roles are offered
  * (`FALLBACK_ROLES`), so a later phase enables more blocks without a client
- * change. The Orchestrator never has one (orchestrator design §3.1).
+ * change.
  */
 export function fallbackBlocks(settings: RolesSettings): FallbackSettings[] {
   const chains = settings.fallback;
   if (chains === null || chains === undefined) return [];
   return SETUP_ROLES.flatMap((entry) => {
-    const chain = entry.role === "orchestrator" ? undefined : chains[entry.role];
+    const chain = chains[entry.role];
     return chain === undefined ? [] : [chain];
   });
 }

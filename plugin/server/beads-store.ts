@@ -242,7 +242,8 @@ export function isReady(bead: BeadRecord, beads: Map<string, BeadRecord>): boole
 }
 
 /**
- * Counts for one workspace, shaped for the `beads.stats` RPC (REQ-046a).
+ * Counts for one workspace (REQ-046a): the `stats` of `beads.list` and the
+ * figures of `workspaces.overview`.
  *
  * The buckets follow `br stats`, which was checked against two real stores
  * while this was written, and they are not all statuses:
@@ -297,46 +298,4 @@ export function beadStats(workspaceDirectory: string): BeadStats {
     skippedLines,
     present,
   };
-}
-
-/** One bead as the trace detail shows it (REQ-044a). */
-export interface BeadLookup {
-  id: string;
-  title: string | null;
-  status: string;
-  /** `updated_at` from the store; "" when the store has none. */
-  updatedAt: string;
-}
-
-/**
- * Looks up the beads a trace reported, by id.
- *
- * Ids that are no longer in the store come back in `missing` rather than
- * throwing: a bead can legitimately be gone (another repo, renamed prefix,
- * store not committed yet), and the trace must still render — the UI marks it
- * "not in store" (REQ-044d).
- */
-export function lookupBeads(
-  workspaceDirectory: string,
-  ids: readonly string[],
-): { found: BeadLookup[]; missing: string[] } {
-  if (ids.length === 0) return { found: [], missing: [] };
-  let beads: Map<string, BeadRecord>;
-  try {
-    beads = readBeads(workspaceDirectory).beads;
-  } catch {
-    // An unreadable store must not break a trace; every id is simply unknown.
-    return { found: [], missing: [...ids] };
-  }
-  const found: BeadLookup[] = [];
-  const missing: string[] = [];
-  for (const id of ids) {
-    const bead = beads.get(id);
-    if (bead === undefined) {
-      missing.push(id);
-      continue;
-    }
-    found.push({ id: bead.id, title: bead.title, status: bead.status, updatedAt: bead.updatedAt });
-  }
-  return { found, missing };
 }

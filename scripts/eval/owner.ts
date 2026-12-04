@@ -46,8 +46,8 @@
  * that chose it.
  */
 import { answersText, type Pick, type Question, type QuestionOption } from "../../plugin/shared/bm-questions.js";
+import { ownerDecisionSchema } from "../../plugin/shared/contracts/decisions.js";
 import {
-  decisionSchema,
   effectsOfAnswer,
   isAnswerable,
   needsOwnerConfirmation,
@@ -243,8 +243,10 @@ export function chooseStoredDecisionAnswer(owner: Owner, decision: Pick_<Decisio
 
 /**
  * The decisions of a `decisions.list` answer that can still be answered
- * (`open`, `needs-confirmation`), oldest asked first, each id once. An entry
- * that does not parse as a decision is left out.
+ * (`open`, `needs-confirmation`), oldest asked first, each id once: stored
+ * decisions and a mission's `m:` cards (missions design §4.1), as the
+ * contract's `ownerDecisionSchema` takes them. An entry that does not parse as
+ * a decision is left out.
  */
 export function answerableDecisions(listed: unknown): Decision[] {
   const entries = (listed !== null && typeof listed === "object" && Array.isArray((listed as { decisions?: unknown }).decisions)
@@ -255,7 +257,7 @@ export function answerableDecisions(listed: unknown): Decision[] {
   const seen = new Set<string>();
   const out: Decision[] = [];
   for (const entry of entries) {
-    const parsed = decisionSchema.safeParse(entry);
+    const parsed = ownerDecisionSchema.safeParse(entry);
     if (!parsed.success || !isAnswerable(parsed.data) || seen.has(parsed.data.id)) continue;
     seen.add(parsed.data.id);
     out.push(parsed.data);
@@ -300,6 +302,13 @@ export interface OwnerObservation {
   decisions?: readonly unknown[];
   /** `decision-rpc` only: the workspace the owner reads its decisions from when it reads them itself; absent, every workspace. */
   workspaceId?: string;
+  /**
+   * `decision-rpc` only: the run's decisions are those of these workspaces —
+   * with missions, the repo's, its mission's worktrees' and the mission id its
+   * `m:` cards are stored under. Given, the owner answers only those (and reads
+   * every workspace's when it reads them itself); it wins over `workspaceId`.
+   */
+  workspaceIds?: readonly string[];
   /** Worker questions still open (the driver drops a set once the Worker reported again). */
   workerQuestions?: readonly OpenWorkerQuestions[];
   /** Pending Paseo permission requests. Any at all: the owner acts no more. */
@@ -418,12 +427,16 @@ export const channel041: OwnerChannel = {
 export const channelDecisionRpc: OwnerChannel = {
   name: "decision-rpc",
   async step(observation, context) {
+    const scope = observation.workspaceIds !== undefined ? new Set(observation.workspaceIds) : observation.workspaceId !== undefined ? new Set([observation.workspaceId]) : null;
     const listed =
       observation.decisions ??
-      (await context.transport.rpc(DECISIONS_LIST_RPC, { scope: "inbox", ...(observation.workspaceId === undefined ? {} : { workspaceId: observation.workspaceId }) }));
+      (await context.transport.rpc(DECISIONS_LIST_RPC, {
+        scope: "inbox",
+        ...(observation.workspaceIds === undefined && observation.workspaceId !== undefined ? { workspaceId: observation.workspaceId } : {}),
+      }));
     const entries: Array<OwnerLogEntry | null> = [];
     for (const decision of answerableDecisions(listed)) {
-      if (observation.workspaceId !== undefined && decision.workspaceId !== observation.workspaceId) continue;
+      if (scope !== null && !scope.has(decision.workspaceId)) continue;
       entries.push(await context.answerDecision(decision));
     }
     return present(entries);

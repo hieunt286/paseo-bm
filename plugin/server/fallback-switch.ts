@@ -130,7 +130,7 @@ export function createWorkerSwitch(deps: SwitchDeps = {}): FallbackAction {
     serialised(async () => {
       const now = rpcDeps.now ?? deps.now ?? (() => new Date());
       const home = rpcDeps.home !== undefined ? rpcDeps.home : dataHomeOf();
-      if (home === null) throw new DashboardError("E_FALLBACK_NOT_FOUND", `${unusableDataHomeMessage()}; see Settings → Data`);
+      if (home === null) throw new DashboardError("E_FALLBACK_NOT_FOUND", `${unusableDataHomeMessage()}; see Settings → More → Data`);
       if (incident.role !== "worker") throw new DashboardError("E_FALLBACK_NO_CANDIDATE", `switching a ${incident.role} arrives in a later release`);
 
       // 1. Still pending (a second click finds it decided) and not replaced yet.

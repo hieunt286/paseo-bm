@@ -4,14 +4,14 @@ import { makeDecision } from "./helpers/decisions";
 import { decisionCardOf } from "../plugin/client/chat-card-parse";
 import { DECISION_UI_IDLE, decisionCardView, type DecisionCardView } from "../plugin/client/chat-card-decision";
 import { seedOf } from "../plugin/client/inbox-model";
-import type { OrchestratorHeaderView } from "../plugin/client/orchestrator-model";
 
 /**
  * The phone layout of the shell header and the Inbox (the MobileInbox
- * artboard, 390 wide): the header in two rows with five equal tabs, the
- * filter on its own row, option rows with the label under the key line, the
- * card's last row and a held action's buttons as equal cells. The wide
- * layout is unchanged; the existing render tests pin it.
+ * artboard, 390 wide): the header in two rows with four equal tabs, the
+ * filter on its own row, option rows with the label under the key line, and
+ * the card's last row as equal cells. The wide layout is unchanged; the
+ * existing render tests pin it. The header carries no Orchestrator status
+ * (ADR-053 decision 1).
  */
 
 // The root tsconfig has no `jsx`, so the .tsx modules load through non-literal specifiers.
@@ -19,11 +19,8 @@ const headerPath = "../plugin/client/shell-header.tsx";
 const cardPath = "../plugin/client/chat-card.tsx";
 const inboxPath = "../plugin/client/inbox.tsx";
 type Component = (props: Record<string, unknown>) => unknown;
-const { ShellHeaderBar, compactStatusText, compactTabs } = (await import(headerPath)) as {
-  ShellHeaderBar: Component;
-  compactStatusText: (text: string) => string;
-  compactTabs: (tabs: ReadonlyArray<{ key: string; label: string; accessibilityLabel?: string }>) => Array<{ key: string; label: string; accessibilityLabel?: string }>;
-};
+const header_ = (await import(headerPath)) as Record<string, unknown>;
+const { ShellHeaderBar } = header_ as { ShellHeaderBar: Component };
 const { DecisionCardBody } = (await import(cardPath)) as { DecisionCardBody: Component };
 const { InboxTitleRow, AlertRow, DigestRowView } = (await import(inboxPath)) as {
   InboxTitleRow: Component;
@@ -39,62 +36,37 @@ const flat = (style: unknown) => [style].flat(Infinity).reduce<Record<string, un
 const TABS = [
   { key: "inbox", label: "Inbox", badge: 13, accessibilityLabel: "Inbox: 13 need you" },
   { key: "missions", label: "Missions" },
-  { key: "projects", label: "Projects" },
   { key: "settings", label: "Settings" },
-  { key: "tools", label: "Tools & skills" },
 ];
-const IDLE: OrchestratorHeaderView = {
-  action: "open",
-  agentId: "agent-o",
-  warning: null,
-  replaced: null,
-  dot: "accent",
-  text: "Orchestrator idle · 2 projects watched",
-  button: null,
-} as unknown as OrchestratorHeaderView;
-const NOT_OPEN = { ...IDLE, agentId: null, action: "start", dot: "muted", text: "Orchestrator not open", button: "Start…" } as unknown as OrchestratorHeaderView;
-
-function header(view: OrchestratorHeaderView | null, compact: boolean) {
-  return renderTree(ShellHeaderBar({ tabs: TABS, selected: "inbox", onSelect: noop, view, busy: false, onPress: noop, theme, compact }));
+function header(compact: boolean) {
+  return renderTree(ShellHeaderBar({ tabs: TABS, selected: "inbox", onSelect: noop, theme, compact }));
 }
 
 describe("the shell header on a phone", () => {
-  it("is two rows: a 48px brand-and-status row, then five equal 44px tabs with the short Tools (missions design §10.1 keeps Tools)", () => {
-    const nodes = header(IDLE, true);
+  it("is two rows: a 48px brand row, then three equal 44px tabs (ADR-053 decision 8: no Projects, Tools & skills inside Settings)", () => {
+    const nodes = header(true);
     const root = nodes[0] as RNode;
     const [top, nav] = root.children as RNode[];
     expect(flat(top!.props["style"])).toMatchObject({ height: 48, paddingHorizontal: 16 });
-    expect(texts([top!])).toEqual(["Beads Manager", "Orchestrator idle"]);
+    // ADR-053 decision 1: no Orchestrator status beside the brand.
+    expect(texts([top!])).toEqual(["Beads Manager"]);
     expect(flat(nav!.props["style"])).toMatchObject({ height: 44 });
     const tabs = pressables([nav!]);
-    expect(tabs.map((tab) => tab.props["accessibilityLabel"])).toEqual(["Inbox: 13 need you", "Missions", "Projects", "Settings", "Tools & skills"]);
-    expect(texts([nav!])).toEqual(["Inbox", "13", "Missions", "Projects", "Settings", "Tools"]);
-    expect(tabs).toHaveLength(5);
+    expect(tabs.map((tab) => tab.props["accessibilityLabel"])).toEqual(["Inbox: 13 need you", "Missions", "Settings"]);
+    expect(texts([nav!])).toEqual(["Inbox", "13", "Missions", "Settings"]);
+    expect(tabs).toHaveLength(3);
     for (const tab of tabs) expect(flat(tab.props["style"])).toMatchObject({ flex: 1 });
   });
 
-  it("says Orchestrator not open with Start… when there is none", () => {
-    const nodes = header(NOT_OPEN, true);
-    expect(texts(nodes)).toEqual(expect.arrayContaining(["Orchestrator not open", "Start…"]));
-    expect(pressables(nodes).some((node) => node.props["accessibilityLabel"] === "Start the Orchestrator")).toBe(true);
-  });
-
-  it("keeps the wide bar as it was: one row, the full status and Tools & skills", () => {
-    const nodes = header(IDLE, false);
+  it("keeps the wide bar as it was: one row, the brand and the tabs, and no Orchestrator status", () => {
+    const nodes = header(false);
     expect(flat((nodes[0] as RNode).props["style"])).toMatchObject({ height: 57, flexDirection: "row" });
-    expect(texts(nodes)).toEqual(expect.arrayContaining(["Tools & skills", "Orchestrator idle · 2 projects watched"]));
+    expect(texts(nodes)).toEqual(["Beads Manager", "Inbox", "13", "Missions", "Settings"]);
+    expect(pressables(nodes)).toHaveLength(3);
   });
 
-  it("shortens the status and the Tools label only", () => {
-    expect(compactStatusText("Orchestrator idle · 2 projects watched")).toBe("Orchestrator idle");
-    expect(compactStatusText("Orchestrator not open")).toBe("Orchestrator not open");
-    expect(compactTabs(TABS).map((tab) => [tab.label, tab.accessibilityLabel])).toEqual([
-      ["Inbox", "Inbox: 13 need you"],
-      ["Missions", undefined],
-      ["Projects", undefined],
-      ["Settings", undefined],
-      ["Tools", "Tools & skills"],
-    ]);
+  it("has no short Tools label left to make: the Tools & skills tab went into Settings", () => {
+    expect(header_["compactTabs"]).toBeUndefined();
   });
 });
 
@@ -167,21 +139,6 @@ describe("the decision card on a phone", () => {
     expect(row.children.every((child) => typeof child === "string" || child.type === "Pressable")).toBe(true);
   });
 
-  it("draws a held action's Deny and Allow once as two equal buttons", () => {
-    const base = cardView();
-    const held: DecisionCardView = {
-      ...base,
-      held: true,
-      options: [
-        { ...base.options[0]!, key: "allow", label: "Allow once", primary: true, accessibilityLabel: "Answer: Allow once" },
-        { ...base.options[1]!, key: "deny", label: "Deny", primary: false, accessibilityLabel: "Answer: Deny" },
-      ],
-    };
-    const buttons = optionButtons(card(held, true, false));
-    expect(buttons.map((button) => texts([button]))).toEqual([["Deny"], ["Allow once"]]);
-    for (const button of buttons) expect(flat(button.props["style"])).toMatchObject({ flex: 1, minWidth: 0 });
-  });
-
   it("keeps the kind label whole and lets the asker truncate on the meta line", () => {
     const nodes = card(cardView(), true);
     const meta = allNodes(nodes).filter((node) => node.type === "Text" && typeof flat(node.props["style"])["fontFamily"] === "string");
@@ -221,22 +178,24 @@ describe("the Inbox on a phone", () => {
     expect(texts([inner])).toEqual(expect.arrayContaining(["Open request"]));
   });
 
-  it("draws Decided for you's Why? under the line, left aligned", () => {
+  it("draws Decided for you's Override under the line, left aligned", () => {
     const row = {
-      kind: "intervention",
-      key: "i:1",
+      key: "q:req-A:Q1",
       project: "paseo-bm site",
-      what: "Compacted Worker 9fb1584",
+      what: "Which date format? → dd/mm/yyyy",
+      where: "paseo-bm site · the Main",
       time: "3 min ago",
-      by: "Orchestrator",
+      by: "the Main",
       reason: null,
-      outcome: null,
       details: [],
-      accessibilityLabel: "Compacted Worker",
+      accessibilityLabel: "Decided for you: Which date format?",
+      decisionId: "q:req-A:Q1",
+      override: { state: "offered", label: "Override", accessibilityLabel: "Override it" },
     };
     const nodes = renderTree(DigestRowView({ row, expanded: false, onToggle: noop, onOverride: noop, state: undefined, compact: true, styles, theme }));
     const inner = (nodes[0] as RNode).children[0] as RNode;
     expect(flat(inner.props["style"])).toMatchObject({ flexDirection: "column", alignItems: "flex-start" });
-    expect(texts([inner])).toEqual(expect.arrayContaining(["Why?"]));
+    expect(texts([inner])).toEqual(expect.arrayContaining(["Override"]));
+    expect(texts([inner])).not.toContain("Why?");
   });
 });

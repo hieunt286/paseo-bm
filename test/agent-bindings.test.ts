@@ -307,12 +307,14 @@ function bindIn(store: BindingStore, role: "worker" | "manager" | "reviewer", ag
 describe("the endpoint's token paths (design §16.5)", () => {
   it("routes /mcp/<role>/<64 hex> to the role with its token, and nothing else", () => {
     const token = "a".repeat(64);
-    expect(routeOfPath(`/mcp/worker/${token}`, "s")).toEqual({ role: "worker", token });
-    expect(routeOfPath(`/mcp/manager/${token}/`, "s")).toEqual({ role: "manager", token });
-    expect(routeOfPath("/mcp/reviewer", "s")).toEqual({ role: "reviewer", token: null });
-    expect(routeOfPath(`/mcp/worker/${token.slice(1)}`, "s")).toBeNull();
-    expect(routeOfPath(`/mcp/worker/${token.toUpperCase()}`, "s")).toBeNull();
-    expect(routeOfPath(`/mcp/orchestrator/${token}`, "s")).toBeNull();
+    expect(routeOfPath(`/mcp/worker/${token}`)).toEqual({ role: "worker", token });
+    expect(routeOfPath(`/mcp/manager/${token}/`)).toEqual({ role: "manager", token });
+    expect(routeOfPath("/mcp/reviewer")).toEqual({ role: "reviewer", token: null });
+    expect(routeOfPath(`/mcp/worker/${token.slice(1)}`)).toBeNull();
+    expect(routeOfPath(`/mcp/worker/${token.toUpperCase()}`)).toBeNull();
+    // ADR-053 decision 1: the retired Orchestrator's path routes nowhere, with or without a token.
+    expect(routeOfPath(`/mcp/orchestrator/${token}`)).toBeNull();
+    expect(routeOfPath("/mcp/orchestrator")).toBeNull();
   });
 
   it("a bound token: the tools receive its caller", async () => {

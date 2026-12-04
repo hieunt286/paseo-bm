@@ -11,7 +11,6 @@
  *   an answer's questions) are settled first, should their own hook not have
  *   (design §6.3); a wait met then is `deliver` with a `release`. Called in
  *   outbox `deliverRecord`, the answers' delivery and the override delivery.
- *   Every `BM-COMMAND` is on the list, so `command-send.ts` never asks.
  * - **At the send too** (`holdsAtSend`): a delivery queued while its Worker
  *   ran a turn goes at that turn's end, after the turn's own `blocked`
  *   report. So each gated item carries the gate into the notice queue

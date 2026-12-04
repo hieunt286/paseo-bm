@@ -1,25 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAutonomyStore } from "../plugin/server/autonomy-store";
 import { handleTracesWorkspaces, handleWorkspacesOverview } from "../plugin/server/dashboard-rpc";
 import { clearJsonFileCache } from "../plugin/server/data-files";
-import { eventScopeOf } from "../plugin/server/event-bus";
-import { handleInsightsSummary } from "../plugin/server/insights-rpc";
 import { ensureMissionsHome, missionsHomeDirOf, type MissionsPaseo } from "../plugin/server/missions-home";
-import { createMissionStore } from "../plugin/server/mission-store";
-import { orchestratorHomeOf } from "../plugin/server/orchestrator-agent";
-import { createOrchestratorTools } from "../plugin/server/orchestrator-tools";
+import { orchestratorHomeOf } from "../plugin/server/data-home";
 import { listedWorkspaces, type DashboardPaseo } from "../plugin/server/paseo-directory";
 import { resolveProjectIn } from "../plugin/server/peer-links";
 import { isPluginHome, isPluginHomeIn } from "../plugin/server/plugin-homes";
 import { workspaceOfFolder } from "../plugin/server/role-hook";
 import { appendRecord, clearTraceStoreCache, writeWorkspaceMeta } from "../plugin/server/trace-store";
-import { projectWorkspacesOf } from "../plugin/client/work-model";
-import { LEVELS } from "../plugin/shared/autonomy";
-import { DECISION_CLASSES } from "../plugin/shared/decisions";
-import { msg, turn } from "./fixtures/orchestrator-traces";
+import { projectWorkspacesOf } from "../plugin/client/mission-projects";
+import { turn } from "./fixtures/orchestrator-traces";
 import { fakePaseo } from "./helpers/fake-paseo";
 
 /**
@@ -107,48 +100,6 @@ describe("the project views leave the homes out", () => {
     expect(resolveProjectIn(listed, "/repo/api", ORCHESTRATOR_WS, home)).toMatchObject({ ok: true, workspaceId: PROJECT });
   });
 
-  it("bm_projects lists no home, and a tool naming one is refused", async () => {
-    for (const workspaceId of [PROJECT, ORCHESTRATOR_WS]) {
-      const at = "2026-09-26T10:00:00.000Z";
-      await appendRecord(location(), turn({ workspaceId, agentId: `mgr-${workspaceId}`, requestId: "req-20260926T100000Z", at, endedAt: at, sent: [msg(`mgr-${workspaceId}`, at, "A request", "user")] }));
-    }
-    const fake = daemon();
-    const tools = createOrchestratorTools({ env: { PASEO_BM_HOME: home }, homedir: () => root, now: () => NOW, redactEnv: {} });
-    tools.usePaseo(fake.paseo);
-    const answer = await tools.call("bm_projects", { sinceHours: 168, detail: "full" });
-    const projects = (JSON.parse(answer.text.slice(answer.text.indexOf("{"))) as { projects: Array<{ workspaceId: string }> }).projects;
-    expect(projects.map((project) => project.workspaceId)).toEqual([PROJECT]);
-    // The collector keeps the folder each workspace's turns ran in.
-    writeWorkspaceMeta(location(), ORCHESTRATOR_WS, { lastKnownName: "home", lastKnownDirectory: orchestratorHomeOf(home), lastSeenAt: NOW.toISOString() });
-    const note = await tools.call("bm_note", { workspaceId: ORCHESTRATOR_WS, text: "x" });
-    expect(note.ok).toBe(false);
-    expect(note.text).toContain(`${ORCHESTRATOR_WS} is a paseo-bm home, not a project`);
-  });
-
-  it("bm_projects folds a mission placement into its repo, naming the placement of its requests (delivery line design §3.1)", async () => {
-    const PLACE = "wks_place";
-    const missions = createMissionStore(home);
-    const made = missions.create({ code: "ABC", name: "Alpha", goal: "", repos: [PROJECT], createdBy: "owner", mainId: null });
-    if (!made.ok) throw new Error(made.reasons.join("\n"));
-    const placement = { repo: PROJECT, workspaceId: PLACE, directory: "/wt/m-abc-api", branch: "m/ABC/api", target: "develop", base: "origin/develop", worktreeSlug: "m-abc-api", state: "ready" as const, requestKey: "bm-place", createdAt: NOW.toISOString(), deps: { cloned: [], at: null, note: null }, integration: null };
-    missions.update(made.mission.missionId, (mission) => ({ ...mission, placements: [placement] }));
-    const requests = { [PROJECT]: "req-20260926T100000Z", [PLACE]: "req-20260926T100100Z" };
-    for (const [workspaceId, requestId] of Object.entries(requests)) {
-      const at = "2026-09-26T10:00:00.000Z";
-      await appendRecord(location(), turn({ workspaceId, agentId: `mgr-${workspaceId}`, requestId, at, endedAt: at, sent: [msg(`mgr-${workspaceId}`, at, "A request", "user")] }));
-    }
-    const fake = fakePaseo<MissionsPaseo & DashboardPaseo>({ workspaces: [{ id: PROJECT, directory: "/repo/api" }, { id: PLACE, directory: "/wt/m-abc-api" }] });
-    const tools = createOrchestratorTools({ env: { PASEO_BM_HOME: home }, homedir: () => root, now: () => NOW, redactEnv: {} });
-    tools.usePaseo(fake.paseo);
-    const answer = await tools.call("bm_projects", { sinceHours: 168, detail: "full" });
-    const projects = (JSON.parse(answer.text.slice(answer.text.indexOf("{"))) as { projects: Array<{ workspaceId: string; requests: Array<{ requestId: string; workspaceId?: string }> }> }).projects;
-    expect(projects.map((project) => project.workspaceId)).toEqual([PROJECT]);
-    expect(projects[0]!.requests.map((request) => [request.requestId, request.workspaceId ?? null]).sort()).toEqual([
-      [requests[PROJECT], null],
-      [requests[PLACE], PLACE],
-    ]);
-  });
-
   it("the overview counts and the stored workspaces leave them out, and traces.workspaces names the listed homes", async () => {
     const fake = await withMissionsHome();
     await appendRecord(location(), turn({ workspaceId: "wks-own", agentId: "main-1" }));
@@ -158,30 +109,6 @@ describe("the project views leave the homes out", () => {
     const stored = await handleTracesWorkspaces(fake.paseo, { homedir: () => root });
     expect(stored.workspaces.map((entry) => entry.workspaceId)).toEqual([PROJECT]);
     expect(stored.homes).toEqual([ORCHESTRATOR_WS, "wks-own"]);
-  });
-
-  it("Insights leaves a home's turns out", async () => {
-    const summaryWith = async (folder: string, withHome: boolean) => {
-      mkdirSync(folder, { recursive: true });
-      const at = { tracesDir: join(folder, "traces") };
-      await appendRecord(at, turn({ workspaceId: PROJECT, agentId: "mgr-1" }));
-      writeWorkspaceMeta(at, PROJECT, { lastKnownName: "api", lastKnownDirectory: "/repo/api", lastSeenAt: NOW.toISOString() });
-      if (withHome) {
-        await appendRecord(at, turn({ workspaceId: ORCHESTRATOR_WS, agentId: "main-1", turnId: "turn-2", usage: null }));
-        writeWorkspaceMeta(at, ORCHESTRATOR_WS, { lastKnownName: "home", lastKnownDirectory: orchestratorHomeOf(folder), lastSeenAt: NOW.toISOString() });
-      }
-      return handleInsightsSummary({ window: "all" }, { home: folder, now: () => NOW });
-    };
-    const other = join(root, "other");
-    expect(await summaryWith(home, true)).toEqual(await summaryWith(other, false));
-  });
-
-  it("the event scope leaves out a home the policy names", async () => {
-    await withMissionsHome();
-    const delegated = DECISION_CLASSES.find((decisionClass) => LEVELS[2]!.delegated.includes(decisionClass))!;
-    const autonomy = createAutonomyStore(home);
-    for (const workspaceId of [PROJECT, "wks-own"]) autonomy.set({ workspaceId, class: delegated, mode: "delegate", confirmed: true }, NOW.toISOString());
-    expect([...eventScopeOf(home, () => {})]).toEqual([PROJECT]);
   });
 
   it("the client's project lists leave out the homes traces.workspaces names, and wait for it", () => {

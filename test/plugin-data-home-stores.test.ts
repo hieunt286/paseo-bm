@@ -213,7 +213,7 @@ describe("a data folder that cannot be used", () => {
     unsafe();
 
     await expect(saveFallback({})).rejects.toThrow(
-      /^E_ROLE_SETTINGS_WRITE_FAILED: paseo-bm cannot use its data folder \(.+\); see Settings → Data$/,
+      /^E_ROLE_SETTINGS_WRITE_FAILED: paseo-bm cannot use its data folder \(.+\); see Settings → More → Data$/,
     );
   });
 });

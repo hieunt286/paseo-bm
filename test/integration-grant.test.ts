@@ -1,16 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { decideRefusalOf, EMPTY_AUTONOMY_POLICY } from "../plugin/shared/autonomy";
+import { deciderOf } from "../plugin/shared/authority";
 import { DashboardError, missionGetRpc } from "../plugin/shared/contracts";
 import { answerDecision, carriesPreparedChange, type Decision } from "../plugin/shared/decisions";
-import { whyIneligible } from "../plugin/shared/question-subjects";
+import { CODE_SUBJECTS, isCodeSubject } from "../plugin/shared/question-subjects";
+import { authorityFactsOf } from "../plugin/server/authority-facts";
 import { clearJsonFileCache } from "../plugin/server/data-files";
 import { handleDecisionsAnswer } from "../plugin/server/decision-rpc";
 import {
   applyIntegrationDecision,
   applyLocalMergeDecision,
-  integrationCoverOf,
   integrationFactLine,
-  integrationWindowOf,
   isIntegrationCard,
   isLocalMergeCard,
   localMergeHolds,
@@ -19,6 +18,7 @@ import {
   revokeIntegration,
   revokeLocalMerge,
 } from "../plugin/server/integration-grant";
+import { createMissionAutonomyStore } from "../plugin/server/mission-autonomy-store";
 import { createMissionDecisionStore } from "../plugin/server/mission-decisions";
 import { createMissionStore, type Placement } from "../plugin/server/mission-store";
 import { handleMissionGet, handleMissionIntegrationAsk, handleMissionIntegrationRevoke, integrationStateOf, localMergeStateOf } from "../plugin/server/missions-rpc";
@@ -30,7 +30,7 @@ import { fakePaseo } from "./helpers/fake-paseo";
 /**
  * The owner's standing integration grant (delivery line design §4.3): the
  * card opened once per mission × repo, answered by the owner's tap only, its
- * grant written on the placement, used by the boundary and revoked by the
+ * grant written on the placement, held while scoped to it, and revoked by the
  * owner with a `BM-SETTINGS` to the placement's Workers. Temporary data
  * folders and the fake Paseo handle only.
  */
@@ -122,17 +122,21 @@ describe("the integration card (§4.3)", () => {
     expect(openIntegrationCardIfNeeded(creating, notReady, "wks_none", { now: NOW, log: () => {} })).toBeNull();
   });
 
-  it("negative: no policy, level, Main, Orchestrator, chat relay or precedent answers it", () => {
+  it("negative: no policy, switch, Main, Orchestrator, chat relay or precedent answers it", () => {
     const home = dataFolder();
-    const card = openCard(home, missionIn(home));
+    const missionId = missionIn(home);
+    const card = openCard(home, missionId);
     const at = NOW.toISOString();
     expect(answerDecision(card, { by: "policy", via: "inbox", optionKey: "a", at }).ok).toBe(false);
     expect(answerDecision(card, { by: "main", via: "main", optionKey: "a", at }).ok).toBe(false);
     expect(answerDecision(card, { by: "precedent", via: "inbox", optionKey: "a", at, precedentId: "p-1" }).ok).toBe(false);
     expect(answerDecision(card, { via: "chat-manager", optionKey: "a", at }).ok).toBe(false);
     expect(carriesPreparedChange(card)).toBe(true);
-    expect(decideRefusalOf(EMPTY_AUTONOMY_POLICY, card)).not.toBeNull();
-    expect(whyIneligible(card.subject, card)).toBe('"integration" is a question paseo-bm asks you itself, once per mission and repository; no precedent answers it');
+    // ADR-053 decision 3: the owner's whatever the mission's switch, effects included.
+    createMissionAutonomyStore(home).setSwitch(missionId, "effects");
+    expect(deciderOf(card, authorityFactsOf(home))).toMatchObject({ decider: "owner" });
+    expect(isCodeSubject(card.subject) && CODE_SUBJECTS[card.subject]).toEqual({ precedent: false, askedBy: "plugin", when: "once per mission and repository" });
+    expect(card.subject).toBe("integration");
   });
 });
 
@@ -186,19 +190,14 @@ describe("the grant (§4.3)", () => {
     expect(placementOf(retired, retiredMission, REPO)?.integration).toBeNull();
   });
 
-  it("covers only integration and forge-read findings, only while granted and scoped to the placement", () => {
+  it("holds only while granted and scoped to the placement's branch and target", () => {
     const grant = { state: "granted" as const, decisionId: "m:mis-0000000001:1", grantedAt: NOW.toISOString(), revokedAt: null, scope: { remote: "origin" as const, branch: BRANCH, target: "develop" }, mr: null };
-    const push = { what: `git push ${BRANCH}`, effects: ["push" as const], unreadable: false, integration: true as const };
-    const read = { what: "glab (read)", effects: ["network" as const], unreadable: false, forgeRead: true as const };
-    const curl = { what: "curl", effects: ["network" as const], unreadable: false };
-    expect(integrationCoverOf([push, read], placement({ integration: grant }))).toBe(true);
-    expect(integrationCoverOf([push, curl], placement({ integration: grant }))).toBe(false);
-    expect(integrationCoverOf([], placement({ integration: grant }))).toBe(false);
-    expect(integrationCoverOf([push], placement())).toBe(false);
-    expect(integrationCoverOf([push], placement({ integration: { ...grant, state: "revoked", revokedAt: NOW.toISOString() } }))).toBe(false);
-    expect(integrationCoverOf([push], placement({ integration: grant, target: "main" }))).toBe(false);
-    expect(integrationWindowOf(placement({ integration: grant }))).toEqual({ grantedAt: NOW.toISOString(), revokedAt: null });
-    expect(integrationWindowOf(placement())).toBeNull();
+    const pushMr = (over: Partial<Placement>): string => integrationFactLine(placement(over)).split("push/MR: ")[1]!;
+    expect(pushMr({ integration: grant })).toBe("yes.");
+    expect(pushMr({})).toBe("no.");
+    expect(pushMr({ integration: { ...grant, state: "revoked", revokedAt: NOW.toISOString() } })).toBe("no.");
+    expect(pushMr({ integration: grant, target: "main" })).toBe("no.");
+    expect(pushMr({ integration: grant, branch: "m/ABC/other" })).toBe("no.");
   });
 });
 
@@ -217,8 +216,6 @@ describe("the revoke (§4.3, mission.integration.revoke)", () => {
     expect(enqueue.mock.calls.map((call) => [call[0], call[1], call[2].split("\n")[1]])).toEqual([["w-1", "BM-SETTINGS", "Integration: m/ABC/fe → develop; commit: yes; push/MR: no."]]);
     const line = createMissionStore(home).journal(missionId, 10, "decision").at(-1);
     expect(line).toMatchObject({ kind: "decision", by: "owner", text: "The owner revoked pushing m/ABC/fe and its merge request into develop.", ref: "m:mis-0000000001:1" });
-    // The window keeps what it covered before the revoke.
-    expect(integrationWindowOf(placementOf(home, missionId, REPO)!)).toEqual({ grantedAt: "2026-10-21T09:00:00.000Z", revokedAt: NOW.toISOString() });
   });
 
   it("the RPC revokes through the same path; no grant, no worktree or an unknown mission is E_MISSION_INVALID", async () => {
@@ -421,8 +418,10 @@ describe("the local-merge grant (ADR-045 decision 4)", () => {
     expect(answerDecision(card, { by: "precedent", via: "inbox", optionKey: "a", at, precedentId: "p-1" }).ok).toBe(false);
     expect(answerDecision(card, { via: "chat-manager", optionKey: "a", at }).ok).toBe(false);
     expect(carriesPreparedChange(card)).toBe(true);
-    expect(decideRefusalOf(EMPTY_AUTONOMY_POLICY, card)).not.toBeNull();
-    expect(whyIneligible(card.subject, card)).toBe('"local-merge" is a question paseo-bm asks you itself, once per mission and repository; no precedent answers it');
+    createMissionAutonomyStore(home).setSwitch(missionId, "effects");
+    expect(deciderOf(card, authorityFactsOf(home))).toMatchObject({ decider: "owner" });
+    expect(isCodeSubject(card.subject) && CODE_SUBJECTS[card.subject]).toEqual({ precedent: false, askedBy: "plugin", when: "once per mission and repository" });
+    expect(card.subject).toBe("local-merge");
     // Whatever reaches the applier, only the owner's own answer writes.
     await applyLocalMergeDecision({ ...answered(card, "a"), answer: { ...answered(card, "a").answer!, by: "main" } }, deps(home));
     expect(placementOf(home, missionId, REPO)?.localMerge).toBeUndefined();

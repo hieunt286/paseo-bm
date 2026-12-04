@@ -155,9 +155,9 @@ describe("what Setup says after ensure-roles", () => {
     });
   });
 
-  it("names only the roles it created, as on a machine updated from 0.4.x", () => {
-    expect(ensureRolesLine({ created: ["orchestrator"], baseProvider: "claude", model: "claude-opus-5", skipped: null })?.text).toBe(
-      "paseo-bm created its Beads Orchestrator role with defaults (claude · claude-opus-5). Change it in Agents.",
+  it("names only the roles it created, as on a machine that already had some of them", () => {
+    expect(ensureRolesLine({ created: ["reviewer"], baseProvider: "claude", model: "claude-opus-5", skipped: null })?.text).toBe(
+      "paseo-bm created its Beads Reviewer role with defaults (claude · claude-opus-5). Change it in Agents.",
     );
     expect(ensureRolesLine({ created: ["reviewer", "worker"], baseProvider: "claude", model: "claude-opus-5", skipped: null })?.text).toBe(
       "paseo-bm created its Beads Worker and Beads Reviewer roles with defaults (claude · claude-opus-5). Change them in Agents.",
@@ -166,7 +166,7 @@ describe("what Setup says after ensure-roles", () => {
 
   it("names the Reviewer's provider when it went to another model family", () => {
     const reviewer = { baseProvider: "codex", model: "gpt-5.6-sol" };
-    const created = ["manager", "worker", "reviewer", "orchestrator"];
+    const created = ["manager", "worker", "reviewer"];
     expect(ensureRolesLine({ created, baseProvider: "claude", model: "claude-opus-5", reviewer, skipped: null })?.text).toBe(
       "paseo-bm created its roles with defaults (claude · claude-opus-5; the Reviewer on codex · gpt-5.6-sol, another model family). Change them in Agents.",
     );
@@ -387,7 +387,7 @@ describe("the two questions before a cleanup", () => {
     const warning = cleanupWarning(readyStatus());
 
     expect(warning).toBe(
-      "This removes every bm-* provider and agent profile from Paseo (the four roles and their fallbacks). " +
+      "This removes every bm-* provider and agent profile from Paseo (the three roles and their fallbacks). " +
         "Agents already running on these roles will fail on their next turn: archive them first. Skills, br and bv stay.",
     );
   });

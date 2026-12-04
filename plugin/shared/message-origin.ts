@@ -47,8 +47,3 @@ export function originOf(message: { text: string; clientMessageId?: unknown }, o
   if (opts.pluginSent?.(text) === true) return "plugin-notice";
   return "owner";
 }
-
-/** Either plugin origin: a notice or a first prompt. */
-export function isPluginOrigin(origin: MessageOrigin): boolean {
-  return origin === "plugin-notice" || origin === "plugin-prompt";
-}

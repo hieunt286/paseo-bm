@@ -1,13 +1,13 @@
 import type { ManagerAgentProfile } from "../../plugin/server/manager";
 import { rolePaseoToolsPolicy } from "../../plugin/server/setup-roles";
 
-/** The four roles, in the order a set-up machine lists them. */
-export const ROLES = ["manager", "worker", "reviewer", "orchestrator"] as const;
+/** The three roles, in the order a set-up machine lists them (the Orchestrator is retired, ADR-053 decision 1). */
+export const ROLES = ["manager", "worker", "reviewer"] as const;
 export type Role = (typeof ROLES)[number];
 
-const LABELS: Record<Role, string> = { manager: "Beads Manager", worker: "Beads Worker", reviewer: "Beads Reviewer", orchestrator: "Beads Orchestrator" };
+const LABELS: Record<Role, string> = { manager: "Beads Manager", worker: "Beads Worker", reviewer: "Beads Reviewer" };
 
-/** The `bm-<role>` provider aliases of a machine that has been set up (design §6.1; orchestrator design §3.1), each extending `base`. */
+/** The `bm-<role>` provider aliases of a machine that has been set up (design §6.1), each extending `base`. */
 export function roleAliases(base = "codex", roles: readonly Role[] = ROLES): Record<string, unknown> {
   return Object.fromEntries(roles.map((role) => [`bm-${role}`, { extends: base, label: LABELS[role], paseoTools: rolePaseoToolsPolicy(role) }]));
 }

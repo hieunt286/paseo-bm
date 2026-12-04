@@ -724,36 +724,3 @@ export function journalQuietly(store: Pick<MissionStore, "appendJournal">, missi
     return null;
   }
 }
-
-/** A Main's suggestion that work belongs to a new mission (§9.6), as its journal line keeps it. */
-export interface SplitSuggestion extends SplitSuggestionFields {
-  at: string;
-  /** The Main that suggested it: its agent id (the line's `ref`). */
-  by: string;
-}
-
-/**
- * The open split suggestions of mission `missionId` (`bm_split_mission`,
- * §9.6): its `split-suggested` journal lines whose code no mission has taken
- * since — no open mission holds it, and no mission was created with it at or
- * after the suggestion. None for a closed or missing mission. Never throws.
- */
-export function openSplitSuggestionsOf(home: string, missionId: string): SplitSuggestion[] {
-  try {
-    const store = createMissionStore(home);
-    if (store.get(missionId)?.state !== "open") return [];
-    const index = store.list();
-    const taken = (code: string, at: string): boolean =>
-      index.some((entry) => {
-        if (entry.code !== code) return false;
-        if (entry.state === "open") return true;
-        const created = store.get(entry.missionId)?.createdAt;
-        return created !== undefined && Date.parse(created) >= Date.parse(at);
-      });
-    return store
-      .journal(missionId, MAX_JOURNAL_LINES, "split-suggested")
-      .flatMap((line) => (line.split !== undefined && !taken(line.split.code, line.at) ? [{ ...line.split, at: line.at, by: line.ref ?? line.by }] : []));
-  } catch {
-    return [];
-  }
-}

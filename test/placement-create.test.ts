@@ -1077,7 +1077,7 @@ describe("lanes (§19.1)", () => {
     expect(other.text).toContain(`Request ${running} is running`);
   });
 
-  it("parallel still meets the mission's budget of Workers", async () => {
+  it("parallel on the owner's word is not held back by a budget of Workers: staffing is the Main's (ADR-053 decision 3)", async () => {
     const { home, root, worktrees } = folders();
     cutOver(home);
     const world = gitWorld();
@@ -1089,8 +1089,8 @@ describe("lanes (§19.1)", () => {
     expect((await tools.call("bm_create_worker", { request: "Audit the repo.", context: [] }, mainCaller(mission.missionId))).ok).toBe(true);
     fake.setTimeline(MAIN, [{ item: { type: "user_message", text: "làm ngay nhé", clientMessageId: "m-1" }, timestamp: NOW.toISOString() }]);
     const answer = await tools.call("bm_create_worker", { request: "Fix it.", context: [], parallel: 'the owner said "làm ngay"' }, mainCaller(mission.missionId));
-    expect(answer).toEqual({ ok: false, text: "mission ABC has 1 live Workers and its budget allows 1: staffing is not delegated in this mission, so ask the owner first\nNothing was created." });
-    expect(creations).toHaveLength(1);
+    expect(answer.ok, answer.text).toBe(true);
+    expect(creations).toHaveLength(2);
   });
 });
 

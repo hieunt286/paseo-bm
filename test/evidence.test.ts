@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Evidence } from "../plugin/shared/contracts";
-import { checksVerified, isFinishedUnverified, namedChecksOf, requestFinishOf, verificationOf, type VerificationInput, type VerificationRecord } from "../plugin/shared/evidence";
+import { checksVerified, isFinishedUnverified, namedChecksOf, reportChecksOf, requestFinishOf, verificationOf, type VerificationInput, type VerificationRecord } from "../plugin/shared/evidence";
 import { checkLabelText, checksText, verificationDetailLines } from "../plugin/client/verification-view";
 import { verifiedOf } from "../plugin/server/line-state";
 
@@ -157,6 +157,8 @@ describe("a named check (design §C.2)", () => {
     expect(labelOf("`npm test | tail -5` pass", [edit("src/a.ts", 1), shell("npm test | tail -5", 2)])).toBe("self-reported");
     expect(labelOf("`npm test` pass", [edit("src/a.ts", 1), shell("npm test | tail -5", 2)])).toBe("self-reported");
     expect(labelOf("`npm test` pass", [edit("src/a.ts", 1), shell("npm test 2>&1 | tail -5", 2)])).toBe("self-reported");
+    expect(labelOf("`npm test` pass", [edit("src/a.ts", 1), shell("npm test -- --reporter=dot | tail -5", 2)])).toBe("self-reported");
+    expect(labelOf("`npm test` pass", [edit("src/a.ts", 1), shell("npm test |& tail -5", 2)])).toBe("self-reported");
   });
 
   it("counts a segment of a line joined only by && (change-008 C5)", () => {
@@ -168,10 +170,114 @@ describe("a named check (design §C.2)", () => {
   });
 
   it("does not count a segment of a line joined by ;, || or &", () => {
-    for (const line of ["npm test; echo done", "npm test || true", "npm run build; npm test", "npm test & wait"]) {
+    for (const line of ["npm test; echo done", "npm test || true", "npm run build; npm test", "npm test & wait", "npm test -- --reporter=dot || true", "npm test > log 2>&1 &", "npm test > log; cat log"]) {
       expect(labelOf("`npm test` pass", [edit("src/a.ts", 1), shell(line, 2)]), line).toBe("self-reported");
     }
     expect(labelOf("`npm test; echo done` pass", [edit("src/a.ts", 1), shell("npm test; echo done", 2)])).toBe("self-reported");
+  });
+
+  it("is detected through a redirection: the command keeps its own exit code (ADR-052 decision 3)", () => {
+    for (const line of ["npm test > log 2>&1", "npm test 2>&1", "npm test &>/tmp/out.txt", "npm test >| log", "cd /home/owner/repo && npm test > /tmp/t.log 2>&1"]) {
+      expect(labelOf("`npm test` pass", [edit("src/a.ts", 1), shell(line, 2)]), line).toBe("detected");
+    }
+    expect(labelOf("`npx vitest run x.test.ts` pass", [edit("src/a.ts", 1), shell("npx vitest run x.test.ts >/tmp/out.txt", 2)])).toBe("detected");
+    // Named with its redirection, run without it, and the reverse.
+    expect(labelOf("`npm test > log 2>&1` pass", [edit("src/a.ts", 1), shell("npm test", 2)])).toBe("detected");
+    // A failed run stays failed, redirected or not.
+    expect(labelOf("`npm test` pass", [edit("src/a.ts", 1), shell("npm test > log 2>&1", 2, { status: "failed", exitCode: 1 })])).toBe("self-reported");
+  });
+
+  it("is detected by a run of it with output-format words after, behind cd to the workspace folder, or after a runner wrapper (ADR-052 decision 3)", () => {
+    const detected = (named: string, line: string) => expect(labelOf(`\`${named}\` pass`, [edit("src/a.ts", 1), shell(line, 2)]), `${named} ← ${line}`).toBe("detected");
+    detected("npm test", "npm test -- --reporter=dot");
+    detected("npm test", "npm test --silent -- --reporter dot --no-color");
+    detected("vitest run test/a.test.ts", "npx vitest run test/a.test.ts --reporter=dot");
+    detected("vitest run test/a.test.ts", "cd /home/owner/repo && vitest run test/a.test.ts > out.txt 2>&1");
+    detected("vitest run test/a.test.ts", "pnpm exec vitest run test/a.test.ts");
+    detected("tsc --noEmit", "npx tsc --noEmit --pretty false");
+    detected("tsc --noEmit", "yarn tsc --noEmit --pretty");
+    detected("eslint .", "eslint . --format stylish --no-color");
+    detected("npm run lint", "npm run lint --loglevel warn -- --format stylish");
+    detected("npm test", "cd /home/owner/repo && npm test -- --reporter=dot");
+    detected("npm run build && npm test", "cd /home/owner/repo && npm run build && npm test -- --reporter=dot 2>&1");
+    // A flag that changes the outcome counts when the named check has it too: the words are the same.
+    detected("eslint . --max-warnings 0", "eslint . --max-warnings 0");
+    detected("npm run lint -- --quiet", "npm run lint -- --quiet --format stylish");
+    // The reused rule reads runs the same way.
+    expect(labelOf("`npm test` reused from b1", [shell("npm test -- --reporter=dot > log", 1), edit("src/a.ts", 2)])).toBe("reused");
+  });
+
+  it("is never detected by a run with a flag that changes its outcome: --max-warnings, --quiet, -q (rule 4)", () => {
+    const notDetected = (named: string, line: string) => expect(labelOf(`\`${named}\` pass`, [edit("src/a.ts", 1), shell(line, 2)]), `${named} ← ${line}`).toBe("self-reported");
+    notDetected("npm run lint", "npm run lint -- --max-warnings 999");
+    notDetected("npm run lint", "npm run lint -- --max-warnings=999");
+    notDetected("npm run lint", "npm run lint -- --quiet");
+    notDetected("npm run lint", "npm run lint -- -q");
+    notDetected("eslint . --max-warnings 0", "eslint . --max-warnings 0 --max-warnings 999");
+    notDetected("eslint .", "npx eslint . --quiet --format stylish");
+  });
+
+  it("takes a leading cd only to the workspace folder; any other cd counts only for a check named with it", () => {
+    const labelIn = (named: string, line: string, workspace: string | null = WORKSPACE) => verify(`\`${named}\` pass`, [edit("src/a.ts", 1), shell(line, 2)], {}, workspace).named[0]?.label;
+    for (const line of ["cd /home/owner/repo && npm test", "cd /home/owner/repo/ && npm test", 'cd "/home/owner/repo" && npm test', "cd . && npm test", "cd ./ && npm test -- --reporter=dot"]) {
+      expect(labelIn("npm test", line), line).toBe("detected");
+    }
+    for (const line of [
+      "cd packages/one && npm test",
+      "cd /home/owner/repo/packages/one && npm test",
+      "cd .. && npm test",
+      "cd && npm test",
+      "cd ~ && npm test",
+      "cd $DIR && npm test",
+      "cd - && npm test",
+      "cd packages/one && npm run build && npm test",
+      "cd /home/owner/repo && cd packages/one && npm test",
+      "pushd packages/one && npm test",
+    ]) {
+      expect(labelIn("npm test", line), line).toBe("self-reported");
+    }
+    // A check named with its cd: the same cd, behind the workspace's own.
+    expect(labelIn("cd packages/one && npm test", "cd packages/one && npm test -- --reporter=dot")).toBe("detected");
+    expect(labelIn("cd packages/one && npm test", "cd /home/owner/repo && cd packages/one && npm test")).toBe("detected");
+    expect(labelIn("cd packages/one && npm test", "cd packages/two && npm test")).toBe("self-reported");
+    expect(labelIn("cd packages/one && npm test", "cd packages/two && cd packages/one && npm test")).toBe("self-reported");
+    // An unknown workspace folder takes no cd prefix; a run without one, or a check named with the same cd, still counts.
+    expect(labelIn("npm test", "cd /home/owner/repo && npm test", null)).toBe("self-reported");
+    expect(labelIn("npm test", "cd . && npm test", null)).toBe("self-reported");
+    expect(labelIn("npm test", "npm test", null)).toBe("detected");
+    expect(labelIn("cd /home/owner/repo && npm test", "cd /home/owner/repo && npm test", null)).toBe("detected");
+    // The reused rule reads cd the same way.
+    expect(labelOf("`npm test` reused from b1", [shell("cd packages/one && npm test", 1), edit("src/a.ts", 2)])).toBe("self-reported");
+  });
+
+  it("is never detected by a narrower run: an extra path, test name or any flag that is not output format (rule 4)", () => {
+    const notDetected = (named: string, line: string) => expect(labelOf(`\`${named}\` pass`, [edit("src/a.ts", 1), shell(line, 2)]), `${named} ← ${line}`).toBe("self-reported");
+    notDetected("npm test", "npm test -- test/a.test.ts");
+    notDetected("npm test", "npm test -- -t foo");
+    notDetected("vitest run", "vitest run --changed");
+    notDetected("npm test", "npm test -- --reporter dot test/a.test.ts");
+    notDetected("npm test", "npm test -- --reporter=dot --grep foo");
+    for (const flag of ["--testNamePattern=foo", "--filter=pkg", "--project unit", "--shard=1/2", "--bail", "--related src/a.ts", "--changed"]) notDetected("vitest run", `npx vitest run ${flag}`);
+    notDetected("tsc", "tsc --noEmit");
+    notDetected("tsc --noEmit", "tsc --noEmit --pretty src/a.ts");
+    notDetected("eslint .", "eslint . --max-warnings many");
+    // A quiet flag after a narrowing word is still narrower.
+    notDetected("npm test", "npm test -- test/a.test.ts --reporter=dot");
+  });
+
+  it("is never detected by a different command, fewer words, a wrapper the run lacks, a leading assignment or a negation", () => {
+    const notDetected = (named: string, line: string) => expect(labelOf(`\`${named}\` pass`, [edit("src/a.ts", 1), shell(line, 2)]), `${named} ← ${line}`).toBe("self-reported");
+    notDetected("npm test", "npm run test:unit");
+    notDetected("npm test", "npm testing");
+    notDetected("npm run build", "npm run build:client");
+    notDetected("vitest run test/a.test.ts", "vitest run test/b.test.ts");
+    notDetected("vitest run test/a.test.ts --reporter=dot", "vitest run test/a.test.ts");
+    notDetected("tsc --noEmit", "tsc");
+    notDetected("tsc --noEmit", "echo tsc --noEmit");
+    notDetected("npx vitest run", "vitest run");
+    notDetected("npm test", "CI=1 npm test");
+    notDetected("npm test", "! npm test");
+    notDetected("npm test", "cd /home/owner/repo; npm test -- --reporter=dot");
   });
 
   it("keeps quoted arguments as written: a different filter is a different check", () => {
@@ -194,6 +300,23 @@ describe("a named check (design §C.2)", () => {
     const reviewer: VerificationRecord = { agentId: "agent-reviewer", endedAt: at(30), evidence: [{ ...shell("npm test", 20), agentId: "agent-reviewer" }] };
     const result = verificationOf({ report: { buildAndTests: "`npm test` pass", filesChanged: [], beadsClosed: [] }, records: [worker, reviewer], workspaceDirectory: WORKSPACE });
     expect(result.checks).toBe("detected");
+  });
+});
+
+describe("reportChecksOf", () => {
+  it("reads pass, fail, or nothing named", () => {
+    expect(reportChecksOf("npm test: 42 passed")).toBe("pass");
+    expect(reportChecksOf("npm run verify green; 0 failed, no errors")).toBe("pass");
+    expect(reportChecksOf("npm test: 2 failed")).toBe("fail");
+    // node:test's summary order, a clean run (Phase 2 live check 2026-09-30): the count after the word.
+    expect(reportChecksOf("node --test (tests 3, pass 3, fail 0)")).toBe("pass");
+    expect(reportChecksOf("tests 12, errors 0, took 0.4s")).toBe("pass");
+    expect(reportChecksOf("node --test (tests 3, pass 2, fail 1)")).toBe("fail");
+    expect(reportChecksOf("fail 0.5 of the time")).toBe("fail");
+    expect(reportChecksOf("typecheck red")).toBe("fail");
+    for (const nothing of [null, "", "not run", "`not run`", "none", "n/a", "skipped", "no tests", "- "]) expect(reportChecksOf(nothing)).toBeNull();
+    // buildAndTests keeps its backticks: a named check is not "nothing ran".
+    expect(reportChecksOf("`npm test` pass")).toBe("pass");
   });
 });
 

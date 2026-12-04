@@ -841,6 +841,23 @@ describe("after a reload", () => {
       expect(of("x".repeat(300))).toBe(`noted: message out-0000000000a1 from wrk-1: ${"x".repeat(199)}…`);
       expect(of("")).toBe("noted: message out-0000000000a1 from wrk-1");
       expect(of("link: peer-0000000000a1\nact: ack\n> Seen.", "peer-message")).toBe("noted: peer-0000000000a1 from wrk-1 (act: ack): Seen.");
+      // ADR-045 decision 7: a received's goal and acceptance come first and whole; the rest is cut.
+      const received = `BM-REPORT\nphase: received\nfilesChanged: ${"x".repeat(700)}\ngoal: ${"g".repeat(650)}\nacceptance: a; b`;
+      expect(of(received, "report")).toBe(`noted: report out-0000000000a1 from wrk-1: goal: ${"g".repeat(650)} acceptance: a; b phase: received filesChanged: ${"x".repeat(600 - 1 - "phase: received filesChanged: ".length)}…`);
+    });
+
+    it("retargetNote moves a note no delivery carried yet, and no other record", () => {
+      const home = dataFolder();
+      const outbox = createOutbox(home, { now: () => T0 });
+      const note = outbox.add(WS, { kind: "report", requestId: REQ, from: "wrk-1", to: "main-old", text: "BM-REPORT\nphase: received", noTurn: true });
+      const shown = outbox.add(WS, { kind: "report", requestId: REQ, from: "wrk-1", to: "main-old", text: "BM-REPORT\nphase: beads-done", noTurn: true });
+      outbox.markShown(WS, shown.id, T0.toISOString());
+      const pending = outbox.add(WS, { kind: "report", requestId: REQ, from: "wrk-1", to: "main-old", text: REPORT });
+      expect(outbox.retargetNote(WS, note.id, "main-new")).toMatchObject({ to: "main-new", state: "delivered", reason: "no-turn" });
+      expect(outbox.retargetNote(WS, shown.id, "main-new")).toMatchObject({ to: "main-old" });
+      expect(outbox.retargetNote(WS, pending.id, "main-new")).toMatchObject({ to: "main-old", state: "pending" });
+      expect(outbox.retargetNote(WS, "out-ffffffffffff", "main-new")).toBeNull();
+      expect(noTurnLeadOf(home, "main-new")?.text).toContain(note.id);
     });
 
     it("a note of a report or message covers no drop and no failed answer; a link's note covers as before", () => {

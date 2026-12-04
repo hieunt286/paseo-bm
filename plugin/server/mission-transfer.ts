@@ -1,7 +1,7 @@
 /**
  * One transfer function (mission runtime design §5.1, ADR-033 decision 4,
- * REQ-206): every move of requests from one mission to another — a split, a
- * legacy mission's merge, the owner's transfer card — goes through
+ * REQ-206): every move of requests from one mission to another — the
+ * owner's transfer card since ADR-053 retired splits and merges — goes through
  * `transferRequests`, so the roster, the registry and the Workers always
  * agree on who owns a request:
  *
@@ -10,11 +10,11 @@
  *    its `missionId` the target (`reassignRequests`);
  * 3. their Workers' bindings re-pointed and, when live, their parent label set
  *    (no Worker is told: every delivery resolves to the current Main). A
- *    target with no Main yet (a split, before its Main is created) gets the
+ *    target with no Main yet gets the
  *    registry's `missionId` and the bindings' mission only: the Main's
  *    creation (`replaceMain`) then points the requests and Workers at it;
  * 4. a journal `charter` line on both missions (`journal: false` leaves it to
- *    the caller, the split, which words its own);
+ *    the caller);
  * 5. both Mains told (`tellMain`, on their channel; `tell: false` likewise).
  *
  * Refused, with nothing written: an unknown or closed mission, the same
@@ -140,7 +140,7 @@ export async function transferRequests(input: TransferInput, deps: TransferDeps)
     }
     if (input.tell !== false) {
       const told: MissionAnswerDeps = { home, now: deps.now, log, paseo: deps.paseo, ...(deps.cli === undefined ? {} : { cli: deps.cli }) };
-      await tellMain(from.missionId, input.ref, `${listed} and their Workers moved to mission ${to.code} (Main ${to.mainId}): ${input.reason}. Plan without them; ask that mission with bm_ask_mission.`, told, input.by);
+      await tellMain(from.missionId, input.ref, `${listed} and their Workers moved to mission ${to.code} (Main ${to.mainId}): ${input.reason}. Plan without them; work for that mission goes to the owner with bm_owner_question and otherMission.`, told, input.by);
       await tellMain(to.missionId, input.ref, `${listed} and their Workers moved here from mission ${from.code}: ${input.reason}. They report to you now.`, told, input.by);
     }
     return { ok: true, moved: movedIds, workers };

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Accepted; amended by [ADR-008](ADR-008-role-settings-written-by-plugin.md) (decisions 1, 5) and [ADR-012](ADR-012-plugin-is-the-product.md) (decisions 1, 4, 6–8); decision 9 and part of decision 3 superseded by [ADR-020](ADR-020-paseo-tools-policy-per-role.md) |
+| Status | Accepted; amended by [ADR-008](ADR-008-role-settings-written-by-plugin.md) (decisions 1, 5) and [ADR-012](ADR-012-plugin-is-the-product.md) (decisions 1, 4, 6–8); decision 9 and part of decision 3 superseded by [ADR-020](ADR-020-paseo-tools-policy-per-role.md); amended by [ADR-052](ADR-052-lean-roles-limits-and-goals-in-prompts-procedure-in-tools.md) |
 | Date | 2026-09-15 |
 | Owner | hieu.nt10 |
 | Related | [PRD REQ-027, REQ-031, REQ-032](../product/paseo-bm-prd.md#6-functional-requirements) · [ADR-004](ADR-004-paseo-config-mutation.md) (scope expanded) · [ADR-005](ADR-005-manager-as-agent.md) · [Technical Design](../design/paseo-bm.md) |

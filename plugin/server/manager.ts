@@ -346,7 +346,7 @@ function startedBroken(snapshot: ManagerAgentSnapshot | null): boolean {
 }
 
 /**
- * Creates whatever of the four roles is missing, and turns every failure into
+ * Creates whatever of the three roles is missing, and turns every failure into
  * the one error this RPC speaks.
  *
  * A failure here stops the Manager being created on purpose: without its
@@ -386,18 +386,17 @@ export async function setupNoticeFor(paseo: ManagerPaseo, ensured: EnsureRolesRe
   const roles = rolesSentence(ensured);
   if (roles !== null) sentences.push(roles);
   if (await agentToolsOff(paseo)) {
-    sentences.push("Paseo's agent tools are off, so the Manager may not be able to create a Worker. Allow them in Settings → Agents.");
+    sentences.push("Paseo's agent tools are off, so the Manager may not be able to create a Worker. Allow them in Settings → More → Agents.");
   }
   return sentences.length === 0 ? null : sentences.join(" ");
 }
 
 /**
  * The roles sentence, only when THIS call created roles; `null` otherwise. It
- * names only the roles created: a machine updated from 0.4.x gets just the
- * Orchestrator (orchestrator design §3.1).
+ * names only the roles created.
  */
 function rolesSentence(ensured: EnsureRolesResult): string | null {
-  return rolesCreatedSentence(ensured, "Settings → Agents");
+  return rolesCreatedSentence(ensured, "Settings → More → Agents");
 }
 
 /**
@@ -406,7 +405,7 @@ function rolesSentence(ensured: EnsureRolesResult): string | null {
  */
 export const AGENT_TOOLS_OFF_MESSAGE =
   "Paseo's agent tools are off, and a Beads Manager created now would never get them, so it could not create a Worker. " +
-  'Press "Allow agent tools…" in Settings → Agents, then open Beads Manager again.';
+  'Press "Allow agent tools…" in Settings → More → Agents, then open Beads Manager again.';
 
 /**
  * Why a fallback switch created no replacement: the same reason as
@@ -415,7 +414,7 @@ export const AGENT_TOOLS_OFF_MESSAGE =
  */
 export const AGENT_TOOLS_OFF_SWITCH_MESSAGE =
   "Paseo's agent tools are off, and a replacement created now would never get them. " +
-  'Press "Allow agent tools…" in Settings → Agents, then choose Switch again.';
+  'Press "Allow agent tools…" in Settings → More → Agents, then choose Switch again.';
 
 /**
  * The refusal an agent reads from a creating tool (`bm_create_worker`,
@@ -528,9 +527,9 @@ async function markReplaced(old: ManagerAgentSnapshot, newId: string, workspaceI
 /**
  * Creates the workspace's Manager from the `bm-manager` profile: the path of
  * `manager.ensure` when there is no live Manager, or when an outdated one is
- * replaced; of `bm_ask_project` for a project with no live Manager
- * (design §7.17.2), which never creates roles; and of a Main (`createMain`,
- * missions design §3.3), with its title, labels, mission and brief in `main`.
+ * replaced; and of a Main (`createMain`, missions design §3.3), with its
+ * title, labels, mission and brief in `main`. No ask opens a Manager any more
+ * (ADR-053 decision 5).
  */
 export async function createFromProfile(
   deps: EnsureManagerDeps,

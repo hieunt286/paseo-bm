@@ -2,21 +2,18 @@
  * Effects stated by what was done (delivery line design §7.3; ADR-035
  * decision 6; REQ-213 d): every sentence a tool, card or notice gives about
  * an effect comes from one function here, built from the record that was
- * written — the stored answer, its grant, the delivery, the change's result,
- * the arbitration — never from what the caller meant to do.
+ * written — the stored answer, its grant, the delivery, the change's result
+ * — never from what the caller meant to do.
  *
  * - Each function returns `{ applied, sentence }`: `applied` is what was done
  *   (`EffectRecord`), null when nothing was; the sentence says so either way.
  * - `answerEffect`, `citedAnswerEffect`: an answer, as its answerer and as
  *   the Worker that receives it read it; `grantEffect`: the grant it carries.
- * - `changeEffect`: a prepared change of the owner's settings — applied,
- *   already so, written but inert, or failed; `missionCardEffect`: an `m:`
- *   card's change on the owner's tap.
- * - `deliveryEffect`, `commandDeliveryEffect`, `incidentActionEffect`: a
- *   delivery — delivered, queued, held, dropped, nothing sent;
- *   `noTurnEffect`: a message that starts no turn.
- * - `recommendationEffect`: a Main's recommendation; `arbitrationEffect`: an
- *   arbitration recorded, or a standing one returned.
+ * - `missionCardEffect`: an `m:` card's change on the owner's tap.
+ * - `deliveryEffect`, `incidentActionEffect`: a delivery — delivered, queued,
+ *   held, dropped, nothing sent; `noTurnEffect`: a message that starts no
+ *   turn.
+ * - `recommendationEffect`: a Main's recommendation.
  * - `nothingWas`, `nothingWasSentence`: the clause of a refusal or a repeat,
  *   which writes and sends nothing.
  *
@@ -24,17 +21,14 @@
  * a sentence themselves. Pure: no I/O.
  */
 import type { Decision, DecisionDelivery, Effect } from "../shared/decisions";
-import type { PreparedChangeResult } from "./prepared-changes";
 
 /** What was done, as written. */
 export type EffectRecord =
   | { kind: "answer"; decisionId: string; by: string; optionKey: string | null }
   | { kind: "grant"; decisionId: string; effects: Effect[]; expiresAt: string; usedAt: string | null }
-  | { kind: "change"; text: string; wrote: boolean; inert?: string }
   | { kind: "mission-change"; decisionId: string }
   | { kind: "delivery"; to: string; outcome: "sent" | "queued" | "held" | "no-turn" }
-  | { kind: "recommendation"; decisionId: string; optionKey: string }
-  | { kind: "arbitration"; arbitrationId: string; at: string };
+  | { kind: "recommendation"; decisionId: string; optionKey: string };
 
 /** One effect: what was done (null: nothing), and the sentence that says it. */
 export interface EffectStatement<R extends EffectRecord = EffectRecord> {
@@ -137,49 +131,13 @@ export function recommendationEffect(decision: Pick<Decision, "id" | "prediction
 }
 
 // ---------------------------------------------------------------------------
-// Changes.
+// Mission cards.
 // ---------------------------------------------------------------------------
-
-/**
- * A prepared change of the owner's settings, from what `applyPreparedChange`
- * wrote — applied, already so (nothing written), written but inert (a
- * precedent no question can match, delivery line design §7.4), or not
- * applied: the `change:` line of the Orchestrator's `BM-ANSWER`
- * (`for: "agent"`), or the daemon log line of `decisionId` (`for: "log"`).
- */
-export function changeEffect(result: PreparedChangeResult, audience: { for: "agent" } | { for: "log"; decisionId: string }): EffectStatement {
-  if (!result.applied) {
-    return {
-      applied: null,
-      sentence:
-        audience.for === "agent"
-          ? `not applied (${result.reason}); ${nothingWas("changed")} — tell the owner, and set nothing yourself`
-          : `[paseo-bm] decision ${audience.decisionId}: the owner's answer could not apply its change (${result.reason}); ${nothingWas("changed")}`,
-    };
-  }
-  const applied: EffectRecord = { kind: "change", text: result.text, wrote: result.wrote, ...(result.inert === undefined ? {} : { inert: result.inert }) };
-  if (result.inert !== undefined) {
-    return {
-      applied,
-      sentence:
-        audience.for === "agent"
-          ? `written, but it answers nothing (${result.inert}) — it ${result.text}; tell the owner, and set nothing yourself`
-          : `[paseo-bm] decision ${audience.decisionId}: the owner's answer wrote its change, but it answers nothing (${result.inert}): it ${result.text}`,
-    };
-  }
-  return {
-    applied,
-    sentence:
-      audience.for === "agent"
-        ? `applied by the plugin — it ${result.text}${result.wrote ? "" : " (it was so already)"}; send nothing for it`
-        : `[paseo-bm] decision ${audience.decisionId}: the owner's answer ${result.wrote ? "applied" : "found already applied"}: it ${result.text}`,
-  };
-}
 
 /**
  * The owner's tap on "apply" of an `m:` card, from the mission store's
  * result: what the Main is told (`sentence`) and the journal line. `card`
- * names the card for the Main ("your card", "the governor's card"); on
+ * names the card for the Main ("your card"); on
  * success, `journal` and `main` say what it set.
  */
 export function missionCardEffect(
@@ -240,24 +198,7 @@ export function noTurnEffect(input: { what: string; to: string }): EffectStateme
   };
 }
 
-/** The prepared command of an option an owner precedent chose at once (`bm_ask_owner`), from the delivery recorded on the decision. */
-export function commandDeliveryEffect(delivery: DecisionDelivery | null): EffectStatement {
-  switch (delivery?.outcome) {
-    case "sent":
-      return { applied: { kind: "delivery", to: delivery.to, outcome: "sent" }, sentence: `The plugin delivered the option's command to ${delivery.to}, with the owner's authority.` };
-    case "queued":
-      return {
-        applied: { kind: "delivery", to: delivery.to, outcome: "queued" },
-        sentence: `The plugin queued the option's command for ${delivery.to}, with the owner's authority: it gets it when its current turn ends.`,
-      };
-    case "failed":
-      return { applied: null, sentence: "The plugin could not deliver the option's command; a BM-ANSWER tells you why." };
-    default:
-      return { applied: null, sentence: "The option's command is not delivered yet; bm_decisions shows its delivery." };
-  }
-}
-
-/** The option's action on a fallback incident the Orchestrator decided (`bm_decide`), from the delivery recorded on the decision. */
+/** The option's action on a fallback incident the mission's Main chose (`bm_answer_fallback`), from the delivery recorded on the decision. */
 export function incidentActionEffect(delivery: DecisionDelivery | null): EffectStatement {
   switch (delivery?.outcome) {
     case "sent":
@@ -269,30 +210,4 @@ export function incidentActionEffect(delivery: DecisionDelivery | null): EffectS
     default:
       return { applied: null, sentence: "The option's action has not run yet; bm_decisions shows its delivery once it has." };
   }
-}
-
-// ---------------------------------------------------------------------------
-// Arbitrations.
-// ---------------------------------------------------------------------------
-
-/**
- * `bm_arbitrate`'s first line: an arbitration that stands already (delivery
- * line design §8.2: returned, nothing written, sent or spent), or the one just
- * recorded, with what each Main was told (`told`) and the owner's card.
- */
-export function arbitrationEffect(
-  input:
-    | { standing: { id: string; at: string }; area: string; ownerCode: string }
-    | { recorded: { id: string; at: string; decisionId: string | null }; area: string; workspaceId: string; ownerCode: string; loserCode: string; told: readonly string[] },
-): EffectStatement {
-  if ("standing" in input) {
-    return { applied: null, sentence: `Area ${input.area} was arbitrated as ${input.standing.id} on ${input.standing.at.slice(0, 10)} (owner: ${input.ownerCode}); ${nothingWas("sent")}.` };
-  }
-  const { recorded } = input;
-  return {
-    applied: { kind: "arbitration", arbitrationId: recorded.id, at: recorded.at },
-    sentence: `Arbitration ${recorded.id} recorded: ${input.area} in ${input.workspaceId} belongs to mission ${input.ownerCode}; ${input.told.join("; ")}.${
-      recorded.decisionId === null ? "" : ` The owner is asked on card ${recorded.decisionId} to change mission ${input.loserCode}'s goal.`
-    }`,
-  };
 }

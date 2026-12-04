@@ -1,51 +1,25 @@
 /**
  * The rows the Dashboard shows of a rebuilt trace (WP-206.1.2; Dashboard
- * Design §4.2, §4.3, §7.4; code review 2026-09-30 §4): one summary per request
- * or per turn the user opened (`traces.list`), the full detail (`traces.get`),
- * the errors, and the page of rows.
+ * Design §4.2, §7.4; code review 2026-09-30 §4): one summary per request or
+ * per turn the user opened (`traces.list`), the errors, and the page of rows.
  *
  * Pure, like the rebuild it reads (`traces.ts`): the timing and bead actions
  * come from `trace-timing.ts`, the tokens from `trace-usage.ts`, and anything
- * that needs a file or the SDK (prices, bead lookup, the workflow table,
- * fallback incidents) is injected.
+ * that needs a file or the SDK (prices, fallback incidents) is injected.
  */
-import { isPluginNotice } from "./notices";
 import { requestFinishOf } from "../shared/evidence";
-import { byAt, uniqueBy } from "../shared/order";
+import { byAt } from "../shared/order";
 import type {
-  Confidence,
-  SubAgentTrace,
-  TraceBead,
-  TraceDetail,
   TraceErrors,
   TraceMessage,
   TraceSummary,
   TraceVerification,
   Usage,
-  WorkflowStepResult,
   WorkspaceState,
 } from "../shared/contracts";
 import { handoffSuccessorsOf, type AgentFacts, type ReconstructedTrace } from "./traces";
-import { TIMING_BASIS, agentTiming, beadActionsOf, managerTurns, totalMsOf } from "./trace-timing";
-import { runtimeRowsOf, usageByModelOf, usageByModelRoleOf, usageOfAgent, usageOfTrace } from "./trace-usage";
-
-/** Sub-agent traces of a trace: provider-internal agents, counted per parent (REQ-042e). */
-export function subAgentTracesOf(trace: ReconstructedTrace): SubAgentTrace[] {
-  const byAgent = new Map<string, { subAgentType: string | null; description: string | null; count: number }>();
-  for (const record of trace.records) {
-    for (const evidence of record.evidence) {
-      if (evidence.kind !== "agent") continue;
-      const current = byAgent.get(record.agentId) ?? { subAgentType: null, description: null, count: 0 };
-      const [type, description] = evidence.detail.split(" — ");
-      byAgent.set(record.agentId, {
-        subAgentType: current.subAgentType ?? (type ?? null),
-        description: current.description ?? (description ?? null),
-        count: current.count + 1,
-      });
-    }
-  }
-  return [...byAgent.entries()].map(([agentId, value]) => ({ agentId, ...value }));
-}
+import { beadActionsOf, totalMsOf } from "./trace-timing";
+import { usageByModelRoleOf, usageOfAgent, usageOfTrace } from "./trace-usage";
 
 export interface SummariseDeps {
   agents: ReadonlyMap<string, AgentFacts>;
@@ -121,16 +95,6 @@ export function userMessagesOf(trace: ReconstructedTrace): TraceMessage[] {
     }
   }
   return out.sort(byAt);
-}
-
-/** Skills each agent loaded, oldest first, one entry per agent and skill. */
-export function skillsOf(trace: ReconstructedTrace): Array<{ agentId: string; skill: string; at: string | null }> {
-  const all = trace.records.flatMap((record) =>
-    record.evidence
-      .filter((entry) => entry.kind === "skill")
-      .map((entry) => ({ agentId: entry.agentId ?? record.agentId, skill: entry.detail, at: entry.at })),
-  );
-  return uniqueBy(all.sort(byAt), (entry) => `${entry.agentId}|${entry.skill}`);
 }
 
 /** One row for `traces.list` (design §4.2). */
@@ -238,133 +202,6 @@ export function summariseSegments(trace: ReconstructedTrace, deps: SummariseDeps
       verification: whole.verification,
     };
   });
-}
-
-export interface DetailDeps extends SummariseDeps {
-  /** Current title and status of the beads a trace names (WP-208 lookup). */
-  lookupBeads: (ids: readonly string[]) => {
-    found: Array<{ id: string; title: string | null; status: string; updatedAt?: string }>;
-    missing: string[];
-  };
-  /**
-   * Feature-workflow table (WP-207). Injected rather than imported so this
-   * module stays free of the inference rules, and so a caller that does not
-   * want the table can leave it out.
-   */
-  workflowSteps?: (trace: ReconstructedTrace, beadStatus: (id: string) => string | null) => WorkflowStepResult[];
-}
-
-/** Full detail for `traces.get` (design §4.3). */
-export function detail(trace: ReconstructedTrace, deps: DetailDeps): TraceDetail {
-  const summary = summarise(trace, deps);
-  const actions = beadActionsOf(trace);
-
-  const allIds = [
-    ...new Set([...actions.created.ids, ...actions.updated.ids, ...actions.closed.ids, ...actions.ready.ids]),
-  ];
-  const { found, missing } = deps.lookupBeads(allIds);
-  const currentById = new Map(found.map((bead) => [bead.id, bead]));
-
-  const beadRows: TraceBead[] = [];
-  // A reported update is checked against the store: a bead whose `updated_at`
-  // is older than the request was not touched by it. WP-214 F-3: the Worker
-  // listed `repo-cv6` under beadsUpdated while the store still showed its
-  // creation time, and the screen repeated the claim as exact.
-  const contradicted: string[] = [];
-  const pushRows = (ids: readonly string[], action: TraceBead["action"], confidence: Confidence) => {
-    for (const id of ids) {
-      const current = currentById.get(id);
-      const untouched =
-        action === "updated" &&
-        current?.updatedAt !== undefined &&
-        current.updatedAt !== "" &&
-        current.updatedAt < trace.requestedAt;
-      if (untouched) contradicted.push(id);
-      beadRows.push({
-        id,
-        title: current?.title ?? null,
-        statusNow: current?.status ?? null,
-        action,
-        confidence: untouched ? "unknown" : confidence,
-        evidence: actions.evidenceById.get(id) ?? [],
-      });
-    }
-  };
-  pushRows(actions.created.ids, "created", actions.created.confidence);
-  pushRows(actions.updated.ids, "updated", actions.updated.confidence);
-  pushRows(actions.closed.ids, "closed", actions.closed.confidence);
-  pushRows(actions.ready.ids, "ready", actions.ready.confidence);
-
-  const notices = [...summary.notices];
-  if (missing.length > 0) {
-    notices.push(`${missing.length} reported bead(s) are not in the workspace's bead store.`);
-  }
-  if (contradicted.length > 0) {
-    notices.push(
-      `Reported as updated, but unchanged in the bead store since this request began: ${contradicted.join(", ")}.`,
-    );
-  }
-
-  // A Worker record's first message is its prompt only when a person or the
-  // Manager wrote it: a plugin notice that opens a Worker turn (a `BM-STOP`,
-  // a `BM-RESUME`) is not.
-  const workerPrompts = trace.records
-    .filter((record) => record.role === "worker")
-    .flatMap((record) => record.sent.slice(0, 1))
-    .filter((message) => !isPluginNotice(message.text));
-  const reviewRequests = trace.records
-    .filter((record) => record.role === "reviewer")
-    .flatMap((record) =>
-      record.sent.map((message) => ({ ...message, batchId: /batch[\s:-]*([A-Za-z0-9._-]+)/i.exec(message.text)?.[1] ?? null })),
-    );
-  const managerReplies = trace.records
-    .filter((record) => record.role === "manager")
-    .flatMap((record) => record.received);
-
-  // The Workers that took the request over by a handoff (autonomy design §G.6), so Work's timeline shows it.
-  const handoffs = [...handoffSuccessorsOf(trace, deps.agents)].map(([agentId, from]) => ({ agentId, from }));
-
-  return {
-    ...summary,
-    notices,
-    ...(handoffs.length === 0 ? {} : { handoffs }),
-    sent: {
-      // The message reconstruction chose as the request. The first Manager
-      // record's first message can be a Worker's BM-REPORT instead.
-      userRequest:
-        trace.records
-          .filter((record) => record.role === "manager")
-          .flatMap((record) => record.sent)
-          .find((message) => message.text === trace.requestText) ?? null,
-      workerInitialPrompts: workerPrompts,
-      reviewRequests,
-    },
-    received: {
-      reports: trace.reports,
-      reviews: trace.reviews,
-      managerReplies,
-    },
-    timing: {
-      totalMs: summary.durationMs,
-      managerTurns: managerTurns(trace),
-      workers: trace.workerIds.map((id) => agentTiming(id, "worker", trace, deps.agents)),
-      reviewers: trace.reviewerIds.map((id) => agentTiming(id, "reviewer", trace, deps.agents)),
-      basis: TIMING_BASIS,
-    },
-    usageByAgent: [...new Set(trace.records.map((record) => record.agentId))].map((agentId) => ({
-      agentId,
-      role: deps.agents.get(agentId)?.role ?? trace.records.find((record) => record.agentId === agentId)?.role ?? "unknown",
-      usage: usageOfAgent(trace, agentId, deps.priceUsage),
-      runtime: runtimeRowsOf(trace, agentId),
-    })),
-    usageByModel: usageByModelOf(trace, deps.priceUsage),
-    beads: beadRows,
-    workflowSteps:
-      deps.workflowSteps?.(trace, (id) => currentById.get(id)?.status ?? null) ?? [],
-    subAgentTraces: subAgentTracesOf(trace),
-    userMessages: userMessagesOf(trace),
-    skills: skillsOf(trace),
-  };
 }
 
 /** One page of rows, oldest cursor semantics: an opaque index into the sorted list. */

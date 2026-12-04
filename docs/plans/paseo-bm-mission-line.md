@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Active |
+| Status | **Built and released in 0.8.0**; the epic `bm-mission-line-tplg` waits only for the owner's acceptance, after which this plan moves to the archive. [ADR-053](../adr/ADR-053-one-coordinator-one-authority-rule-enforced-session-size.md) (2026-12-03) later removed the governor and the Orchestrator that this plan's §5.5 tuned (its quiet families and `nudge` steps no longer exist); the supervised line itself stays |
 | Plan-ready | PASS — 2026-11-10 — Claude under owner hieu.nt10's agreed recommendations |
 | Owner | hieu.nt10 |
 | Routing decision | [ADR-045, Routing Decision](../adr/ADR-045-a-mission-runs-as-a-supervised-line-of-approved-steps.md#routing-decision) |
@@ -189,3 +189,4 @@ Vitest under `test/`, per the bead's file, with temporary git repositories for m
 | 2026-11-10 | Revised for re-review b1: a started step stays started; a stall stop outlives its alert's window; the gate and merge use the chain's newest commit and newest report naming checks. |
 | 2026-11-10 | Revised for Phase 1 review b2: §5.1, the owner's decision or words are never a note; §5.2, a reported commit counts as a change and the gate reads only its Workers' records. |
 | 2026-11-10 | Revised for Phase 2 review b3: §5.8, an unreadable agent list holds the slot, a head idle past the stall window is a stall stop, a dropped notice is told again, and a release or a cancel re-tells what its failure still stops. |
+| 2026-12-03 | Status: built and released in 0.8.0, waiting for the owner's acceptance; what ADR-053 removed from it noted. |

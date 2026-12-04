@@ -27,12 +27,10 @@
 import { randomUUID } from "node:crypto";
 import { DashboardError, type DecisionsOverrideInput, type DecisionsOverrideOutput } from "../shared/contracts";
 import { overrideDecisionOf, overrideIdOf, overrideRefusalOf } from "../shared/decision-override";
-import { challengerOf } from "../shared/autonomy";
 import { OVERRIDE_ID_PREFIX, ownerViewOfDecision, recordReversal, type Decision } from "../shared/decisions";
-import { effectivePolicy } from "./placements";
 import { createDecisionStore } from "./decision-store";
 import type { DecisionRpcDeps } from "./decision-rpc";
-import { READ_FAILED, coded, dataHome, logOf, requireDataHome } from "./rpc-kit";
+import { READ_FAILED, coded, logOf, requireDataHome } from "./rpc-kit";
 
 export type DecisionOverrideDeps = DecisionRpcDeps & {
   /** The part after `r:` of a new override's id; `randomUUID` by default. */
@@ -40,17 +38,12 @@ export type DecisionOverrideDeps = DecisionRpcDeps & {
 };
 
 /**
- * The owner's view of decisions (§B.3, ADR-025 change-014 outcome 2): an
- * unsettled decision keeps the Orchestrator's prediction, shown as its
- * proposal, when its project's prediction switch is on (a level of 1 or more),
- * and comes without it otherwise. The policy is read once per call; one that
- * cannot be read reads as every switch off (the prediction left out).
+ * The owner's view of decisions (`ownerViewOfDecision`): an unsettled
+ * decision comes without a retired Orchestrator's stored prediction (ADR-053
+ * decision 3) and keeps its Main's recommendation, drawn as "Main suggests".
  */
-export function ownerViewsOf(deps: DecisionRpcDeps): (decision: Decision) => Decision {
-  const home = dataHome(deps);
-  // Delivery line design §3.1: a placement's decision follows its repo's prediction switch.
-  const policy = home === null ? null : effectivePolicy(home, (reason) => logOf(deps)(`[paseo-bm] could not read the autonomy policy; no proposal is shown: ${reason}`));
-  return (decision) => ownerViewOfDecision(decision, policy !== null && challengerOf(policy, decision.workspaceId));
+export function ownerViewsOf(): (decision: Decision) => Decision {
+  return (decision) => ownerViewOfDecision(decision);
 }
 
 interface Overridden {
@@ -84,5 +77,5 @@ export function handleDecisionsOverride(input: DecisionsOverrideInput, deps: Dec
     const opened = store.open(overrideDecisionOf(reversed.decision, { id, at }));
     return { decision: opened.decision, overridden: reversed.decision, created: true };
   });
-  return { decision: ownerViewsOf(deps)(result.decision), overridden: result.overridden, created: result.created };
+  return { decision: ownerViewsOf()(result.decision), overridden: result.overridden, created: result.created };
 }

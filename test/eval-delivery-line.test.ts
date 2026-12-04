@@ -3,10 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { TraceRecord, Usage } from "../plugin/shared/contracts";
-import { computeEvalMetrics, type EvalInput, type EvalMetrics } from "../plugin/shared/eval-metrics";
+import { computeEvalMetrics, type EvalInput, type EvalMetrics } from "../scripts/eval/eval-metrics";
 import type { Decision } from "../plugin/shared/decisions";
 import { runReplay, type ReplayReport } from "../scripts/eval/replay";
-import { readStore } from "../plugin/server/eval-store";
+import { readStore } from "../scripts/eval/eval-store";
 import { finishedLineFactsOf, finishedLineOf, type LineState } from "../plugin/server/line-state";
 import { updatesNoticeOf } from "../plugin/shared/notices";
 import { MANAGER, REVIEWER, WORKER, WORKSPACE_ID, at, file, msg, report, shell, turn } from "./fixtures/orchestrator-traces";
@@ -56,7 +56,8 @@ describe("M-36 the tokens a request reads (delivery line design §2.6, §13)", (
     expect(m.m36).toEqual({
       registryIncluded: true,
       settingsIncluded: false,
-      ceilingTokens: 100 * M,
+      // ADR-053 decision 6: the default ceiling is 1.5 × 50 million.
+      ceilingTokens: 75 * M,
       requests: 3,
       largest: { requestId: R1, workspaceId: WORKSPACE_ID, tokensRead: 111 * M },
       p50: 30 * M,
@@ -298,7 +299,8 @@ describe("the replay of M-36, M-40 and M-42 (evaluation design §5; delivery lin
         { requestId: R2, workspaceId: WS, createdAt: minute(3), source: "tool", managerId: null, workerIds: [WORKER], tier: null, finishedAt: null, reviews: { batches: [], grants: [] }, continuationOf: R, chainRootId: R },
       ],
     });
-    write("coordination/settings.json", { version: 1, rollover: { tokens: 60 * M, ceilingFactor: 2 } });
+    // The owner's own factor: a stored 2 would be the old default the plugin wrote, read as 1.5 (ADR-053 decision 6).
+    write("coordination/settings.json", { version: 1, rollover: { tokens: 60 * M, ceilingFactor: 3 } });
     write("orchestrator/compactions.json", {
       version: 1,
       entries: [{ id: "c1", workspaceId: WS, requestId: R, agentId: WORKER, role: "worker", provider: "claude", interventionId: null, reason: SECRET, state: "dropped", requestedAt: minute(1), sentAt: null, compactedAt: null, briefAt: null, endedAt: "2026-10-16T10:02:00.000Z", ending: "no-safe-point" }],
@@ -333,7 +335,7 @@ describe("the replay of M-36, M-40 and M-42 (evaluation design §5; delivery lin
     expect(replay.metrics.m36).toMatchObject({
       registryIncluded: true,
       settingsIncluded: true,
-      ceilingTokens: 120 * M,
+      ceilingTokens: 180 * M,
       requests: 2,
       largest: { requestId: R, workspaceId: WS, tokensRead: 200 * M },
       overCeiling: 1,
@@ -347,7 +349,7 @@ describe("the replay of M-36, M-40 and M-42 (evaluation design §5; delivery lin
 
     const markdown = run(["--home", home]).stdout;
     expect(markdown).toContain(
-      `| M-36 tokens read per request, all its turns: largest (request) · largest chain (its requests) · p50 / p95 · over the ceiling of 120000000 (rollover.ceilingFactor × rollover.tokens) / requests | 200000000 (${R}) · 220000000 (2) · 20000000 / 200000000 · 1 / 2 |`,
+      `| M-36 tokens read per request, all its turns: largest (request) · largest chain (its requests) · p50 / p95 · over the ceiling of 180000000 (rollover.ceilingFactor × rollover.tokens) / requests | 200000000 (${R}) · 220000000 (2) · 20000000 / 200000000 · 1 / 2 |`,
     );
     expect(markdown).toContain("| M-40 Worker turns a plugin delivery started while a wait by id was unsettled (settle times rebuilt from the stores; a link's reply or a dead item is not stored) · not judged · upper bound (after a blocked report naming ids) · tokens read in them · Worker tokens read in turns that end with a blocked report: share (tokens / Worker tokens) | 1 · 0 · 1 · 50000000 · 68.2 % (150000000 / 220000000) (decisions not read) |");
     expect(markdown).toContain(
@@ -600,5 +602,182 @@ describe("the replay of M-37 and M-38 (evaluation design §5; delivery line desi
   it("takes the index's placements, and a mission file's that the index does not hold", () => {
     expect(readStore(home).placements).toEqual({ [PLACE_A]: { missionId: MIS_A, repo: SHARED }, [PLACE_B]: { missionId: MIS_B, repo: SHARED } });
     expect(readStore(join(home, "traces")).placements).toBeUndefined();
+  });
+});
+
+// ── M-45 ────────────────────────────────────────────────────────────────────
+
+/** A time on 2026-10-`day` at `hour`:`minute` UTC. */
+const when = (day: number, hour: number, minute = 0) => `2026-10-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:00.000Z`;
+const STUCK_WS = "wks_stuck";
+const RA = "req-20261020T090000Z";
+const RB = "req-20261020T091000Z";
+const RC = "req-20261020T092000Z";
+const RD = "req-20261020T093000Z";
+const R090 = "req-20261020T094000Z";
+const R091 = "req-20261020T095000Z";
+const RL = "req-20261020T096000Z";
+/** A Worker turn of `requestId` started at `startedAt`. */
+const workerTurnAt = (agentId: string, requestId: string, startedAt: string): TraceRecord =>
+  turn({ workspaceId: STUCK_WS, agentId, role: "worker", requestId, turnId: `${agentId}-${startedAt}`, startedAt, at: startedAt, endedAt: startedAt });
+/** An `inbox/stalls.json` record as `server/stall-store.ts` stores it. */
+const stallRecord = (requestKey: string, stall: { since: string; workerId: string | null } | null, lastPrompt: { workerId: string; at: string } | null, updatedAt: string, why = "no report for 40 minutes") => ({
+  workspaceId: STUCK_WS,
+  requestKey,
+  stall: stall === null ? null : { ...stall, prompt: { at: stall.since, outcome: "sent", to: stall.workerId ?? "agent-x", why }, main: null, alertedAt: null },
+  lastPrompt,
+  updatedAt,
+});
+/** A `request-stalled` alert as `inbox/alerts.json` stores it. */
+const stallAlert = (requestKey: string, since: string, clearedAt: string | null, detail = "no report for 40 minutes") => ({ workspaceId: STUCK_WS, kind: "request-stalled", subject: requestKey, since, clearedAt, detail });
+const STUCK_RECORDS = [
+  // A's Worker turned 30 minutes after the stall began (and once before it, which does not count); C's 10; 0.9.0's R090 by request, 20.
+  workerTurnAt("agent-worker-a", RA, when(20, 9, 50)),
+  workerTurnAt("agent-worker-a", RA, when(20, 10, 30)),
+  workerTurnAt("agent-worker-c", RC, when(20, 12, 10)),
+  workerTurnAt("agent-worker-090", R090, when(20, 14, 20)),
+];
+/** The stall records, each open stall's step 1 giving `why`. */
+const stallRecordsWith = (why?: string) => [
+  // Open, its Worker turned after 30 minutes; written last two days on.
+  stallRecord(RA, { since: when(20, 10), workerId: "agent-worker-a" }, null, when(22, 9), why),
+  // Open, no Worker turn: left alone.
+  stallRecord(RB, { since: when(20, 11), workerId: "agent-worker-b" }, { workerId: "agent-worker-b", at: when(20, 11) }, when(20, 13), why),
+  // Closed: dated by its prompt, ended 20 minutes on.
+  stallRecord(RC, null, { workerId: "agent-worker-c", at: when(20, 12) }, when(20, 12, 20)),
+  // Closed and never prompted: no stall to date.
+  stallRecord(RD, null, null, when(20, 12, 30)),
+];
+const STALL_RECORDS = [...stallRecordsWith(), { workspaceId: STUCK_WS, requestKey: "bad" }];
+const STALL_ALERTS = [
+  // Step 3 of B and of C: inside a recorded stall, the owner's alert, no stall of its own.
+  stallAlert(RB, when(20, 13), null),
+  stallAlert(RC, when(20, 12, 15), when(20, 12, 20)),
+  // 0.9.0's stalls: one cleared after a Worker turn, one never.
+  stallAlert(R090, when(20, 14), when(20, 14, 40)),
+  stallAlert(R091, when(20, 15), null),
+  { workspaceId: null, kind: "request-stalled", subject: RA, since: when(20, 10), clearedAt: null },
+];
+const LEGACY_STALLS = {
+  // An older build's stall, cleared within minutes, with no Worker turn.
+  [`${STUCK_WS}::${RL}::idle-unfinished`]: { raisedAt: when(20, 16), lastSeenAt: when(20, 16, 5), clearedAt: when(20, 16, 5), woke: true },
+  // 0.9.0's danger allowance: no stall.
+  [`${STUCK_WS}::agent-worker-a::danger-open@${when(20, 17)}`]: { raisedAt: when(20, 17), lastSeenAt: when(20, 17), clearedAt: null, woke: false },
+};
+
+describe("M-45 stuck work (simplification plan §1, ADR-053 decision 2)", () => {
+  it("reads this build's stall records, 0.9.0's request-stalled alerts and an older build's stall keys", () => {
+    const m = metrics(STUCK_RECORDS, { stallRecords: STALL_RECORDS, stallAlerts: STALL_ALERTS, stalls: LEGACY_STALLS });
+    // A, B, C, R090, R091, RL. Waits 30 (A), 10 (C), 20 (R090): p50 20, p90 30. B and R091 waited past 24 hours of what the stores reach (22 October).
+    expect(m.m45).toEqual({
+      stallStoreIncluded: true,
+      alertsIncluded: true,
+      stalls: 6,
+      byPrompt: 1,
+      toNextWorkerTurnMinutes: { p50: 20, p90: 30, max: 30 },
+      withoutNextTurn: 3,
+      leftAlone24h: 2,
+      ownerAlerts: 4,
+    });
+    expect(m.unknowns.invalidStallEntries).toBe(2);
+  });
+
+  it("counts a stall by its start in the window, and judges 24 hours only as far as the window reaches", () => {
+    const since = metrics(STUCK_RECORDS, { window: { since: when(20, 10, 30), until: null }, stallRecords: STALL_RECORDS, stallAlerts: STALL_ALERTS, stalls: LEGACY_STALLS });
+    expect(since.m45).toMatchObject({ stalls: 5, toNextWorkerTurnMinutes: { p50: 10, p90: 20, max: 20 }, leftAlone24h: 2, ownerAlerts: 4 });
+    const until = metrics(STUCK_RECORDS, { window: { since: null, until: when(20, 20) }, stallRecords: STALL_RECORDS, stallAlerts: STALL_ALERTS, stalls: LEGACY_STALLS });
+    expect(until.m45).toMatchObject({ stalls: 6, withoutNextTurn: 3, leftAlone24h: 0 });
+  });
+
+  it("scores 0.9.0's data from its alerts alone, and says what was not read", () => {
+    const old = metrics(STUCK_RECORDS, { stallAlerts: [stallAlert(R090, when(20, 14), when(20, 14, 40)), stallAlert(R091, when(20, 15), null), stallAlert(RA, when(22, 9), null)] });
+    expect(old.m45).toEqual({
+      stallStoreIncluded: false,
+      alertsIncluded: true,
+      stalls: 3,
+      byPrompt: 0,
+      toNextWorkerTurnMinutes: { p50: 20, p90: 20, max: 20 },
+      withoutNextTurn: 2,
+      leftAlone24h: 1,
+      ownerAlerts: 3,
+    });
+    expect(metrics([]).m45).toEqual({
+      stallStoreIncluded: false,
+      alertsIncluded: false,
+      stalls: 0,
+      byPrompt: 0,
+      toNextWorkerTurnMinutes: { p50: null, p90: null, max: null },
+      withoutNextTurn: 0,
+      leftAlone24h: 0,
+      ownerAlerts: 0,
+    });
+  });
+});
+
+describe("the replay of M-45 (evaluation design §5)", () => {
+  const SECRET = "private reason the Worker stalled";
+  let home: string;
+  let old: string;
+  const run = (argv: string[]): { code: number; stdout: string; stderr: string } => {
+    let stdout = "";
+    let stderr = "";
+    const code = runReplay(argv, { stdout: (text) => (stdout += text), stderr: (text) => (stderr += text) }, { env: {}, homedir: () => "/nonexistent-home" });
+    return { code, stdout, stderr };
+  };
+  const writeIn = (root: string, path: string, value: unknown) => {
+    mkdirSync(join(root, ...path.split("/").slice(0, -1)), { recursive: true });
+    writeFileSync(join(root, ...path.split("/")), typeof value === "string" ? value : JSON.stringify(value));
+  };
+  const keyed = <T extends { requestKey?: string; subject?: string; kind?: string }>(entries: T[], keyOf: (entry: T) => string) =>
+    Object.fromEntries(entries.map((entry) => [keyOf(entry), entry]));
+
+  beforeAll(() => {
+    home = mkdtempSync(join(tmpdir(), "bm-replay-stuck-"));
+    writeIn(home, `traces/${STUCK_WS}/events-202610.jsonl`, `${STUCK_RECORDS.map((record) => JSON.stringify(record)).join("\n")}\n`);
+    writeIn(home, "inbox/stalls.json", { version: 1, entries: keyed(stallRecordsWith(SECRET), (record) => `${STUCK_WS}::${record.requestKey}`) });
+    const alerts = [...STALL_ALERTS.slice(0, 4).map((alert) => ({ ...alert, detail: SECRET })), { workspaceId: STUCK_WS, kind: "permission-waiting", subject: "agent-worker-a", since: when(20, 10), clearedAt: null, detail: SECRET }];
+    writeIn(home, "inbox/alerts.json", { version: 1, entries: keyed(alerts, (alert) => `${alert.kind}:${STUCK_WS}:${alert.subject}`) });
+    writeIn(home, "orchestrator/stalls.json", { version: 1, entries: LEGACY_STALLS });
+    // 0.9.0's folder: its stalls are alerts; its orchestrator/stalls.json holds only a danger allowance.
+    old = mkdtempSync(join(tmpdir(), "bm-replay-stuck-090-"));
+    writeIn(old, `traces/${STUCK_WS}/events-202610.jsonl`, `${STUCK_RECORDS.map((record) => JSON.stringify(record)).join("\n")}\n`);
+    writeIn(old, "inbox/alerts.json", { version: 1, entries: keyed(STALL_ALERTS.slice(2, 4), (alert) => `${alert.kind}:${STUCK_WS}:${alert.subject}`) });
+    writeIn(old, "orchestrator/stalls.json", { version: 1, entries: { [`${STUCK_WS}::agent-worker-a::danger-open@${when(20, 17)}`]: LEGACY_STALLS[`${STUCK_WS}::agent-worker-a::danger-open@${when(20, 17)}`] } });
+  });
+
+  afterAll(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(old, { recursive: true, force: true });
+  });
+
+  it("reads inbox/stalls.json, the request-stalled alerts and orchestrator/stalls.json, without a reason or a detail", () => {
+    const store = readStore(home);
+    expect(store.stallRecords).toHaveLength(4);
+    expect(store.stallAlerts).toHaveLength(4);
+    expect(JSON.stringify([store.stallRecords, store.stallAlerts])).not.toContain(SECRET);
+    const out = run(["--home", home, "--json"]);
+    expect([out.code, out.stderr]).toEqual([0, ""]);
+    const replay = JSON.parse(out.stdout) as ReplayReport;
+    expect(replay.metrics.m45).toEqual({
+      stallStoreIncluded: true,
+      alertsIncluded: true,
+      stalls: 6,
+      byPrompt: 1,
+      toNextWorkerTurnMinutes: { p50: 20, p90: 30, max: 30 },
+      withoutNextTurn: 3,
+      leftAlone24h: 2,
+      ownerAlerts: 4,
+    });
+    expect(replay.byWorkspace.map((row) => [row.workspaceId, row.metrics.m45.stalls])).toEqual([[STUCK_WS, 6]]);
+    const markdown = run(["--home", home]).stdout;
+    expect(markdown).toContain("| M-45 stuck work: stalls (dated by their prompt) · to the Worker's next turn p50 / p90 / max minutes · no next turn · left alone 24 h · owner alerts | 6 (1) · 20 / 30 / 30 · 3 · 2 · 4 |");
+    for (const stdout of [out.stdout, markdown]) expect(stdout).not.toContain(SECRET);
+    expect((JSON.parse(run(["--home", home, "--json", "--workspace", "wks_other"]).stdout) as ReplayReport).metrics.m45).toMatchObject({ stalls: 0, ownerAlerts: 0 });
+  });
+
+  it("scores a 0.9.0 folder from its alerts, and says the stall records were not read", () => {
+    const replay = JSON.parse(run(["--home", old, "--json"]).stdout) as ReplayReport;
+    expect(replay.metrics.m45).toMatchObject({ stallStoreIncluded: false, alertsIncluded: true, stalls: 2, withoutNextTurn: 1, toNextWorkerTurnMinutes: { p50: 20 } });
+    expect(run(["--home", old]).stdout).toContain("(stall records not read) |");
   });
 });

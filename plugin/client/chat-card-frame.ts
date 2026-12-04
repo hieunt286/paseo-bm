@@ -12,11 +12,9 @@
  *
  * Pure: no React, no React Native, no `server/` import.
  */
-import { COORDINATION_HANDOFF_AUTHORITY, RETIRED_AUTOPILOT, decisionIdOfAuthority, policyClassOfAuthority, type CommandBlock } from "../shared/orchestrator-command";
 import type { ChatPeer, TraceSummary, TraceVerification } from "../shared/contracts";
-import { soleWorkerOf } from "../shared/sole-worker";
 import { MAX_BODY_LINES, meaningfulLines, type ChatCard, type ReportFacts } from "./chat-card-parse";
-import { actorName, markOf, ownerWarning, partiesOf, party } from "./chat-card-parties";
+import { actorName, markOf, ownerWarning, partiesOf } from "./chat-card-parties";
 import { ago, localTimeText } from "./format";
 import { kindBarTone, type Badge, type RoleMarkKind, type Tone } from "./tone";
 import { plural, shorten } from "../shared/text";
@@ -124,57 +122,6 @@ const VERDICT_CHIP = (verdict: string | null): Badge | null => {
   return { text: verdict, tone: "muted" };
 };
 
-const INTENT_CHIP: Readonly<Record<string, Badge>> = {
-  answer: { text: "Answer", tone: "info" },
-  continue: { text: "Continue", tone: "info" },
-  redirect: { text: "Redirect", tone: "warning" },
-  stop: { text: "Stop", tone: "warning" },
-  release: { text: "Release", tone: "warning" },
-  handoff: { text: "Handoff", tone: "info" },
-  other: { text: "Command", tone: "info" },
-};
-
-/**
- * On whose authority a command went, in words (autonomy design §A.7, §B.9); a
- * version 1 block says how it left. A block of Phase 1 history sent on a
- * project's Autopilot, retired since (§B.8), says so. A handoff goes on the
- * owner's Settings → Coordination switch (§G.6): "Coordination · handoff".
- */
-export function commandAuthorityText(command: CommandBlock): string {
-  const retired = "Autopilot (retired)";
-  if (command.authority === COORDINATION_HANDOFF_AUTHORITY) return "Coordination · handoff";
-  if (command.authority === null) return command.via === RETIRED_AUTOPILOT ? retired : command.via === "tab" ? "from the tab" : "approved in chat";
-  if (command.authority === RETIRED_AUTOPILOT) return retired;
-  if (command.authority === "owner") return command.via === "tab" ? "your command" : "your word in chat";
-  const delegated = policyClassOfAuthority(command.authority);
-  if (delegated !== null) return `Policy · ${delegated}`;
-  return "your decision";
-}
-
-/** A command's effects as its tag: `no effects`, or the effects it may have, with how many are approved. */
-export function commandEffectsText(command: CommandBlock): string | null {
-  if (command.version === 1) return null;
-  if (command.effects.length === 0) return "no effects";
-  return command.approved.length === 0 ? `effects: ${command.effects.join(", ")}` : `approved: ${command.approved.join(", ")}`;
-}
-
-/**
- * The Worker a `to: worker` command is for, as its card names it, or null (a
- * Manager's command, or no single Worker fits). In a Worker's own chat it is
- * the chat's agent.
- */
-export function commandWorkerName(card: ChatCard, owner: ChatPeer | null, peers: readonly ChatPeer[]): string | null {
-  const command = card.command;
-  if (command === null || command.to !== "worker") return null;
-  const peer = !command.copy && owner?.role === "worker" ? owner : soleWorkerOf(peers, command.requestId);
-  return peer === null ? null : actorName(party(peer, "worker"));
-}
-
-/** The command's body without its `BM-ANSWERS` block, as up to `limit` plain lines. */
-function commandBodyLines(command: CommandBlock, limit: number): string[] {
-  return meaningfulLines(command.body, false).slice(0, limit);
-}
-
 export interface FrameContext {
   owner: ChatPeer | null;
   peers: readonly ChatPeer[];
@@ -269,20 +216,6 @@ export function cardFrameOf(card: ChatCard, context: FrameContext): CardFrameVie
         body: withIssues(card, isPluginBrief ? visible.slice(0, MAX_BODY_LINES) : visible.slice(1, 1 + MAX_BODY_LINES)),
       };
     }
-    case "action": {
-      const command = card.command!;
-      const recipient = command.to === "manager" ? "Manager" : (commandWorkerName(card, context.owner, context.peers) ?? "Worker");
-      return {
-        ...frame,
-        actor: command.from === "orchestrator" ? { mark: "orchestrator", name: "Orchestrator" } : { mark: null, name: "You" },
-        recipient,
-        authority: commandAuthorityText(command),
-        chip: command.intent === null ? null : (INTENT_CHIP[command.intent] ?? null),
-        title: command.re,
-        tag: commandEffectsText(command),
-        body: withIssues(card, [...commandBodyLines(command, command.why === null ? MAX_BODY_LINES : MAX_BODY_LINES - 1), command.why === null ? null : `Why: ${command.why}`]),
-      };
-    }
     default:
       return frame;
   }
@@ -302,16 +235,6 @@ export function detailLinesOf(card: ChatCard, owner: ChatPeer | null, verificati
   if (card.review?.verdict != null) lines.push(`Verdict: ${card.review.verdict}`);
   if (card.report !== null && card.report.phase !== null) lines.push(`Phase: ${card.report.phase}`);
   if (card.type === "finished" && isShownVerification(verification)) lines.push(...verificationDetailLines(verification));
-  const command = card.command;
-  if (command !== null) {
-    lines.push(`From: ${command.from} · via: ${command.via} · to: ${command.to}`);
-    if (command.intent !== null) lines.push(`Intent: ${command.intent}`);
-    if (command.version === 2) lines.push(`Effects: ${command.effects.join(", ") || "none"} · approved: ${command.approved.join(", ") || "none"}`);
-    if (command.authority !== null) lines.push(`Authority: ${command.authority}`);
-    const decisionId = decisionIdOfAuthority(command.authority);
-    if (decisionId !== null) lines.push(`Decision: ${decisionId}`);
-    if (command.limits.length > 0) lines.push(`Limits: ${command.limits.join(", ")}`);
-  }
   if (card.formatIssues.length > 0) {
     lines.push("This message breaks the template:");
     lines.push(...card.formatIssues.map((issue) => `• ${issue}`));

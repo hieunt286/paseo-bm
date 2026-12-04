@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { clearBindingCache, createBindingStore, liveBindingOf, type BindingStore, type ToolCaller } from "../../plugin/server/agent-bindings";
@@ -7,13 +7,12 @@ import { clearBeadsCache } from "../../plugin/server/beads-store";
 import { clearStartMarks, registerCollector } from "../../plugin/server/collector";
 import { createCompactionRunner } from "../../plugin/server/compaction";
 import { createCompactionStore } from "../../plugin/server/compaction-store";
-import { createCoordinationStore } from "../../plugin/server/coordination-store";
+import { ROLLOVER_BEADS, ROLLOVER_CEILING_FACTOR, ROLLOVER_TOKENS, ROLLOVER_TURNS } from "../../plugin/shared/coordination";
 import { clearJsonFileCache } from "../../plugin/server/data-files";
 import { createQuestionDecisionDelivery } from "../../plugin/server/decision-delivery";
 import { clearDecisionStoreCache, createDecisionStore } from "../../plugin/server/decision-store";
 import { batchesAwaitingVerdict, createDeliveringTools } from "../../plugin/server/deliver-tools";
-import { createHandoffRunner } from "../../plugin/server/handoff";
-import { createHandoffStore, lastHandoffAtOf } from "../../plugin/server/handoff-store";
+import { HANDOFFS_DIR_NAME } from "../../plugin/server/handoff-store";
 import { clearRequestIndexCache } from "../../plugin/server/mission-roster";
 import { checkNoVerdict } from "../../plugin/server/no-verdict";
 import { noticeQueue } from "../../plugin/server/notice-queue";
@@ -30,9 +29,8 @@ import { clearTraceStoreCache, readRecords } from "../../plugin/server/trace-sto
 import { chainHeadOf } from "../../plugin/server/waits";
 import { releaseSettledWaits } from "../../plugin/server/wake-gate";
 import type { TraceRecord } from "../../plugin/shared/contracts";
-import { turnTokensOf } from "../../plugin/shared/eval-metrics/tokens";
+import { turnTokensOf } from "../../plugin/shared/turn-tokens";
 import { answerDecision } from "../../plugin/shared/decisions";
-import { MAINTENANCE_WAIT_MS } from "../../plugin/shared/interventions";
 import { unsettledItemsOf, waitMet } from "../../plugin/shared/waits";
 import { bindAgent } from "../helpers/bindings";
 import { dataFolder, removeDataFolders } from "../helpers/data-folder";
@@ -43,11 +41,12 @@ import { fakePaseo, type FakeAgent, type FakeCreateRequest } from "../helpers/fa
  * Workers and Reviewers of a few projects take turns over the one fake Paseo
  * and a temporary data folder, and every step goes through the plugin's real
  * code — `bm_report`, `bm_questions`, `bm_tell_worker`, `bm_create_reviewer`,
- * `bm_review`, `bm_rereview`, `bm_ask_project`, `bm_peer_reply`, the owner's
+ * `bm_review`, `bm_rereview`, `bm_peer_reply` on Worker links (ADR-053), the owner's
  * answers through the question delivery, a Reviewer's turn end without a
  * verdict (`checkNoVerdict`), the stall pass, and the collector's
  * `agent.turn_ended` hook with the recorded-turn chain the plugin hangs on it
- * (compaction, handoff, size rollover). The shared notice queue rides on the
+ * (a Main's compaction, which no Worker gets, and size rollover; ADR-053
+ * decision 6 removed Worker compaction and handoff). The shared notice queue rides on the
  * turn end before the collector, as it does in the plugin.
  *
  * What the agents do is drawn from a seeded generator (no fast-check: it is
@@ -63,27 +62,15 @@ import { fakePaseo, type FakeAgent, type FakeCreateRequest } from "../helpers/fa
 // ---------------------------------------------------------------------------
 
 /**
- * The owner's settings for the run, within their bounds: rollover figures low
- * enough that requests reach them, the hard ones included, in a few hundred
- * turns; a handoff threshold below the rollover's tokens; a compaction figure
- * a heavy turn crosses.
+ * The rollover figures of the run: the constants (ADR-053 decision 8 made
+ * them no setting), so requests reach them, the hard ones included, in a few
+ * hundred turns. Rollover is the one way a Worker's session stays small
+ * (ADR-053 decision 6): there is no compaction or handoff figure for a Worker.
  */
-export const SCENARIO_SETTINGS = {
-  "rollover.beads": 8,
-  "rollover.turns": 15,
-  "rollover.tokens": 25_000_000,
-  "rollover.ceilingFactor": 2,
-  "handoff.requestTokens": 20_000_000,
-  "handoff.maxPerRequest": 1,
-  "compact.workerTokensPerTurn": 3_000_000,
-  "compact.maxPerAgent": 2,
-  "maintenance.ceilingFactor": 2,
-} as const;
-
 const HARD = {
-  beads: SCENARIO_SETTINGS["rollover.beads"] * SCENARIO_SETTINGS["rollover.ceilingFactor"],
-  turns: SCENARIO_SETTINGS["rollover.turns"] * SCENARIO_SETTINGS["rollover.ceilingFactor"],
-  tokens: SCENARIO_SETTINGS["rollover.tokens"] * SCENARIO_SETTINGS["rollover.ceilingFactor"],
+  beads: ROLLOVER_BEADS * ROLLOVER_CEILING_FACTOR,
+  turns: ROLLOVER_TURNS * ROLLOVER_CEILING_FACTOR,
+  tokens: ROLLOVER_TOKENS * ROLLOVER_CEILING_FACTOR,
 };
 
 /**
@@ -145,14 +132,12 @@ export interface ScenarioViolations {
    * dead batch again after each new wait.
    */
   verdictToReplaced: string[];
-  /** (4) A compaction or handoff still waited a turn end after the one at its ceiling. */
-  maintenance: string[];
   /**
-   * (4), the waits of one kind only (bug B3): at its ceiling's turn end
-   * another notice went to the agent first, so the maintenance item was
-   * queued behind it, and at the next turn end it was still not sent.
+   * (4) A Worker was compacted or handed over (ADR-053 decision 6): it was
+   * sent a `/compact`, a `BM-STATE` brief, a `BM-HANDOFF` note request or a
+   * `BM-REPLACED` notice, or a compaction or handoff entry was written for it.
    */
-  staleAtCeiling: string[];
+  maintenance: string[];
 }
 
 export interface ScenarioResult {
@@ -202,8 +187,6 @@ interface SimAgent {
   softLeft: number | null;
   /** The owner told it in its chat to go on: this turn it acts whatever it waits on. */
   nudged: boolean;
-  /** It wrote its handoff note: it starts nothing new until it is replaced (handoff.ts `noteRequestOf`). */
-  handedOff: boolean;
   /** A Reviewer's blocking findings in its last review. */
   blocking: number | null;
 }
@@ -240,14 +223,6 @@ interface WaitWatch {
   queuedBefore: Set<string>;
   /** Another Worker of the request the release went to instead. */
   releasedTo: string | null;
-}
-
-/** A pending compaction's or handoff's first turn end at its ceiling (design §6.6), by entry id. */
-interface CeilingWatch {
-  agentId: string;
-  firstAt: number | null;
-  /** At that turn end the item went to the queue behind another notice instead of to the agent. */
-  queuedAtCeiling: boolean;
 }
 
 const flush = async (): Promise<void> => {
@@ -302,17 +277,13 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
   const trace = options.trace ?? (() => {});
   const log = (line: string): void => trace(`  log: ${line}`);
 
-  const violations: ScenarioViolations = { bounded: [], beads: [], waits: [], queuedBeforeWait: [], verdictToReplaced: [], maintenance: [], staleAtCeiling: [] };
+  const violations: ScenarioViolations = { bounded: [], beads: [], waits: [], queuedBeforeWait: [], verdictToReplaced: [], maintenance: [] };
   const counts: Record<string, number> = {};
   const count = (name: string, by = 1): void => {
     counts[name] = (counts[name] ?? 0) + by;
   };
   let step = 0;
   const where = (): string => `seed ${seed}, step ${step}`;
-
-  // The owner's settings.
-  const coordination = createCoordinationStore(home);
-  for (const [key, value] of Object.entries(SCENARIO_SETTINGS)) coordination.set({ key, value });
 
   // The projects: a Manager each and the first request of its chain, with its Worker.
   const store: BindingStore = createBindingStore(home);
@@ -339,7 +310,6 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
   const sim = new Map<string, SimAgent>();
   const requests = new Map<string, SimRequest>();
   const waits = new Map<string, WaitWatch>();
-  const ceilings = new Map<string, CeilingWatch>();
   const keyOf = (workspaceId: string, requestId: string): string => `${workspaceId}::${requestId}`;
   const laneOfWorkspace = (workspaceId: string): number => lanes.findIndex((lane) => lane.workspaceId === workspaceId);
   const requestOf = (workspaceId: string, requestId: string): SimRequest => {
@@ -360,6 +330,8 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
     trace(`step ${step}: send to ${id} (${agent?.status ?? "?"}): ${text.split("\n").slice(0, firstLine(text).startsWith("BM-UPDATES") ? 14 : 3).join(" | ")}`);
     if (known !== undefined) known.inbox.push(text);
     if (known?.role !== "worker" || known.requestId === null) return;
+    // Invariant (4): no Worker is compacted or handed over (ADR-053 decision 6).
+    if (isMaintenance(text)) violations.maintenance.push(`${where()}: Worker ${id} of ${known.requestId} was sent "${firstLine(text)}"`);
     if (agent?.status === "running" || agent?.status === "initializing") {
       violations.waits.push(`${where()}: ${firstLine(text)} was sent to Worker ${id} inside its running turn`);
     }
@@ -418,37 +390,18 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
   const outbox = { newId: () => `out-${(n += 1).toString(16).padStart(12, "0")}` };
   const delivering = createDeliveringTools({ paseo: () => paseo, home: () => home, log, now, queue, outbox, binder: () => binder, stopReviewers: async () => {} });
   const reviews = createReviewTools({ binder: () => binder, paseo: () => paseo, home: () => home, log, now, queue, outbox });
-  const peers = createPeerTools({ binder: () => binder, paseo: () => paseo, home: () => home, log, now, queue, outbox, openManager: async () => {
-    throw new Error("every project of the scenario has its Manager");
-  } });
+  const peers = createPeerTools({ paseo: () => paseo, home: () => home, log, now, queue, outbox });
   const worker = joinServerTools(joinServerTools(delivering.worker, reviews), peers.worker);
   const manager = joinServerTools(delivering.manager, peers.manager);
   const reviewer = delivering.reviewer;
   const questions = createQuestionDecisionDelivery({ home: () => home, now, log, queue });
   const compactions = createCompactionRunner({ queue, home: () => home, now, log, redactEnv: {} });
-  const handoffs = createHandoffRunner({
-    queue,
-    home: () => home,
-    now,
-    log,
-    redactEnv: {},
-    git: async () => ({ stdout: "" }),
-    budgetMs: 50,
-    binder: () => binder,
-    // The Paseo CLI's part: the outgoing Worker is labelled replaced.
-    setLabels: async (agentId, labels) => {
-      const agent = daemon.byId(agentId);
-      if (agent !== undefined) agent.labels = { ...agent.labels, ...labels };
-      return { ok: true };
-    },
-  });
   const stall = createStallWatcher({
     env: { PASEO_BM_HOME: home },
     homedir: () => root,
     now,
     log,
     redactEnv: {},
-    bus: { publish: async () => ({}) as never },
     signalQueue: queue as never,
     onWaitsSettled: async (settled, handle) => {
       count("stall.settled", settled.length);
@@ -476,7 +429,6 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
         recorded = record;
         await questions.afterTurn(record, { paseo: handle });
         await compactions.turnRecorded(event, record, handle);
-        await handoffs.turnRecorded(event, record, handle);
         await rolloverTurnRecorded(home, record, handle, { queue, now, log });
       },
     },
@@ -516,12 +468,11 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
         finishNow: false,
         softLeft: null,
         nudged: false,
-        handedOff: false,
         blocking: null,
       });
       if (role === "worker" && requestId !== null) {
         requestOf(workspaceId, requestId);
-        count(labels["bm.handoffFrom"] === undefined ? "workers.created" : "handoff.successors");
+        count("workers.created");
       }
       if (role === "reviewer") count("reviewers.created");
     }
@@ -586,9 +537,6 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
       const read = turnTokensOf(record).tokensRead ?? 0;
       const request = requestOf(record.workspaceId, record.requestId);
       request.tokens += read;
-      const logged = tokenLog.get(request.key) ?? [];
-      logged.push({ at: now().getTime(), read });
-      tokenLog.set(request.key, logged);
     }
     if (agent.role === "reviewer") await checkNoVerdict(event as never, { home, paseo, bindings: store, classified: false, now, log, queue, outbox });
     await flush();
@@ -597,7 +545,7 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
     return record;
   }
 
-  /** A turn takes time: the plugin compares its start with what it sent meanwhile (the handoff note, a compaction). */
+  /** A turn takes time: the plugin compares its start with what it sent meanwhile. */
   const lasts = (): void => tick(between(20, 90) * 1_000);
 
   const startTurn = async (agent: SimAgent): Promise<{ turnId: string; texts: string[] }> => {
@@ -671,7 +619,7 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
     const { turnId, texts } = await startTurn(agent);
     const requestId = agent.requestId!;
     const request = requestOf(agent.workspaceId, requestId);
-    // Heavier turns now and then cross the compaction figure; a few cross its ceiling.
+    // Heavier turns now and then: they push the request toward its rollover tokens.
     const heavy = chance(0.07);
     const read = heavy ? between(3_100_000, 7_500_000) : between(400_000, 2_400_000);
     const compacting = texts.some((text) => firstLine(text).startsWith("/compact"));
@@ -684,7 +632,7 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
       return newest !== undefined && (batch?.results ?? []).some((result) => result.at >= newest);
     });
     // A turn of a request at its hard figures that is not maintenance and finds no verdict in flight does the request's work.
-    const counted = request.hardAt !== null && !request.ended && !agent.retired && !agent.handedOff && !maintenanceOnly && owedAtStart.length === given.length;
+    const counted = request.hardAt !== null && !request.ended && !agent.retired && !maintenanceOnly && owedAtStart.length === given.length;
 
     if (texts.some((text) => text.includes("BM-ROLLOVER now"))) {
       agent.finishNow = true;
@@ -697,35 +645,21 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
     }
     const nudged = agent.nudged;
     agent.nudged = false;
-    if (nudged) agent.handedOff = false;
     // A maintenance wake leaves the Worker where it was: its work goes on after it.
     const wasGoingOn = agent.continues;
     agent.continues = false;
     // Any report ends the script's watch of the old wait: the Worker acts now.
     const act = async (): Promise<void> => {
       if (agent.retired) return;
-      if (texts.some((text) => firstLine(text).startsWith("BM-REPLACED"))) {
-        agent.retired = true;
-        count("handoff.replaced");
-        return;
-      }
       const entry = registered(agent.workspaceId, requestId);
       if (entry === null || entry.finishedAt !== null) {
         agent.retired = true;
         return;
       }
-      if (agent.handedOff) return;
-      // A compaction and its brief ask for no work.
+      // A compaction and its brief ask for no work (none reaches a Worker since ADR-053; invariant 4 says so).
       if (compacting || (texts.length > 0 && texts.every((text) => /^(\/compact|BM-STATE)/.test(firstLine(text))))) {
         if (compacting) count("compaction.turns");
         agent.continues = wasGoingOn;
-        return;
-      }
-      if (texts.some((text) => firstLine(text).startsWith("BM-HANDOFF"))) {
-        const noted = await report(agent, { phase: "beads-done", handoffNote: "Tried the parser split; next is the CSV writer." });
-        if (noted.ok) waits.delete(keyOf(agent.workspaceId, requestId));
-        agent.handedOff = true;
-        count("handoff.notes");
         return;
       }
       if (waitingUnmet(agent.workspaceId, requestId) && !agent.finishNow && !nudged) return;
@@ -761,7 +695,6 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
         if (given.length > 0) request.verdictElsewhere += 1;
       }
     }
-    checkCeilings(agent, read);
   }
 
   async function normalWork(agent: SimAgent): Promise<void> {
@@ -854,12 +787,23 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
       }
     }
     if (roll < 0.6 && higher.length > 0) {
-      const target = pick(higher);
-      const asked = await worker.call("bm_ask_project", { project: target.workspaceId, request: "Which date format does your export use?", kind: "question" }, callerOf(agent.id));
+      // ADR-053 decision 5: links run only inside a mission, where a Main links two of its Workers (bm_link_workers);
+      // the script's requests are in none, so it opens that link itself, taken at once by the other request's Worker.
+      const head = headOf(pick(higher));
+      const answering = head === null || head.finishedAt !== null ? undefined : [...sim.values()].find((other) => other.role === "worker" && !other.retired && other.requestId === head.requestId);
+      if (head === null || answering === undefined) return;
+      const asked = createPeerLinkStore(home).createLink({
+        kind: "question",
+        route: "worker",
+        missionId: null,
+        from: { workspaceId: agent.workspaceId, requestId, agentId: agent.id, role: "worker" },
+        to: { workspaceId: head.workspaceId, managerId: null, requestId: head.requestId, workerId: answering.id },
+        text: "Which date format does your export use?",
+      });
       count(asked.ok ? "peer.asked" : "peer.refused");
       await flush();
       if (asked.ok && chance(0.5)) {
-        const linkId = (JSON.parse(asked.text) as { linkId: string }).linkId;
+        const linkId = asked.link.linkId;
         const blocked = await report(agent, { phase: "blocked", waitingOnPeers: [linkId] });
         if (blocked.ok) {
           watchWait(agent);
@@ -969,58 +913,6 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
     await stall.pass();
     count("stall.passes");
     await flush();
-  }
-
-  /** Invariant (4): a pending compaction or handoff of `agent` that was at its ceiling at an earlier turn end still waits. */
-  function checkCeilings(agent: SimAgent, read: number): void {
-    const at = now().getTime();
-    const compactCeiling = SCENARIO_SETTINGS["compact.workerTokensPerTurn"] * SCENARIO_SETTINGS["maintenance.ceilingFactor"];
-    for (const entry of createCompactionStore(home).list()) {
-      if (entry.agentId !== agent.id || entry.state !== "waiting") continue;
-      const watch = ceilings.get(entry.id) ?? { agentId: agent.id, firstAt: null, queuedAtCeiling: false };
-      ceilings.set(entry.id, watch);
-      const atCeiling = read >= compactCeiling || at - Date.parse(entry.requestedAt) >= MAINTENANCE_WAIT_MS.compact;
-      if (watch.firstAt === null) {
-        if (atCeiling) {
-          watch.firstAt = agent.turnEnds;
-          watch.queuedAtCeiling = queue.pending(agent.id).some((notice) => notice.kind === `BM-COMPACT:${entry.id}`);
-        }
-      } else if (agent.turnEnds >= watch.firstAt + 1) {
-        const line = `${where()}: compaction ${entry.id} of ${agent.id} reached its ceiling at turn end ${watch.firstAt} and still waits at turn end ${agent.turnEnds}`;
-        if (watch.queuedAtCeiling) violations.staleAtCeiling.push(`${line}; at its ceiling it was queued behind another notice`);
-        else violations.maintenance.push(line);
-        watch.firstAt = Number.POSITIVE_INFINITY;
-      }
-    }
-    if (agent.role !== "worker" || agent.requestId === null) return;
-    const handoffStore = createHandoffStore(home);
-    const entries = handoffStore.list();
-    const handoffCeiling = SCENARIO_SETTINGS["handoff.requestTokens"] * SCENARIO_SETTINGS["maintenance.ceilingFactor"];
-    for (const entry of entries) {
-      if (entry.workerId !== agent.id || entry.state !== "waiting") continue;
-      const watch = ceilings.get(entry.id) ?? { agentId: agent.id, firstAt: null, queuedAtCeiling: false };
-      ceilings.set(entry.id, watch);
-      const since = lastHandoffAtOf(entries, entry.requestId);
-      const tokens = tokensSince(entry.workspaceId, entry.requestId, since);
-      const atCeiling = tokens >= handoffCeiling || at - Date.parse(entry.requestedAt) >= MAINTENANCE_WAIT_MS.handoff;
-      if (watch.firstAt === null) {
-        if (atCeiling) {
-          watch.firstAt = agent.turnEnds;
-          watch.queuedAtCeiling = queue.pending(agent.id).some((notice) => notice.kind === `BM-HANDOFF:${entry.id}`);
-        }
-      } else if (agent.turnEnds >= watch.firstAt + 1) {
-        const line = `${where()}: handoff ${entry.id} of ${entry.requestId} reached its ceiling at turn end ${watch.firstAt} of ${agent.id} and still waits at turn end ${agent.turnEnds}`;
-        if (watch.queuedAtCeiling) violations.staleAtCeiling.push(`${line}; at its ceiling it was queued behind another notice`);
-        else violations.maintenance.push(line);
-        watch.firstAt = Number.POSITIVE_INFINITY;
-      }
-    }
-  }
-
-  /** A request's tokens read since a time, from the turns the script recorded. */
-  const tokenLog = new Map<string, Array<{ at: number; read: number }>>();
-  function tokensSince(workspaceId: string, requestId: string, since: number | null): number {
-    return (tokenLog.get(keyOf(workspaceId, requestId)) ?? []).filter((entry) => since === null || entry.at > since).reduce((sum, entry) => sum + entry.read, 0);
   }
 
   /** Invariant (3), the other half: a met wait whose Worker sits idle with nothing queued was never woken. */
@@ -1161,10 +1053,12 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
     }
   }
   count("beads.closed", [...requests.values()].reduce((sum, request) => sum + request.beads.size, 0));
-  count("compactions", createCompactionStore(home).list().length);
-  count("compactions.sent", createCompactionStore(home).list().filter((entry) => entry.sentAt !== null).length);
-  count("handoffs", createHandoffStore(home).list().length);
-  count("handoffs.done", createHandoffStore(home).list().filter((entry) => entry.state === "done").length);
+  // Invariant (4): no compaction of a Worker, and no handoff at all (ADR-053 decision 6).
+  for (const entry of createCompactionStore(home).list()) {
+    if (entry.role === "worker") violations.maintenance.push(`seed ${seed}: compaction ${entry.id} of Worker ${entry.agentId} was written`);
+  }
+  const handoffsDir = join(home, HANDOFFS_DIR_NAME);
+  for (const name of existsSync(handoffsDir) ? readdirSync(handoffsDir) : []) violations.maintenance.push(`seed ${seed}: handoff file ${name} was written`);
   count("workerTurns", workerTurnsDone);
 
   removeCollector();
@@ -1183,8 +1077,6 @@ const EXERCISED = [
   "rollover.soft",
   "rollover.now",
   "rollover.hardReached",
-  "compactions.sent",
-  "handoffs.done",
   "questions.answered",
   "waits.releases",
   "waits.onRequest",
@@ -1242,7 +1134,7 @@ export function scenarioSuite(options: { seeds: readonly number[]; workerTurns: 
     expect(all("waits")).toEqual([]);
   });
 
-  it("(4) no maintenance waits past its ceiling plus one turn end", () => {
+  it("(4) no Worker is compacted or handed over: rollover alone keeps its session small (ADR-053 decision 6)", () => {
     expect(all("maintenance")).toEqual([]);
   });
 
@@ -1256,19 +1148,10 @@ export function scenarioSuite(options: { seeds: readonly number[]; workerTurns: 
     expect(all("queuedBeforeWait")).toEqual([]);
   });
 
-  // Bug B2 (invariants 1 and 3): after a handoff, a verdict of a batch the replaced Worker opened went to
+  // Bug B2 (invariants 1 and 3): after a handoff (retired since ADR-053), a verdict of a batch the replaced Worker opened went to
   // that replaced Worker (the Reviewer's parent), and the successor's wait gated the replaced Worker too. Now
   // a verdict goes to the request's current Worker (`verdictTargetOf`), and only the newest Worker is gated.
   it("(1)(3) bug B2: a verdict for a batch of a replaced Worker reaches its successor", () => {
     expect(all("verdictToReplaced")).toEqual([]);
-  });
-
-  // Bug B3 (invariant 4): at the turn end where a compaction or handoff reached its ceiling, the notice queue
-  // had already sent another notice, so the `first` /compact or note request was queued, then dropped at the
-  // next turn end as held past its moment (`SAFE_SEND_MS`, `NOTE_SEND_MS`), and a compaction's per-turn figure
-  // was no longer at its ceiling. Now an item queued at its ceiling has no such moment, and a compaction's
-  // ceiling, once reached, holds until it runs (`ceilingAt`).
-  it("(4) bug B3: a maintenance item queued behind another notice at its ceiling goes at the next turn end", () => {
-    expect(all("staleAtCeiling")).toEqual([]);
   });
 }

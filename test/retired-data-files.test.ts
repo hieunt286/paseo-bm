@@ -1,12 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { workerHandover } from "../plugin/server/fallback-handover";
 import { handleDecisionsList } from "../plugin/server/decision-rpc";
 import { handleInboxAlerts } from "../plugin/server/inbox-rpc";
-import { handleOrchestratorState, type OrchestratorStatePaseo } from "../plugin/server/orchestrator-state";
-import { createOrchestratorStore, dangerOpenKey } from "../plugin/server/orchestrator-store";
 import { cleanupPaseoBm } from "../plugin/server/setup-machine";
 import { markCleanedUpThisRun } from "../plugin/server/setup-roles";
 import { clearTraceStoreCache } from "../plugin/server/trace-store";
@@ -22,9 +20,10 @@ import { fakePaseo } from "./helpers/fake-paseo";
  * and the files Phase 2 retired: with Autopilot and Allow… (§B.8) the whole
  * `orchestrator/settings.json`; with the additional instructions (§B.8,
  * §B.9) `role-extras.json` and the workflow assessments of
- * `orchestrator/assessments/`. A data folder an earlier build left with all
- * of them in it must start and read as if they were not there, and the
- * cleanup button must remove each one.
+ * `orchestrator/assessments/`; and with the Orchestrator itself (ADR-053
+ * decision 1) every file of `orchestrator/`. A data folder an earlier build
+ * left with all of them in it must start and read as if they were not there,
+ * and the cleanup button must remove each one.
  * A temporary data folder, never the real HOME.
  */
 
@@ -112,7 +111,7 @@ function earlierBuildsDataFolder(): void {
       [`${WS}::req:${REQ}::question@${T}`]: stall,
       [`${WS}::autopilot::autopilot-on@${T}`]: stall,
       [`${WS}::agent-worker::stuck@${T}`]: stall,
-      [dangerOpenKey(WS, "agent-worker", T)]: stall,
+      [`${WS}::agent-worker::danger-open@${T}`]: stall,
     },
   });
   write(join("orchestrator", "settings.json"), { version: 3, watch: { enabled: true }, autopilot: { [WS]: { enabled: true, since: T, by: "tab", allow: ["release"] } } });
@@ -129,22 +128,8 @@ const emptyPaseo = () => fakePaseo().paseo;
 describe("a data folder that still holds the retired files", () => {
   it("starts and reads as if they were not there", async () => {
     earlierBuildsDataFolder();
-    const store = createOrchestratorStore(home);
-
-    // settings.json: nothing reads it (the store has no Autopilot or Allow… left, retired-names.test.ts).
-    // proposals.json: only the command the Orchestrator sent itself.
-    expect(store.listCommands().map((command) => command.id)).toEqual(["kept"]);
-    // stalls.json: only the interrupt allowance.
-    expect(store.listDangerAllowances().map((allowance) => allowance.key)).toEqual([dangerOpenKey(WS, "agent-worker", T)]);
 
     // The RPCs the surface calls first answer without a trace of them.
-    await expect(handleOrchestratorState(emptyPaseo() as unknown as OrchestratorStatePaseo, deps())).resolves.toEqual({
-      agent: null,
-      previousCount: 0,
-      toolsStale: false,
-      outdated: false,
-      projects: [],
-    });
     expect(handleDecisionsList({ scope: "inbox" }, deps())).toEqual({ decisions: [], truncated: false });
     expect(handleInboxAlerts({}, deps())).toEqual({ alerts: [], truncated: false });
 
@@ -158,40 +143,20 @@ describe("a data folder that still holds the retired files", () => {
     expect(handover).toContain("\nquestions: none\n");
     expect(handover).not.toContain("dd/mm/yyyy");
 
-    // role-extras.json and the assessments: nothing reads them (the store has no assessment left, retired-names.test.ts).
+    // role-extras.json and every file of orchestrator/: nothing reads them.
 
     // Nothing was repaired or deleted by reading.
     for (const file of [
       join("ui", "qa-ledger.json"),
       join("ui", "answer-marks.json"),
+      join("orchestrator", "proposals.json"),
+      join("orchestrator", "stalls.json"),
       join("orchestrator", "settings.json"),
       "role-extras.json",
       join("orchestrator", "assessments", `${WS}.jsonl`),
     ]) {
       expect(existsSync(join(home, file)), file).toBe(true);
     }
-  });
-
-  it("drops what it ignores at the next write of each Orchestrator file", () => {
-    earlierBuildsDataFolder();
-    const store = createOrchestratorStore(home);
-    const settings = readFileSync(join(home, "orchestrator", "settings.json"), "utf8");
-    store.openDangerAllowance(WS, "agent-worker-2");
-    store.appendCommand({
-      workspaceId: WS,
-      managerId: "agent-manager",
-      requestId: REQ,
-      situation: "go on",
-      command: "Go on.",
-      reason: "",
-      sentText: "Go on.",
-      outcome: "sent",
-    });
-    const read = (name: string) => JSON.parse(readFileSync(join(home, "orchestrator", name), "utf8")) as Record<string, unknown>;
-    // settings.json is never written again: left as the earlier build wrote it, until the cleanup deletes it.
-    expect(readFileSync(join(home, "orchestrator", "settings.json"), "utf8")).toBe(settings);
-    expect((read("proposals.json")["entries"] as Array<{ id: string }>).map((kept) => kept.id)).toEqual(["kept", expect.any(String)]);
-    expect(Object.keys(read("stalls.json")["entries"] as object).every((key) => key.includes("::danger-open@"))).toBe(true);
   });
 });
 

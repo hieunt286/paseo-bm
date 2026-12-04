@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { beadWorkOf, namesBead } from "../plugin/server/bead-work";
+import { beadWorkOf } from "../plugin/server/bead-work";
 import type { AgentFacts } from "../plugin/server/traces";
 import { TRACE_STORE_SCHEMA_VERSION, type TraceRecord } from "../plugin/shared/contracts";
 
@@ -41,10 +41,11 @@ const agents = new Map<string, AgentFacts>([
 
 describe("naming a bead", () => {
   it("matches a whole id only", () => {
-    expect(namesBead("br update cus-u9zv.1 --status=in_progress", "cus-u9zv.1")).toBe(true);
-    expect(namesBead("br show cus-u9zv.12 --json", "cus-u9zv.1")).toBe(false);
-    expect(namesBead("br show cus-u9zv.1.2", "cus-u9zv.1")).toBe(false);
-    expect(namesBead("closed cus-u9zv.1.", "cus-u9zv.1")).toBe(true);
+    const lastBy = (detail: string) => beadWorkOf(["cus-u9zv.1"], [record({ evidence: [shell(detail, "2026-09-16T10:00:00.000Z")] })], agents).get("cus-u9zv.1")?.last?.agentId ?? null;
+    expect(lastBy("br update cus-u9zv.1 --status=in_progress")).toBe("w1");
+    expect(lastBy("br show cus-u9zv.12 --json")).toBeNull();
+    expect(lastBy("br show cus-u9zv.1.2")).toBeNull();
+    expect(lastBy("closed cus-u9zv.1.")).toBe("w1");
   });
 });
 

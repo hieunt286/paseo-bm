@@ -1,16 +1,13 @@
 /**
  * Tokens and cost of a rebuilt trace (WP-206.1.2, WP-209; Dashboard Design §9;
- * code review 2026-09-30 §4): its token sums per model, role and agent, what
- * each agent ran on, and each agent's tokens and context over its turns.
+ * code review 2026-09-30 §4): its token sums per model, role and agent.
  *
  * Never prices anything itself: the price table is handed in (`price`), so
  * this module never has to know about money. Pure, like the rebuild it reads
  * (`traces.ts`).
  */
-import { byAt } from "../shared/order";
-import { freshInputTokensOf, turnTokensOf } from "../shared/eval-metrics";
-import { CONTEXT_TREND_MAX } from "../shared/contracts";
-import type { AgentTokenFigures, RuntimeRow, TraceRecord, Usage } from "../shared/contracts";
+import { freshInputTokensOf } from "../shared/turn-tokens";
+import type { TraceRecord, Usage } from "../shared/contracts";
 import type { ReconstructedTrace } from "./traces";
 
 /**
@@ -115,28 +112,6 @@ export function usageByModelRoleOf(
 }
 
 /**
- * What one agent ran on, turn by turn, folded into one row per distinct
- * combination in order of first appearance (delta 20260918 §4.3). A turn with
- * `runtime` gives a recorded row; one without keeps the model its `usage` knew,
- * and says thinking and mode were not recorded.
- */
-export function runtimeRowsOf(trace: ReconstructedTrace, agentId: string): RuntimeRow[] {
-  const rows = new Map<string, RuntimeRow>();
-  for (const record of trace.records) {
-    if (record.agentId !== agentId) continue;
-    const runtime = record.runtime ?? null;
-    const row: Omit<RuntimeRow, "turns"> =
-      runtime === null
-        ? { model: record.usage?.model ?? null, thinkingOptionId: null, modeId: null, recorded: false }
-        : { model: effectiveModel(record), thinkingOptionId: runtime.thinkingOptionId, modeId: runtime.modeId, recorded: true };
-    const key = JSON.stringify([row.model, row.thinkingOptionId, row.modeId, row.recorded]);
-    const current = rows.get(key);
-    rows.set(key, current === undefined ? { ...row, turns: 1 } : { ...current, turns: current.turns + 1 });
-  }
-  return [...rows.values()];
-}
-
-/**
  * A trace's total usage, priced per model (delta 20260917 §5.4).
  *
  * The total used to price the summed tokens of every agent with one model —
@@ -192,73 +167,4 @@ export function usageOfTrace(
  */
 export function usageOfAgent(trace: ReconstructedTrace, agentId: string, price?: (usage: Usage) => Usage): Usage {
   return usageOfTrace({ ...trace, records: trace.records.filter((record) => record.agentId === agentId) }, price).usage;
-}
-
-const TOKEN_ROLE_ORDER: readonly AgentTokenFigures["role"][] = ["manager", "worker", "reviewer", "orchestrator", "unknown"];
-
-/**
- * Tokens and context per agent (`traces.agents`, autonomy design §G.2 Shown).
- * Every turn of an agent is read with `turnTokensOf` beside its turn before it
- * that had usage, over all of `records` — as the metric module does — so a
- * request's first turn knows the agent's previous one; only the turns in
- * `scope` (all when absent) and of the agents `keep` accepts are counted. An
- * agent with no turn counted is left out. Managers first, then Workers,
- * Reviewers and the rest, each by their first counted turn.
- */
-export function agentTokenFiguresOf(
-  records: readonly TraceRecord[],
-  options: {
-    scope?: ReadonlySet<TraceRecord>;
-    keep?: (agentId: string) => boolean;
-    roleOf?: (agentId: string) => AgentTokenFigures["role"] | undefined;
-  } = {},
-): AgentTokenFigures[] {
-  const byAgent = new Map<string, { figures: AgentTokenFigures; first: string; points: number[] }>();
-  const lastWithUsage = new Map<string, TraceRecord>();
-  for (const record of [...records].sort(byAt)) {
-    const turn = turnTokensOf(record, lastWithUsage.get(record.agentId) ?? null);
-    if (record.usage !== null) lastWithUsage.set(record.agentId, record);
-    if (options.scope !== undefined && !options.scope.has(record)) continue;
-    if (options.keep !== undefined && !options.keep(record.agentId)) continue;
-    let entry = byAgent.get(record.agentId);
-    if (entry === undefined) {
-      entry = {
-        figures: {
-          agentId: record.agentId,
-          role: options.roleOf?.(record.agentId) ?? record.role,
-          turns: 0,
-          turnsWithUsage: 0,
-          tokensRead: 0,
-          lastCallTurns: 0,
-          contextTrend: [],
-          contextTurns: 0,
-          contextEstimated: 0,
-          contextPeak: null,
-          contextMax: null,
-          compactions: 0,
-        },
-        first: record.at,
-        points: [],
-      };
-      byAgent.set(record.agentId, entry);
-    }
-    const figures = entry.figures;
-    figures.turns += 1;
-    figures.compactions += record.evidence.filter((evidence) => evidence.kind === "compaction").length;
-    if (record.usage?.contextMax !== undefined) figures.contextMax = record.usage.contextMax;
-    if (turn.tokensRead !== null) {
-      figures.turnsWithUsage += 1;
-      figures.tokensRead += turn.tokensRead;
-      if (turn.coverage === "last-call") figures.lastCallTurns += 1;
-    }
-    if (turn.context !== null) {
-      figures.contextTurns += 1;
-      if (turn.context.basis === "estimated") figures.contextEstimated += 1;
-      figures.contextPeak = Math.max(figures.contextPeak ?? 0, turn.context.tokens);
-      entry.points.push(turn.context.tokens);
-    }
-  }
-  return [...byAgent.values()]
-    .sort((a, b) => TOKEN_ROLE_ORDER.indexOf(a.figures.role) - TOKEN_ROLE_ORDER.indexOf(b.figures.role) || (a.first < b.first ? -1 : a.first > b.first ? 1 : 0))
-    .map(({ figures, points }) => ({ ...figures, contextTrend: points.slice(-CONTEXT_TREND_MAX) }));
 }

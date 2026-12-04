@@ -168,7 +168,7 @@ describe("client entry registration", () => {
         "slash:bm-worker-new",
         "slash:bm-worker-stop-all",
         "command:open-beads-manager",
-        "command:open-beads-project",
+        "command:open-beads-mission",
         "command:open-beads-inbox",
         "command:new-beads-mission",
         "settings:paseo-bm-settings",

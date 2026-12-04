@@ -2,9 +2,10 @@
  * A link's events in the journals of the missions it concerns (mission
  * runtime design §2.3, ADR-033 decision 1): asked, taken, answered, closed.
  * The peer-link store calls `journalLinkEvent` after each change it writes,
- * so every path — a Worker's `bm_ask_project`, a Main's `bm_ask_mission`, a
- * link taken by `bm_create_worker` or `bm_tell_worker`, a reply, a close — is
- * in the mission's history. Never throws: a failure is one log line.
+ * so every path — a Worker's `bm_ask_project`, a Main's `bm_link_workers`, a
+ * link taken by `bm_create_worker` or `bm_tell_worker`, a reply, a close, a
+ * retired link paseo-bm closed (ADR-053 decision 5) — is in the mission's
+ * history. Never throws: a failure is one log line.
  */
 import { createMissionStore, journalQuietly } from "./mission-store";
 import { requestIndexOf } from "./mission-roster";
@@ -43,7 +44,8 @@ export function linkEventLineOf(event: LinkEvent, link: Pick<PeerLink, "linkId" 
     case "answered":
       return `Link ${link.linkId} answered`;
     case "closed":
-      return `Link ${link.linkId} closed by the ${link.closedBy ?? "owner"}`;
+      // ADR-053 decision 5: a link no side closed was closed by paseo-bm, its route retired.
+      return link.closedBy === null ? `Link ${link.linkId} closed by paseo-bm: links run only inside a mission now` : `Link ${link.linkId} closed by the ${link.closedBy}`;
   }
 }
 

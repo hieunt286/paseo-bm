@@ -27,7 +27,7 @@ import { fakePaseo, type FakeAgent, type FakeCreateRequest } from "./helpers/fak
 /**
  * Continuations (delivery line design §2.4, §2.5, §2.7): `bm_tell_worker` on a
  * finished or stopped bound request opens a new request linked both ways,
- * with a new Worker briefed from the stores; the staffing rule holds; a
+ * with a new Worker briefed from the stores; staffing is the Main's; a
  * refused creation keeps the new id with no Worker; the hand path and an
  * unfinished request are told as before. Temporary data folders and the one
  * fake daemon only.
@@ -306,7 +306,7 @@ describe("a Main's continuation (delivery line design §2.4 item 4, missions des
     expect(fake.creates[0]!.options.prompt!.split("\n")).toContain("mission: SHOP Shop revamp");
   });
 
-  it("the staffing rule holds: another live Worker in the repo refuses it, creating nothing", async () => {
+  it("staffing is the Main's (ADR-053 decision 3): another live Worker in the repo refuses no continuation, even at a stored level 1", async () => {
     const OTHER = "req-20261003T110000Z";
     const { home, fake, missionId, caller, tell } = missionSetup([worker("agent-other", OTHER, BACK)]);
     createRequestRegistry(home, { backfill: () => [] }).register(BACK, OTHER, { source: "tool", managerId: MAIN, workerId: "agent-other" });
@@ -314,11 +314,8 @@ describe("a Main's continuation (delivery line design §2.4 item 4, missions des
     createRequestRegistry(home).noteReport(BACK, REQ, { tier: "Small", phase: "finished", at: "2026-10-03T11:00:00.000Z" });
     createMissionRoster(home).setState(missionId, REQ, "finished");
     const answer = await tell({ requestId: REQ, text: "More." }, caller);
-    expect(answer.ok).toBe(false);
-    expect(answer.text).toBe(
-      `mission SHOP already has a live Worker in repo (request ${OTHER}): words about its work go to it with bm_tell_worker; next: true for new work, held to run next; after: ["${OTHER}"] when it needs that request's result; parallel only with the owner's explicit word quoted; or staffing is not delegated in this mission, so ask the owner first\nNothing was created.`,
-    );
-    expect(fake.creates).toEqual([]);
-    expect(createRequestRegistry(home).list(BACK).map((request) => request.requestId)).toEqual([REQ, OTHER]);
+    expect(answer.ok, answer.text).toBe(true);
+    expect(answer.text).not.toContain("staffing is not delegated");
+    expect(fake.creates).toHaveLength(1);
   });
 });

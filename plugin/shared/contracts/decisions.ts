@@ -3,7 +3,6 @@ import { z } from "zod";
 import { alertSchema } from "../alerts";
 import { decisionSchema, decisionStatusSchema } from "../decisions";
 import { MAX_THREAD_TEXT_CHARS, decisionThreadSchema } from "../decision-threads";
-import { interventionEntrySchema } from "../interventions";
 import { workspaceIdSchema } from "./persisted";
 
 /**
@@ -242,44 +241,13 @@ export const inboxSeenRpc = defineRpc({
   output: z.object({ since: z.string().nullable(), seenAt: z.string() }),
 });
 
-/** The most characters of an intervention's `reason` in the digest. */
-export const DIGEST_INTERVENTION_REASON_MAX = 300;
-
 /**
- * Whom an intervention in the digest was for: a Manager, a Worker, or the
- * owner (advice); null when the stores cannot tell.
- */
-export const digestTargetRoleSchema = z.enum(["manager", "worker", "owner"]);
-export type DigestTargetRole = z.infer<typeof digestTargetRoleSchema>;
-
-/**
- * One intervention of the Orchestrator in Decided for you (autonomy design
- * §G.3 "Where it shows", bead `t9lm.23`): the log's entry as stored, plus
- * what the log itself does not keep — `targetRole`, and `reason`, the
- * Orchestrator's own words about it from the store that keeps them (a
- * command's `why:`, an answer's reason, the advice's question), redacted,
- * on one line, at most `DIGEST_INTERVENTION_REASON_MAX` characters; null
- * when none is kept.
- */
-export const digestInterventionSchema = interventionEntrySchema.extend({
-  targetRole: digestTargetRoleSchema.nullable(),
-  reason: z.string().max(DIGEST_INTERVENTION_REASON_MAX).nullable(),
-});
-export type DigestIntervention = z.infer<typeof digestInterventionSchema>;
-
-/**
- * `inbox.digest` — reads only. The decisions answered for the owner (`by:
- * policy` or `by: precedent`) after `since` (every one when absent), of every
- * workspace or of `workspaceId`, the latest answer first. Owner answers are
- * never in it. At most `INBOX_DIGEST_MAX` come back; `truncated` says more
+ * `inbox.digest` — reads only. The decisions the mission's Main answered for
+ * the owner (`by: main`, ADR-053 decision 3) after `since` (every one when
+ * absent), of every workspace or of `workspaceId`, the latest answer first.
+ * Owner answers are never in it, nor the retired Orchestrator's, precedents'
+ * or policy's. At most `INBOX_DIGEST_MAX` come back; `truncated` says more
  * matched. No usable data folder reads as none.
- *
- * `interventions` (§G.3, bead `t9lm.23`, additive): the Orchestrator's
- * interventions logged after `since`, of every workspace or of
- * `workspaceId`, the latest first, with the outcome the check has settled so
- * far; at most `INBOX_DIGEST_MAX`, `interventionsTruncated` saying more
- * matched. A log that cannot be read reads as none (one log line): it never
- * costs the Inbox its decisions.
  */
 export const inboxDigestRpc = defineRpc({
   name: "inbox.digest",
@@ -287,8 +255,6 @@ export const inboxDigestRpc = defineRpc({
   output: z.object({
     decisions: z.array(decisionSchema),
     truncated: z.boolean(),
-    interventions: z.array(digestInterventionSchema),
-    interventionsTruncated: z.boolean(),
   }),
 });
 

@@ -83,8 +83,7 @@ const UPPER_NAME = /^[A-Z][A-Z0-9_]*$/;
  * shell an install command runs in (setup-tools, setup-skills). A new read
  * belongs here only after the same question: can its value be a secret?
  */
-// TMPDIR: the daemon's temp folder, which the action boundary treats as the scratch area (autonomy design Part D, bead loga.3).
-const ENV_NAMES_READ: readonly string[] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PATH", "SHELL", "TMPDIR"];
+const ENV_NAMES_READ: readonly string[] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PATH", "SHELL"];
 
 /**
  * The only functions that read a variable whose name is chosen at run time, or
@@ -248,7 +247,6 @@ describe("the scan itself", () => {
   it("keeps the generated role text, and only it, out of the word scan", () => {
     expect(SCANNED.filter((findings) => findings.generatedRoleText).map((findings) => findings.file)).toEqual([
       "server/manager-instructions.ts",
-      "server/orchestrator-instructions.ts",
       "server/reviewer-instructions.ts",
       "server/worker-instructions.ts",
     ]);

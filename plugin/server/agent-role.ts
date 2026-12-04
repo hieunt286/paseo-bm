@@ -14,7 +14,7 @@
 import { fallbackAliasOf } from "../shared/fallback";
 import { providerId } from "./provider-id";
 
-export type BmRole = "manager" | "worker" | "reviewer" | "orchestrator";
+export type BmRole = "manager" | "worker" | "reviewer";
 
 /** The role (from the provider), and whether the `bm.role` label names that same role (true) or not (false). */
 export interface RoleFact {
@@ -26,19 +26,19 @@ export interface RoleFact {
 export const ROLE_LABEL = "bm.role";
 
 /**
- * The four main paseo-bm provider aliases and the role each one runs. A
+ * The three main paseo-bm provider aliases and the role each one runs. A
  * fallback alias `bm-<role>-fallback-<n>` runs the role in its name
- * (`roleOfProvider`, delta 20260921 §4.4.1); it is not listed here, and the
- * Orchestrator has none (orchestrator design §3.1).
+ * (`roleOfProvider`, delta 20260921 §4.4.1); it is not listed here.
+ * `bm-orchestrator` runs no role: the Orchestrator is retired (ADR-053
+ * decision 1), and `retired-orchestrator.ts` recognises its old agents.
  */
 export const ROLE_BY_PROVIDER: Readonly<Record<string, BmRole>> = {
   "bm-manager": "manager",
   "bm-worker": "worker",
   "bm-reviewer": "reviewer",
-  "bm-orchestrator": "orchestrator",
 };
 
-const ROLES: ReadonlySet<string> = new Set(["manager", "worker", "reviewer", "orchestrator"]);
+const ROLES: ReadonlySet<string> = new Set(["manager", "worker", "reviewer"]);
 
 /**
  * The role a provider selection runs, or null: `bm-worker` and
@@ -72,6 +72,15 @@ export function roleLabelOf(labels: unknown): BmRole | null {
   return typeof label === "string" && ROLES.has(label) ? (label as BmRole) : null;
 }
 
+/**
+ * An agent of the retired Orchestrator (`retired-orchestrator.ts`, ADR-053
+ * decision 1) runs on `bm-orchestrator` and is labelled `bm.role=orchestrator`:
+ * no role here, but no disagreement either, so it is never logged.
+ */
+function isOldOrchestrator(label: unknown, provider: unknown): boolean {
+  return label === "orchestrator" && providerId(provider) === "bm-orchestrator";
+}
+
 /** Agents already logged for a disagreeing label in this plugin run. */
 const disagreementLogged = new Set<string>();
 let logDisagreement: (line: string) => void = (line) => console.warn(line);
@@ -98,7 +107,8 @@ function noteDisagreement(id: unknown, label: unknown, provider: unknown, role: 
  * provider's role (design §16.3). `labelled` is true iff the `bm.role` label
  * equals that role. A `bm.role` label that disagrees with the provider (a
  * different role, an unknown value, or any value on a non-`bm-*` provider) is
- * logged once per agent per plugin run and otherwise ignored. Never throws.
+ * logged once per agent per plugin run and otherwise ignored; a retired
+ * Orchestrator's own label is not one. Never throws.
  */
 export function roleOfAgent(agent: unknown): RoleFact | null {
   try {
@@ -107,7 +117,7 @@ export function roleOfAgent(agent: unknown): RoleFact | null {
     const label =
       labels !== null && typeof labels === "object" ? (labels as Record<string, unknown>)[ROLE_LABEL] : undefined;
     const role = roleOfProvider(provider);
-    if (label !== undefined && label !== role) noteDisagreement(id, label, provider, role);
+    if (label !== undefined && label !== role && !isOldOrchestrator(label, provider)) noteDisagreement(id, label, provider, role);
     return role === null ? null : { role, labelled: label === role };
   } catch {
     return null;

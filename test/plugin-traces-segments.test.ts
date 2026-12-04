@@ -299,8 +299,8 @@ describe("a request whose last turn died", () => {
 
 /**
  * The request's finish, labelled (autonomy design §C.3, §C.6; bead 7gxw.4):
- * `traces.list` rows and `traces.get` carry it while the request's latest
- * report is `finished`, the same on every row, as the state is.
+ * `traces.list` rows carry it while the request's latest report is
+ * `finished`, the same on every row, as the state is.
  */
 describe("a request's finish on its rows", () => {
   const WORKER = "agent-worker";

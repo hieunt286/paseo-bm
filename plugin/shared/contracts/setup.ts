@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { setupRoleWithOrchestratorSchema } from "./persisted";
+import { bmRoleSchema } from "./persisted";
 
 /**
  * Machine set-up, behind Settings (Technical Design §7.13): the tools and
@@ -13,8 +13,8 @@ import { setupRoleWithOrchestratorSchema } from "./persisted";
 // Machine set-up, behind Settings (delta 20260916-setup-screen).
 // ---------------------------------------------------------------------------
 
-/** The roles Setup lists, creates and keeps additional instructions for: all four. */
-export const setupRoleSchema = setupRoleWithOrchestratorSchema;
+/** The roles Setup lists, creates and keeps additional instructions for: all three. */
+export const setupRoleSchema = bmRoleSchema;
 const skillStateSchema = z.enum(["ok", "missing", "broken"]);
 /** The Reviewer's own provider and model when `ensureRoles` put it apart from the default. */
 const reviewerApartSchema = z.object({ baseProvider: z.string(), model: z.string() });
@@ -108,7 +108,7 @@ export const setupStatusSchema = z.object({
         setBy: z.enum(["plugin", "installer"]).nullable(),
       }),
       /**
-       * One entry per distinct provider the four roles run on. Only the
+       * One entry per distinct provider the three roles run on. Only the
        * sign-in boolean is ever taken from Paseo's diagnostic; paseo-bm never
        * runs a login command and never sees a credential (design §9).
        */
@@ -152,8 +152,9 @@ export type SetupStatus = z.infer<typeof setupStatusSchema>;
 export const setupStatusRpc = defineRpc({ name: "setup.status", input: z.object({ fresh: z.boolean().optional() }), output: setupStatusSchema });
 
 /**
- * `setup.ensure-roles` — creates whichever of the four roles is missing
- * (design §7.13.2, ADR-012 decision 4; `orchestrator` from orchestrator design §3.1).
+ * `setup.ensure-roles` — creates whichever of the three roles is missing
+ * (design §7.13.2, ADR-012 decision 4). The retired Orchestrator's
+ * `bm-orchestrator` is never created (ADR-053 decision 1).
  *
  * No `confirmed` field, unlike the other setup verbs: creating the roles grants
  * nothing the user does not already have — the entries only describe agents

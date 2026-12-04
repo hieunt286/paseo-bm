@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,18 +7,16 @@ import {
   AGENT_TOOLS_SERVER,
   BUILDER_SEND_LINES,
   MAX_BODY_BYTES,
+  RETIRED_TOOLS,
   answer,
+  retiredToolRefusalOf,
   routeOfPath,
   savedPort,
-  savedSecret,
-  secretPathOf,
   startAgentTools,
   statePath,
-  toolsStaleSince,
   withAgentTools,
   type AgentToolsEndpoint,
 } from "../plugin/server/agent-tools";
-import { createOrchestratorTools, type OrchestratorTools } from "../plugin/server/orchestrator-tools";
 import { createManagerTools, type ServerTools } from "../plugin/server/decision-tools";
 import { clearDecisionStoreCache, createDecisionStore } from "../plugin/server/decision-store";
 import { answerDecision } from "../plugin/shared/decisions";
@@ -45,20 +43,15 @@ function home(): string {
   return dir;
 }
 
-/** The Orchestrator's tools on the test's own data folder, never the real HOME. */
-function orchestratorTools(dir: string): OrchestratorTools {
-  return createOrchestratorTools({ env: { PASEO_BM_HOME: join(dir, ".paseo-bm") }, homedir: () => dir });
-}
-
 /** The Manager's server-run tools on the test's own data folder. */
 function managerTools(dir: string): ServerTools {
   return createManagerTools({ env: { PASEO_BM_HOME: join(dir, ".paseo-bm") }, homedir: () => dir, redactEnv: {} });
 }
 
-async function start(dir = home(), orchestrator = orchestratorTools(dir), now?: () => Date) {
+async function start(dir = home()) {
   const path = join(dir, ".paseo-bm", "ui", "agent-tools.json");
   const logs: string[] = [];
-  const endpoint = startAgentTools({ statePath: path, log: (line) => logs.push(line), orchestrator, manager: managerTools(dir), ...(now === undefined ? {} : { now }) });
+  const endpoint = startAgentTools({ statePath: path, log: (line) => logs.push(line), manager: managerTools(dir) });
   endpoints.push(endpoint);
   await endpoint.ready;
   return { endpoint, path, logs };
@@ -171,83 +164,191 @@ describe("the MCP conversation", () => {
   });
 });
 
-describe("the Orchestrator's endpoint (orchestrator design §5.1)", () => {
-  const ORCHESTRATOR_TOOLS = ["bm_projects", "bm_missions", "bm_request", "bm_agent_messages", "bm_govern", "bm_arbitrate", "bm_create_main", "bm_decisions", "bm_ask_owner", "bm_decide", "bm_direct_worker", "bm_repo", "bm_note", "bm_findings", "bm_why", "bm_reply"];
-  /** The Orchestrator's tools no other role has: the Manager has a bm_decisions of its own, the Worker a bm_reply (change-014). */
-  // A Main has its own bm_repo (missions design §4), refused to every caller but a Main.
-  const ORCHESTRATOR_ONLY = ORCHESTRATOR_TOOLS.filter((name) => name !== "bm_decisions" && name !== "bm_reply" && name !== "bm_repo");
+/** A path under the retired Orchestrator's `/mcp/orchestrator…` on the endpoint's own port. */
+function orchestratorUrlOf(endpoint: AgentToolsEndpoint, rest: string): string {
+  return endpoint.urlFor("worker")!.replace(/\/mcp\/worker$/, `/mcp/orchestrator${rest}`);
+}
 
-  it("serves the Orchestrator only under its 64-hex secret, and answers 404 without it", async () => {
-    const { endpoint } = await start();
-    const url = endpoint.urlFor("orchestrator")!;
-    expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\/orchestrator\/[0-9a-f]{64}$/);
-    const listed = await rpc(url, { jsonrpc: "2.0", id: 1, method: "tools/list" });
-    expect(listed.status).toBe(200);
-    expect(listed.body.result.tools.map((tool: { name: string }) => tool.name)).toEqual(ORCHESTRATOR_TOOLS);
-    const bare = url.replace(/\/[0-9a-f]{64}$/, "");
-    const secret = url.slice(-64);
-    const wrong = `${secret.slice(0, -1)}${secret.endsWith("0") ? "1" : "0"}`;
-    for (const path of [bare, `${bare}/`, `${bare}/${wrong}`, `${bare}/${secret.slice(0, 32)}`, `${bare}/${secret}0`, `${bare}/${secret.toUpperCase()}`, `${bare}/${secret}/x`]) {
-      expect((await rpc(path, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(404);
-    }
-    expect((await rpc(`${url}/`, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(200);
-  });
+describe("the retired Orchestrator's endpoint (ADR-053 decision 1)", () => {
+  const SECRET = "ab".repeat(32);
 
-  it("makes a secret per data folder, and never puts one on the other roles' paths", async () => {
-    const roleAt = (path: string, secret: string) => routeOfPath(path, secret)?.role ?? null;
-    const first = await start();
-    const second = await start();
-    expect(first.endpoint.urlFor("orchestrator")!.slice(-64)).not.toBe(second.endpoint.urlFor("orchestrator")!.slice(-64));
-    for (const role of ["worker", "reviewer", "manager"] as const) expect(first.endpoint.urlFor(role)).toMatch(new RegExp(`/mcp/${role}$`));
-    expect(roleAt("/mcp/orchestrator", "ab")).toBeNull();
-    expect(roleAt("/mcp/orchestrator/ab", "ab")).toBe("orchestrator");
-    expect(roleAt("/mcp/orchestrator/ab", "")).toBeNull();
-    expect(roleAt("/mcp/worker", "ab")).toBe("worker");
-    expect(roleAt("/mcp/worker/ab", "ab")).toBeNull();
-    // Design §16.5: a bound agent's own path, `/mcp/<role>/<64 hex>`; the Orchestrator's secret never opens it.
-    expect(roleAt(`/mcp/worker/${"ab".repeat(32)}`, "ab")).toBe("worker");
-    expect(roleAt(`/mcp/reviewer/${"ab".repeat(32)}/`, "")).toBe("reviewer");
-  });
-
-  it("refuses a call before any Paseo handle arrived, records nothing, and logs one line per call", async () => {
+  it("answers 404 on any /mcp/orchestrator… path, whatever is sent, and touches nothing", async () => {
     const dir = home();
     const { endpoint, logs } = await start(dir);
-    const url = endpoint.urlFor("orchestrator")!;
     const before = snapshot(dir);
-    const called = await rpc(url, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "bm_note", arguments: { workspaceId: "wks_a", text: "A note." } } });
-    expect(called.body.result.isError).toBe(true);
-    expect(called.body.result.content[0].text).toMatch(/^Refused: paseo-bm has no connection to Paseo yet/);
-    const invalid = await rpc(url, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "bm_note", arguments: { workspaceId: "wks_a" } } });
-    expect(invalid.body.result.content[0].text).toBe("The call was refused. Fix these and call bm_note again:\n- input.text: is required");
+    const bodies = [
+      { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "bm_note", arguments: { workspaceId: "wks_a", text: "A note." } } },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "bm_projects", arguments: {} } },
+      { jsonrpc: "2.0", id: 4, method: "ping" },
+    ];
+    for (const rest of ["", "/", `/${SECRET}`, `/${SECRET}/`, `/${SECRET.toUpperCase()}`, `/${SECRET}/x`, "/ab", "-x"]) {
+      const url = orchestratorUrlOf(endpoint, rest);
+      for (const body of bodies) expect(await rpc(url, body), `${rest}: ${body.method}`).toEqual({ status: 404, body: null });
+      expect((await fetch(url)).status, rest).toBe(404);
+    }
     expect(snapshot(dir)).toEqual(before);
-    expect(logs).toEqual(["[paseo-bm] bm_note refused a call for the orchestrator", "[paseo-bm] bm_note refused a call for the orchestrator"]);
+    expect(logs).toEqual([]);
   });
 
-  it("runs a tool with the handle the creation hook gave it", async () => {
+  it("neither reads nor writes an older build's secret file: its URL is a 404 and the file stays as it was; a new data folder never gets one", async () => {
     const dir = home();
-    const { endpoint, logs } = await start(dir);
-    const paseo = { agents: { list: async () => ({ entries: [] }) }, workspaces: { list: async () => ({ entries: [] }) }, config: { get: async () => ({ config: {} }) } };
-    endpoint.usePaseo(paseo);
-    const called = await rpc(endpoint.urlFor("orchestrator")!, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bm_projects", arguments: {} } });
-    expect(called.body.result.isError).toBeUndefined();
-    expect(JSON.parse(called.body.result.content[0].text)).toMatchObject({ sinceHours: 24, projects: [] });
-    expect(logs).toEqual(["[paseo-bm] bm_projects answered for the orchestrator"]);
+    const ui = join(dir, ".paseo-bm", "ui");
+    mkdirSync(ui);
+    const secretFile = join(ui, "orchestrator-endpoint.json");
+    const kept = JSON.stringify({ schemaVersion: 1, secret: SECRET, createdAt: "2026-09-28T09:00:00.000Z" });
+    writeFileSync(secretFile, kept, { mode: 0o600 });
+    const { endpoint } = await start(dir);
+    expect((await rpc(orchestratorUrlOf(endpoint, `/${SECRET}`), { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(404);
+    expect(readFileSync(secretFile, "utf8")).toBe(kept);
+    expect(statSync(secretFile).mode & 0o777).toBe(0o600);
+    // No role path carries a secret.
+    for (const role of ["worker", "reviewer", "manager"] as const) expect(endpoint.urlFor(role)).toMatch(new RegExp(`^http://127\\.0\\.0\\.1:\\d+/mcp/${role}$`));
+    const fresh = home();
+    await start(fresh);
+    expect(existsSync(join(fresh, ".paseo-bm", "ui", "agent-tools.json"))).toBe(true);
+    expect(existsSync(join(fresh, ".paseo-bm", "ui", "orchestrator-endpoint.json"))).toBe(false);
   });
 
-  it("refuses the other roles' tools, and the other roles cannot call the Orchestrator's", async () => {
-    const { endpoint } = await start();
-    const own = await rpc(endpoint.urlFor("orchestrator")!, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bm_review", arguments: {} } });
-    expect(own.body.error).toEqual({ code: -32602, message: "Unknown tool: bm_review" });
-    for (const role of ["worker", "reviewer", "manager"] as const) {
-      const listed = await rpc(endpoint.urlFor(role)!, { jsonrpc: "2.0", id: 1, method: "tools/list" });
-      for (const name of ORCHESTRATOR_ONLY) expect(listed.body.result.tools.map((tool: { name: string }) => tool.name)).not.toContain(name);
-      for (const name of ORCHESTRATOR_ONLY) {
-        const called = await rpc(endpoint.urlFor(role)!, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: {} } });
-        expect(called.body.error).toEqual({ code: -32602, message: `Unknown tool: ${name}` });
+  it("routes no /mcp/orchestrator… path, while every role path and a bound agent's own path still route", () => {
+    const roleAt = (path: string) => routeOfPath(path)?.role ?? null;
+    for (const path of ["/mcp/orchestrator", "/mcp/orchestrator/", "/mcp/orchestrator/ab", `/mcp/orchestrator/${SECRET}`, `/mcp/orchestrator/${SECRET}/`]) expect(roleAt(path), path).toBeNull();
+    expect(routeOfPath("/mcp/manager")).toEqual({ role: "manager", token: null });
+    expect(roleAt("/mcp/worker")).toBe("worker");
+    expect(roleAt("/mcp/worker/ab")).toBeNull();
+    // Design §16.5: a bound agent's own path, `/mcp/<role>/<64 hex>`.
+    expect(routeOfPath(`/mcp/worker/${SECRET}`)).toEqual({ role: "worker", token: SECRET });
+    expect(roleAt(`/mcp/reviewer/${SECRET}/`)).toBe("reviewer");
+  });
+});
+
+describe("a retired tool (simplification plan §4.6)", () => {
+  const RETIRED = Object.keys(RETIRED_TOOLS);
+  /** What P5 retired (ADR-053 decision 1): the Orchestrator's own tools, its commands and assessments, and the Manager's mission split. */
+  const P5_RETIRED = [
+    "bm_projects",
+    "bm_missions",
+    "bm_request",
+    "bm_agent_messages",
+    "bm_govern",
+    "bm_arbitrate",
+    "bm_create_main",
+    "bm_ask_owner",
+    "bm_decide",
+    "bm_direct_worker",
+    "bm_note",
+    "bm_findings",
+    "bm_why",
+    "bm_send_command",
+    "bm_propose_command",
+    "bm_predict",
+    "bm_set_autopilot",
+    "bm_assessment",
+    "bm_split_mission",
+  ];
+  const callOf = (name: string, id = 1) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } });
+
+  it("lists the tools retired, each served by no role and offered by no face", () => {
+    expect([...RETIRED].sort()).toEqual([
+      "bm_agent_messages",
+      "bm_arbitrate",
+      "bm_ask_mission",
+      "bm_ask_owner",
+      "bm_assessment",
+      "bm_compact",
+      "bm_create_main",
+      "bm_decide",
+      "bm_direct_worker",
+      "bm_findings",
+      "bm_govern",
+      "bm_handoff",
+      "bm_missions",
+      "bm_note",
+      "bm_predict",
+      "bm_projects",
+      "bm_propose_command",
+      "bm_request",
+      "bm_send_command",
+      "bm_set_autopilot",
+      "bm_split_mission",
+      "bm_why",
+    ]);
+    for (const name of P5_RETIRED) expect(RETIRED, name).toContain(name);
+    for (const role of ["manager", "worker", "reviewer"] as const) {
+      const offered = [...toolFacesFor(role, true), ...toolFacesFor(role)].map((face) => face.name);
+      for (const name of RETIRED) expect(offered, `${role}: ${name}`).not.toContain(name);
+    }
+    for (const name of RETIRED) expect(RETIRED_TOOLS[name], name).toMatch(/^[^\n]+\.$/);
+  });
+
+  it("answers a call to one with a tool error that names what to do instead, on every role's path", () => {
+    for (const role of ["manager", "worker", "reviewer"] as const) {
+      for (const name of RETIRED) {
+        const replied = answer(role, callOf(name)) as { result?: { isError?: boolean; content: Array<{ text: string }> }; error?: unknown };
+        expect(replied.error, `${role}: ${name}`).toBeUndefined();
+        expect(replied.result?.isError, `${role}: ${name}`).toBe(true);
+        expect(replied.result?.content).toEqual([{ type: "text", text: `${name} is retired: ${RETIRED_TOOLS[name]} Nothing was done.` }]);
       }
     }
-    // The pure answer never runs an Orchestrator tool: it reads and writes plugin data.
-    expect(answer("orchestrator", { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "bm_projects", arguments: {} } })).toMatchObject({ error: { code: -32603 } });
+    expect(retiredToolRefusalOf("bm_compact")).toBe("bm_compact is retired: paseo-bm compacts sessions itself; carry on with your work. Nothing was done.");
+  });
+
+  it("keeps the JSON-RPC Unknown tool error for a name no role ever served, and for what is not a name", () => {
+    expect(answer("worker", callOf("bm_nothing"))).toEqual({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "Unknown tool: bm_nothing" } });
+    expect(retiredToolRefusalOf("toString")).toBeNull();
+    expect(retiredToolRefusalOf(undefined)).toBeNull();
+  });
+
+  it("says what to do instead of each tool P5 retired: the mission's Main coordinates, the owner decides; a split goes through the owner", () => {
+    for (const name of P5_RETIRED.filter((name) => name !== "bm_split_mission")) {
+      const refusal = retiredToolRefusalOf(name)!;
+      for (const part of [`${name} is retired: `, "the Orchestrator is retired and the mission's Main coordinates", "the owner decides in the Inbox"]) expect(refusal, `${name}: ${part}`).toContain(part);
+      expect(refusal, name).toMatch(/ Nothing was done\.$/);
+    }
+    const split = retiredToolRefusalOf("bm_split_mission")!;
+    for (const part of ["bm_split_mission is retired: mission splits are retired", "the mission's Main coordinates its own requests", "bm_mission_update and transfer", "bm_owner_question and otherMission"]) {
+      expect(split, part).toContain(part);
+    }
+    expect(split).toMatch(/ Nothing was done\.$/);
+  });
+
+  it("refuses each tool P5 retired over the Manager's and the Worker's endpoint, bound or not, as a tool error (never Unknown tool), and does nothing", async () => {
+    const dir = home();
+    const { endpoint, logs } = await start(dir);
+    // A Paseo handle as a hook brings one: a refusal never reaches for it.
+    const touched: string[] = [];
+    endpoint.usePaseo(new Proxy({}, { get: (_target, key) => (touched.push(String(key)), undefined) }));
+    const store = endpoint.bindings!;
+    const manager = bindAgent(store, "agent-m1", { role: "manager", workspaceId: "wks_1" });
+    const worker = bindAgent(store, "agent-w1", { role: "worker", workspaceId: "wks_1", requestId: "req-20261003T100000Z", parentId: "agent-m1", batchId: null });
+    const paths: Array<[string, string]> = [
+      ["the Manager's role path", endpoint.urlFor("manager")!],
+      ["a bound Manager's path", `${endpoint.urlFor("manager")!}/${manager}`],
+      ["the Worker's role path", endpoint.urlFor("worker")!],
+      ["a bound Worker's path", `${endpoint.urlFor("worker")!}/${worker}`],
+    ];
+    const before = snapshot(dir);
+    let id = 0;
+    for (const [where, url] of paths) {
+      const listed = (await rpc(url, { jsonrpc: "2.0", id: ++id, method: "tools/list" })).body.result.tools.map((tool: { name: string }) => tool.name);
+      for (const name of P5_RETIRED) {
+        expect(listed, `${where}: ${name}`).not.toContain(name);
+        const replied = await rpc(url, callOf(name, ++id));
+        expect(replied.status, `${where}: ${name}`).toBe(200);
+        expect(replied.body.error, `${where}: ${name}`).toBeUndefined();
+        expect(replied.body.result, `${where}: ${name}`).toEqual({ content: [{ type: "text", text: `${name} is retired: ${RETIRED_TOOLS[name]} Nothing was done.` }], isError: true });
+      }
+      // A name no role ever served is still the JSON-RPC error.
+      expect((await rpc(url, callOf("bm_nothing", ++id))).body.error, where).toEqual({ code: -32602, message: "Unknown tool: bm_nothing" });
+    }
+    expect(snapshot(dir)).toEqual(before);
+    expect(touched).toEqual([]);
+    // Logged as a refusal, never as an answer.
+    expect(logs).toHaveLength(paths.length * P5_RETIRED.length);
+    for (const line of logs) expect(line).toMatch(/^\[paseo-bm\] bm_\w+ refused its input for a (manager|worker)( \(agent agent-[mw]1\))?$/);
+    // The Reviewer's path refuses them alike.
+    const reviewer = await rpc(endpoint.urlFor("reviewer")!, callOf("bm_handoff", ++id));
+    expect(reviewer.body.result).toEqual({ content: [{ type: "text", text: `bm_handoff is retired: ${RETIRED_TOOLS["bm_handoff"]} Nothing was done.` }], isError: true });
   });
 });
 
@@ -257,7 +358,7 @@ describe("the Manager's bm_decisions (autonomy design §A.9)", () => {
   const call = (url: string, args: unknown, id = 1) => rpc(url, { jsonrpc: "2.0", id, method: "tools/call", params: { name: "bm_decisions", arguments: args } });
   afterEach(() => clearDecisionStoreCache());
 
-  /** Three decisions: two of REQUEST (a Worker's, answered with a grant, and the Orchestrator's), one of OTHER in another project. */
+  /** Three decisions: two of REQUEST (a Worker's, answered with a grant, and one an older build's Orchestrator stored), one of OTHER in another project. */
   function seed(dir: string): void {
     const store = createDecisionStore(join(dir, ".paseo-bm"));
     store.open(makeDecision({ requestId: REQUEST, id: `q:${REQUEST}:Q1`, }));
@@ -293,7 +394,8 @@ describe("the Manager's bm_decisions (autonomy design §A.9)", () => {
     // Each with its class; one stored without it reads by its effects (autonomy design §B.1, §B.9).
     expect(answer.decisions.map((decision) => decision["class"])).toEqual(["release", "release"]);
     expect(answer.decisions[0]!["options"]).toEqual([
-      { key: "a", label: "Push", recommended: true, effects: ["push"], action: "command to the manager agent-manager (release), delivered by the plugin when chosen" },
+      // ADR-053 decision 1: an older build's Orchestrator command stays readable and is never delivered.
+      { key: "a", label: "Push", recommended: true, effects: ["push"], action: "command to the manager agent-manager (release) the retired Beads Orchestrator prepared; never delivered" },
     ]);
     for (const decision of answer.decisions) expect(decision).not.toHaveProperty("grant");
     // Filtered by status; an unknown request is none.
@@ -371,96 +473,6 @@ describe("an unbound Manager's bm_answers checked against the decision stores (d
   });
 });
 
-describe("the Orchestrator's secret kept across restarts (design §5.1)", () => {
-  const made = new Date("2026-09-28T09:00:00.000Z");
-  const later = new Date("2026-09-29T08:00:00.000Z");
-
-  it("reuses the secret after a restart: the old URL still answers, secretSince stays, and an Orchestrator created after it is not stale", async () => {
-    const dir = home();
-    const first = await start(dir, undefined, () => made);
-    const url = first.endpoint.urlFor("orchestrator")!;
-    const secretFile = secretPathOf(first.path);
-    expect(statSync(secretFile).mode & 0o777).toBe(0o600);
-    expect(savedSecret(secretFile, later)).toEqual({ secret: url.slice(-64), since: made });
-    await first.endpoint.close();
-
-    const second = await start(dir, undefined, () => later);
-    expect(second.endpoint.urlFor("orchestrator")).toBe(url);
-    expect(second.endpoint.secretSince).toEqual(made);
-    expect((await rpc(url, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(200);
-    // The Orchestrator the owner opened the day before keeps its tools.
-    const stale = toolsStaleSince(second.endpoint.secretSince);
-    expect(stale({ createdAt: "2026-09-28T10:00:00.000Z" })).toBe(false);
-    expect(stale({ createdAt: "2026-09-28T08:00:00.000Z" })).toBe(true);
-    // The secret never reaches a log line.
-    expect([...first.logs, ...second.logs].join("\n")).not.toContain(url.slice(-64));
-    // Still only under the secret: any other path is a 404.
-    const bare = url.replace(/\/[0-9a-f]{64}$/, "");
-    expect((await rpc(`${bare}/${"0".repeat(64)}`, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(404);
-    expect((await rpc(bare, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(404);
-  });
-
-  it("makes and saves a new secret when the file is missing, corrupt, of the wrong shape, readable by others, or dated in the future", async () => {
-    const dir = home();
-    const first = await start(dir, undefined, () => made);
-    const secretFile = secretPathOf(first.path);
-    const original = first.endpoint.urlFor("orchestrator")!.slice(-64);
-    await first.endpoint.close();
-
-    const bodies: Array<[string, string | null]> = [
-      ["missing", null],
-      ["not JSON", "{not json"],
-      ["another schema", JSON.stringify({ schemaVersion: 2, secret: original, createdAt: made.toISOString() })],
-      ["a short secret", JSON.stringify({ schemaVersion: 1, secret: original.slice(0, 32), createdAt: made.toISOString() })],
-      ["an upper-case secret", JSON.stringify({ schemaVersion: 1, secret: original.toUpperCase(), createdAt: made.toISOString() })],
-      ["an unreadable time", JSON.stringify({ schemaVersion: 1, secret: original, createdAt: "yesterday" })],
-      ["a time ahead of now", JSON.stringify({ schemaVersion: 1, secret: original, createdAt: "2026-09-30T00:00:00.000Z" })],
-      ["readable by others", "world-readable"],
-    ];
-    let previous = original;
-    for (const [what, body] of bodies) {
-      rmSync(secretFile, { force: true });
-      if (body === "world-readable") {
-        writeFileSync(secretFile, JSON.stringify({ schemaVersion: 1, secret: previous, createdAt: made.toISOString() }));
-        chmodSync(secretFile, 0o644);
-      } else if (body !== null) {
-        writeFileSync(secretFile, body, { mode: 0o600 });
-      }
-      const next = await start(dir, undefined, () => later);
-      const secret = next.endpoint.urlFor("orchestrator")!.slice(-64);
-      expect(secret, what).not.toBe(previous);
-      expect(next.endpoint.secretSince, what).toEqual(later);
-      expect(savedSecret(secretFile, later), what).toEqual({ secret, since: later });
-      expect(statSync(secretFile).mode & 0o777, what).toBe(0o600);
-      // The old secret's path is a 404 now.
-      const bare = next.endpoint.urlFor("orchestrator")!.replace(/\/[0-9a-f]{64}$/, "");
-      expect((await rpc(`${bare}/${previous}`, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status, what).toBe(404);
-      await next.endpoint.close();
-      previous = secret;
-    }
-  });
-
-  it("reads no secret through a symlink, writes none through one, and still serves with a secret of its own", async () => {
-    const dir = home();
-    const outside = join(dir, "outside");
-    mkdirSync(outside);
-    writeFileSync(join(outside, "orchestrator-endpoint.json"), JSON.stringify({ schemaVersion: 1, secret: "a".repeat(64), createdAt: made.toISOString() }), {
-      mode: 0o600,
-    });
-    symlinkSync(outside, join(dir, ".paseo-bm", "ui"));
-    const path = join(dir, ".paseo-bm", "ui", "agent-tools.json");
-    expect(savedSecret(secretPathOf(path), later)).toBeNull();
-    const logs: string[] = [];
-    const endpoint = startAgentTools({ statePath: path, log: (line) => logs.push(line), now: () => later });
-    endpoints.push(endpoint);
-    await endpoint.ready;
-    expect(endpoint.urlFor("orchestrator")!.slice(-64)).not.toBe("a".repeat(64));
-    expect(endpoint.secretSince).toEqual(later);
-    expect(JSON.parse(readFileSync(join(outside, "orchestrator-endpoint.json"), "utf8")).secret).toBe("a".repeat(64));
-    expect(logs.join("\n")).toContain("could not save the Orchestrator's endpoint secret");
-  });
-});
-
 /** Every file under `dir`, with its content: what a refused call must leave as it was. */
 function snapshot(dir: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -510,15 +522,6 @@ describe("the port kept across restarts", () => {
     expect(statSync(dataHome).mode & 0o777).toBe(0o700);
     expect(statSync(join(dataHome, "ui")).mode & 0o777).toBe(0o700);
     expect(statSync(path).mode & 0o777).toBe(0o600);
-  });
-
-  it("says when the Orchestrator path's secret was made, for the stale-tools check (design §5.1)", async () => {
-    const dir = home();
-    const made = new Date("2026-09-28T09:00:00.000Z");
-    const endpoint = startAgentTools({ statePath: join(dir, ".paseo-bm", "ui", "agent-tools.json"), log: () => {}, now: () => made });
-    endpoints.push(endpoint);
-    await endpoint.ready;
-    expect(endpoint.secretSince).toEqual(made);
   });
 
   it("ignores a state file it does not understand", () => {
@@ -581,8 +584,6 @@ describe("where the port file goes", () => {
       const endpoint = startAgentTools({ log: (line) => logs.push(line) });
       await endpoint.ready;
       expect(endpoint.urlFor("worker")).toBeNull();
-      // No secret, so no Orchestrator can be told it lost one (design §5.1).
-      expect(endpoint.secretSince).toBeNull();
     } finally {
       delete process.env["PASEO_BM_HOME"];
     }
@@ -633,11 +634,8 @@ describe("the creation hook's part", () => {
     expect(applyAgentTools(request("bm-worker-fallback-1/x"), tools, "opencode")?.config.toolPolicy?.preapproved).toEqual(
       ["bm_report", "bm_reply"].map((tool) => ({ kind: "mcp", server: AGENT_TOOLS_SERVER, tool })),
     );
-    const orchestrator = applyAgentTools(request("bm-orchestrator/claude-opus-5"), tools, "claude");
-    expect(orchestrator?.config.mcpServers?.[AGENT_TOOLS_SERVER]).toEqual({ type: "http", url: "http://127.0.0.1:4567/mcp/orchestrator", alwaysLoad: true });
-    expect(orchestrator?.config.toolPolicy?.preapproved).toEqual(
-      ["bm_projects", "bm_missions", "bm_request", "bm_agent_messages", "bm_govern", "bm_arbitrate", "bm_create_main", "bm_decisions", "bm_ask_owner", "bm_decide", "bm_direct_worker", "bm_repo", "bm_note", "bm_findings", "bm_why", "bm_reply"].map((tool) => ({ kind: "mcp", server: AGENT_TOOLS_SERVER, tool })),
-    );
+    // ADR-053 decision 1: bm-orchestrator runs no role, so a creation on it gets no tools, on any base provider.
+    for (const base of ["claude", "copilot"]) expect(applyAgentTools(request("bm-orchestrator/claude-opus-5"), tools, base)).toBeUndefined();
     expect(applyAgentTools(request("bm-orchestrator"), tools, "copilot")).toBeUndefined();
     // Paseo refuses a toolPolicy on Pi, Oh My Pi or Copilot: the agent must still be created.
     for (const base of ["pi", "omp", "copilot", null]) expect(applyAgentTools(request("bm-worker"), tools, base)).toBeUndefined();
@@ -654,17 +652,19 @@ describe("the creation hook's part", () => {
     // A config read that answers late and out of order, as a busy daemon does.
     const paseo = { config: { get: () => new Promise((resolve) => setTimeout(() => resolve({ config: { providers: Object.fromEntries(Object.entries(bases).map(([id, base]) => [id, { extends: base }])) } }), Math.random() * 20)) } };
     const providers = Object.keys(bases);
-    const expected: Record<string, string | undefined> = { "bm-manager": "bm_answers", "bm-worker": "bm_report", "bm-reviewer": "bm_review", "bm-worker-fallback-1": undefined, "bm-orchestrator": "bm_projects" };
+    // ADR-053 decision 1: a bm-orchestrator creation runs no role, so the hook leaves it alone.
+    const expected: Record<string, string | undefined> = { "bm-manager": "bm_answers", "bm-worker": "bm_report", "bm-reviewer": "bm_review", "bm-worker-fallback-1": undefined, "bm-orchestrator": undefined };
     const results = await Promise.all(
       Array.from({ length: 60 }, async (_, index) => {
         const provider = providers[index % providers.length]!;
         const out = (await hook!({ request: { config: { provider: `${provider}/m`, cwd: `/repo/${index}` } } as unknown as AgentCreateRequest }, { paseo })) as AgentCreateRequest | undefined;
-        return { provider, tool: out?.config.toolPolicy?.preapproved?.[0]?.tool, cwd: out?.config.cwd };
+        return { provider, out, tool: out?.config.toolPolicy?.preapproved?.[0]?.tool, cwd: out?.config.cwd };
       }),
     );
     for (const [index, result] of results.entries()) {
       expect(result.tool).toBe(expected[result.provider]);
-      expect(result.cwd).toBe(`/repo/${index}`);
+      if (result.provider === "bm-orchestrator") expect(result.out).toBeUndefined();
+      else expect(result.cwd).toBe(`/repo/${index}`);
     }
   });
 
@@ -697,7 +697,7 @@ describe("bm_create_worker on the bound Manager's list only (design §16.6)", ()
     const { endpoint } = await start();
     const store = endpoint.bindings!;
     const list = async (url: string) => (await rpc(url, { jsonrpc: "2.0", id: 1, method: "tools/list" })).body.result.tools.map((tool: { name: string }) => tool.name);
-    expect(await list(`${endpoint.urlFor("manager")!}/${bindManager(store, "agent-m1")}`)).toEqual(["bm_create_worker", "bm_tell_worker", "bm_answers", "bm_peers", "bm_peer_reply", "bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_answer_fallback", "bm_hold_cancel", "bm_hold_release", "bm_split_mission", "bm_owner_question", "bm_memory", "bm_repo", "bm_link_workers", "bm_ask_mission", "bm_decisions"]);
+    expect(await list(`${endpoint.urlFor("manager")!}/${bindManager(store, "agent-m1")}`)).toEqual(["bm_create_worker", "bm_tell_worker", "bm_answers", "bm_peers", "bm_peer_reply", "bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_answer_fallback", "bm_hold_cancel", "bm_hold_release", "bm_owner_question", "bm_memory", "bm_repo", "bm_link_workers", "bm_decisions"]);
     expect(await list(endpoint.urlFor("manager")!)).toEqual(["bm_answers", "bm_decisions"]);
     // A pending binding lists them; calling waits for the binding (the shared guard).
     const pending = store.issue({ role: "manager", workspaceId: "wks_1" }).token;
@@ -710,7 +710,7 @@ describe("bm_create_worker on the bound Manager's list only (design §16.6)", ()
     expect(await list(`${endpoint.urlFor("worker")!}/${bindAs("worker", "agent-w1")}`)).toEqual(["bm_report", "bm_questions", "bm_create_reviewer", "bm_rereview", "bm_peers", "bm_ask_project", "bm_peer_reply", "bm_memory", "bm_reply"]);
     expect(await list(`${endpoint.urlFor("reviewer")!}/${bindAs("reviewer", "agent-r1")}`)).toEqual(["bm_review"]);
     expect(toolFacesFor("manager").map((face) => face.name)).not.toContain("bm_create_worker");
-    expect(toolFacesFor("manager", true).map((face) => face.name)).toEqual(["bm_create_worker", "bm_tell_worker", "bm_answers", "bm_peers", "bm_peer_reply", "bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_answer_fallback", "bm_hold_cancel", "bm_hold_release", "bm_split_mission", "bm_owner_question", "bm_memory", "bm_repo", "bm_link_workers", "bm_ask_mission", "bm_decisions"]);
+    expect(toolFacesFor("manager", true).map((face) => face.name)).toEqual(["bm_create_worker", "bm_tell_worker", "bm_answers", "bm_peers", "bm_peer_reply", "bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_answer_fallback", "bm_hold_cancel", "bm_hold_release", "bm_owner_question", "bm_memory", "bm_repo", "bm_link_workers", "bm_decisions"]);
     expect(toolFacesFor("worker", true).map((face) => face.name)).toEqual(["bm_report", "bm_questions", "bm_create_reviewer", "bm_rereview", "bm_peers", "bm_ask_project", "bm_peer_reply", "bm_memory", "bm_reply"]);
   });
 
@@ -733,7 +733,7 @@ describe("bm_create_worker on the bound Manager's list only (design §16.6)", ()
       const request = { config: { provider: "bm-manager/claude-opus-5", cwd: "/repo", mcpServers: { [AGENT_TOOLS_SERVER]: { type: "http", url: `${urlFor("manager")}/${token}` } } } } as unknown as AgentCreateRequest;
       return applyAgentTools(request, { urlFor, bindings: store }, "claude")?.config.toolPolicy?.preapproved?.map((grant) => grant.tool);
     };
-    expect(created()).toEqual(["bm_create_worker", "bm_tell_worker", "bm_answers", "bm_peers", "bm_peer_reply", "bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_answer_fallback", "bm_hold_cancel", "bm_hold_release", "bm_split_mission", "bm_owner_question", "bm_memory", "bm_repo", "bm_link_workers", "bm_ask_mission", "bm_decisions"]);
+    expect(created()).toEqual(["bm_create_worker", "bm_tell_worker", "bm_answers", "bm_peers", "bm_peer_reply", "bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_answer_fallback", "bm_hold_cancel", "bm_hold_release", "bm_owner_question", "bm_memory", "bm_repo", "bm_link_workers", "bm_decisions"]);
     // A creation without a token: the role path and today's list.
     expect(applyAgentTools({ config: { provider: "bm-manager", cwd: "/repo" } } as unknown as AgentCreateRequest, { urlFor, bindings: store }, "claude")?.config.toolPolicy?.preapproved?.map((grant) => grant.tool)).toEqual([
       "bm_answers",

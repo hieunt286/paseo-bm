@@ -10,50 +10,41 @@ import {
   registerCoordinationRpcs,
   type CoordinationRpcDeps,
 } from "../plugin/server/coordination-rpc";
-import { createAlertStore } from "../plugin/server/alert-store";
 import { CLEANUP_DELETES } from "../plugin/server/setup-machine";
-import { alertKeyOf } from "../plugin/shared/alerts";
-import type { Usage } from "../plugin/shared/contracts";
-import { turnTokensOf } from "../plugin/shared/eval-metrics/tokens";
-import { AGENT_TOOLS, MANAGER_SERVER_TOOLS, ORCHESTRATOR_SERVER_TOOLS } from "../plugin/shared/bm-tools";
+import { AGENT_TOOLS, BOUND_SERVER_TOOLS, MANAGER_SERVER_TOOLS, WORKER_SERVER_TOOLS } from "../plugin/shared/bm-tools";
 import { DASHBOARD_ERROR_CODES, DashboardError, coordinationSetRpc, coordinationSettingsRpc } from "../plugin/shared/contracts";
 import {
-  ADVICE_EVERY_FINISHED,
   CLEANUP_IDLE_DAYS,
   COMPACTION_PROVIDERS,
-  COMPACT_CONTEXT_SHARE,
-  COMPACT_MANAGER_TOKENS_PER_TURN,
-  COMPACT_MAX_PER_AGENT,
-  COMPACT_WORKER_TOKENS_PER_TURN,
+  CONSTANT_COORDINATION_KEYS,
+  CONSTANT_COORDINATION_VALUES,
   COORDINATION_BOUNDS,
   COORDINATION_FILE_VERSION,
   COORDINATION_KEYS,
   DEFAULT_COORDINATION_SETTINGS,
-  GOVERNOR_BOUNDS,
-  GOVERNOR_SETTINGS,
-  HANDOFF_MAX_PER_REQUEST,
-  HANDOFF_REQUEST_TOKENS,
   MAINTENANCE_CEILING_FACTOR,
   RETIRED_COORDINATION_KEYS,
+  RETIRED_GOVERNOR_KEYS,
+  RETIRED_SWITCH_KEYS,
   REVIEW_CALLS_PER_BATCH,
   REVIEW_MAX_REREVIEWS,
   ROLLOVER_BEADS,
   ROLLOVER_CEILING_FACTOR,
+  ROLLOVER_DEFAULTS_VERSION,
+  ROLLOVER_FIRST_DEFAULTS,
   ROLLOVER_TOKENS,
   ROLLOVER_CONTEXT_TOKENS,
   ROLLOVER_TURNS,
   atMaintenanceCeiling,
-  compactCrossingOf,
-  compactionOnFor,
   coordinationChangeSchema,
   coordinationRuleOf,
   coordinationSettingsOf,
-  handoffCrossingOf,
   liveCoordinationChangeSchema,
+  mainCompactionOnFor,
+  ownerCoordinationOf,
   type CoordinationSettings,
+  type OwnerCoordinationSettings,
 } from "../plugin/shared/coordination";
-import { preparedChangeTextOf } from "../plugin/shared/prepared-changes";
-import { WORKER, at, turn } from "./fixtures/orchestrator-traces";
 
 /**
  * Settings → Coordination (autonomy design §G.7, ADR-021): the store
@@ -71,9 +62,14 @@ const store = () => createCoordinationStore(home);
 const file = () => join(home, COORDINATION_DIR_NAME, COORDINATION_SETTINGS_FILE);
 const fileBytes = () => (existsSync(file()) ? readFileSync(file(), "utf8") : null);
 const modeOf = (path: string) => statSync(path).mode & 0o777;
-const advice = (value: unknown) => ({ key: "advice.everyFinished", value });
-/** Every setting at its default but the advice cadence. */
-const withAdvice = (everyFinished: number): CoordinationSettings => ({ ...DEFAULT_COORDINATION_SETTINGS, advice: { everyFinished } });
+/** A change of `rollover.contextTokens` (100,000 to 900,000; 120,000 by default): the one number the owner sets. */
+const size = (value: unknown) => ({ key: "rollover.contextTokens", value });
+/** Every setting in effect at its default but the rollover size. */
+const withSize = (contextTokens: number): CoordinationSettings => ({ ...DEFAULT_COORDINATION_SETTINGS, rollover: { ...DEFAULT_COORDINATION_SETTINGS.rollover, contextTokens } });
+/** The owner's switches at their defaults (ADR-053 decision 8). */
+const OWNER_DEFAULTS: OwnerCoordinationSettings = { line: { supervised: true }, cleanup: { archive: true }, rollover: { contextTokens: 120_000 } };
+/** The owner's switches at their defaults but the rollover size. */
+const ownerWithSize = (contextTokens: number): OwnerCoordinationSettings => ({ ...OWNER_DEFAULTS, rollover: { contextTokens } });
 
 function writeFile(body: unknown): string {
   mkdirSync(join(home, COORDINATION_DIR_NAME), { recursive: true });
@@ -102,13 +98,18 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-describe("the settings (autonomy design §G.7)", () => {
-  it("has the advice cadence of Phase 2: default 5, 0 = off, bounded", () => {
+
+/** The rollover section a write stores when the file held none: 0.9.0's figures at this build's values (plan §4 item 7). */
+const writtenRollover = (contextTokens = 120_000) => ({ enabled: true, beads: 15, turns: 40, tokens: 50_000_000, contextTokens, ceilingFactor: 1.5, defaultsVersion: ROLLOVER_DEFAULTS_VERSION });
+
+describe("the settings (autonomy design §G.7; ADR-053 decision 8)", () => {
+  it("is version 1; the owner sets three switches, and a live setting is bounded", () => {
     expect(COORDINATION_FILE_VERSION).toBe(1);
-    expect(DEFAULT_COORDINATION_SETTINGS.advice).toEqual({ everyFinished: 5 });
-    expect(ADVICE_EVERY_FINISHED).toEqual({ min: 0, max: 50, default: 5 });
-    for (const value of [0, 1, 5, 50]) expect(coordinationChangeSchema.safeParse(advice(value)).success).toBe(true);
-    for (const value of [-1, 51, 2.5, "5", null, Number.NaN]) expect(coordinationChangeSchema.safeParse(advice(value)).success).toBe(false);
+    expect(DEFAULT_COORDINATION_SETTINGS).not.toHaveProperty("advice");
+    expect(COORDINATION_KEYS).toEqual(["line.supervised", "cleanup.archive", "rollover.contextTokens"]);
+    expect(liveCoordinationChangeSchema.safeParse({ key: "advice.everyFinished", value: 5 }).success).toBe(false);
+    for (const value of [100_000, 120_000, 900_000]) expect(coordinationChangeSchema.safeParse(size(value)).success).toBe(true);
+    for (const value of [99_999, 900_001, 150_000.5, "150000", null, Number.NaN]) expect(coordinationChangeSchema.safeParse(size(value)).success).toBe(false);
     // Change-008 C2 split the one threshold of the first design by role: the old key is no setting.
     expect(coordinationChangeSchema.safeParse({ key: "compact.tokensPerTurn", value: 390_000 }).success).toBe(false);
   });
@@ -118,53 +119,62 @@ describe("the store", () => {
   it("reads the defaults and creates nothing, then a 0700 folder and a 0600 file on the first write; cleanup deletes the folder", () => {
     expect(store().read()).toEqual(DEFAULT_COORDINATION_SETTINGS);
     expect(existsSync(home)).toBe(false);
-    expect(store().set(advice(3))).toEqual(withAdvice(3));
+    expect(store().set(size(200_000))).toEqual(withSize(200_000));
     expect(modeOf(join(home, COORDINATION_DIR_NAME))).toBe(0o700);
     expect(modeOf(file())).toBe(0o600);
     expect(readdirSync(join(home, COORDINATION_DIR_NAME))).toEqual([COORDINATION_SETTINGS_FILE]);
-    expect(JSON.parse(readFileSync(file(), "utf8"))).toEqual({ version: 1, ...withAdvice(3) });
-    expect(store().read()).toEqual(withAdvice(3));
+    // The retired switches off, and rollover in full for a rollback; nothing else the file did not hold.
+    expect(JSON.parse(readFileSync(file(), "utf8"))).toEqual({ version: 1, compact: { enabled: false }, handoff: { enabled: false }, rollover: writtenRollover(200_000) });
+    expect(store().read()).toEqual(withSize(200_000));
     expect(CLEANUP_DELETES).toContain(COORDINATION_DIR_NAME);
   });
 
-  it("keeps 0: advice off is a value, not a missing one", () => {
-    store().set(advice(0));
-    expect(store().read().advice.everyFinished).toBe(0);
+  it("keeps false: a switch turned off is a value, not a missing one", () => {
+    store().set({ key: "cleanup.archive", value: false });
+    expect(store().read().cleanup.archive).toBe(false);
   });
 
   it("reads a value out of its bounds as the default, on its own, and ignores unknown keys", () => {
-    writeFile({ version: 1, advice: { everyFinished: 500, cadence: "daily" }, compact: { enabled: true }, extra: 1 });
+    writeFile({ version: 1, rollover: { contextTokens: 5_000_000, cadence: "daily" }, compact: { enabled: true }, extra: 1 });
     expect(store().read()).toEqual(DEFAULT_COORDINATION_SETTINGS);
-    for (const value of [-1, 2.5, "7", null]) {
-      writeFile({ version: 1, advice: { everyFinished: value } });
+    for (const value of [-1, 150_000.5, "200000", null]) {
+      writeFile({ version: 1, rollover: { contextTokens: value } });
       expect(store().read()).toEqual(DEFAULT_COORDINATION_SETTINGS);
     }
-    writeFile({ version: 1, advice: { everyFinished: 8 }, unknown: { deep: true } });
-    expect(store().read()).toEqual(withAdvice(8));
-    // The next write keeps the settings it knows and drops the rest.
-    store().set(advice(9));
-    expect(JSON.parse(readFileSync(file(), "utf8"))).toEqual({ version: 1, ...withAdvice(9) });
+    writeFile({ version: 1, rollover: { contextTokens: 300_000, cadence: "daily" }, unknown: { deep: true } });
+    expect(store().read()).toEqual(withSize(300_000));
+    // The next write keeps every section as stored but the one it changes; an unknown top-level section is carried
+    // through as stored (simplification plan §4 item 7).
+    store().set({ key: "line.supervised", value: false });
+    expect(JSON.parse(readFileSync(file(), "utf8"))).toEqual({
+      version: 1,
+      compact: { enabled: false },
+      handoff: { enabled: false },
+      rollover: writtenRollover(300_000),
+      line: { supervised: false },
+      unknown: { deep: true },
+    });
   });
 
   it("reads a corrupt file, one without a version and one of an older version as the defaults", () => {
-    for (const body of ["{not json", "[]", JSON.stringify({ advice: { everyFinished: 8 } }), JSON.stringify({ version: 0, advice: { everyFinished: 8 } })]) {
+    for (const body of ["{not json", "[]", JSON.stringify({ rollover: { contextTokens: 300_000 } }), JSON.stringify({ version: 0, rollover: { contextTokens: 300_000 } })]) {
       writeFile(body);
       expect(store().read()).toEqual(DEFAULT_COORDINATION_SETTINGS);
     }
   });
 
   it("reads a file from a newer paseo-bm as the defaults and never writes it", () => {
-    const newer = writeFile({ version: 2, advice: { everyFinished: 8 } });
+    const newer = writeFile({ version: 2, rollover: { contextTokens: 300_000 } });
     expect(store().read()).toEqual(DEFAULT_COORDINATION_SETTINGS);
-    expect(codeOf(() => store().set(advice(3)))).toBe("E_COORDINATION_WRITE_FAILED");
-    expect(() => store().set(advice(3))).toThrow(/newer paseo-bm/);
+    expect(codeOf(() => store().set(size(200_000)))).toBe("E_COORDINATION_WRITE_FAILED");
+    expect(() => store().set(size(200_000))).toThrow(/newer paseo-bm/);
     expect(fileBytes()).toBe(newer);
   });
 
-  it("refuses an unknown key or a value out of its bounds, writing nothing", () => {
-    store().set(advice(4));
+  it("refuses an unknown key, a key that became a constant or a value out of its bounds, writing nothing", () => {
+    store().set(size(200_000));
     const before = fileBytes();
-    for (const change of [advice(-1), advice(51), advice(2.5), advice("6"), { key: "compact.enabled", value: "yes" }, { key: "compact.tokensPerTurn", value: 5 }, { value: 3 }, null]) {
+    for (const change of [size(-1), size(900_001), size(150_000.5), size("200000"), { key: "compact.enabled", value: "yes" }, { key: "compact.tokensPerTurn", value: 5 }, { key: "cleanup.idleDays", value: 4 }, { value: 3 }, null]) {
       expect(codeOf(() => store().set(change))).toBe("E_COORDINATION_INVALID");
     }
     expect(fileBytes()).toBe(before);
@@ -176,15 +186,15 @@ describe("the store", () => {
     mkdirSync(home);
     symlinkSync(elsewhere, join(home, COORDINATION_DIR_NAME));
     expect(() => store().read()).toThrow();
-    expect(() => store().set(advice(3))).toThrow();
+    expect(() => store().set(size(200_000))).toThrow();
     expect(readdirSync(elsewhere)).toEqual([]);
   });
 });
 
 describe("readCoordinationSettings, for the plugin's own readers", () => {
-  it("reads the stored settings", () => {
-    store().set(advice(7));
-    expect(readCoordinationSettings(deps)).toEqual(withAdvice(7));
+  it("reads the stored switches and every constant", () => {
+    store().set(size(250_000));
+    expect(readCoordinationSettings(deps)).toEqual(withSize(250_000));
   });
 
   it("reads the defaults, never throwing, with no usable data folder or an unreadable store (one log line)", () => {
@@ -198,42 +208,44 @@ describe("readCoordinationSettings, for the plugin's own readers", () => {
 });
 
 describe("coordination.settings and coordination.set (the owner's RPCs)", () => {
-  it("coordination.settings reads the settings and the defaults, and writes nothing", () => {
+  it("coordination.settings reads the owner's switches and their defaults, and writes nothing", () => {
     const output = handleCoordinationSettings(deps);
-    expect(coordinationSettingsRpc.output.parse(output)).toEqual({ settings: DEFAULT_COORDINATION_SETTINGS, defaults: DEFAULT_COORDINATION_SETTINGS });
+    expect(coordinationSettingsRpc.output.parse(output)).toEqual({ settings: OWNER_DEFAULTS, defaults: OWNER_DEFAULTS });
     expect(existsSync(home)).toBe(false);
-    store().set(advice(0));
-    expect(handleCoordinationSettings(deps).settings).toEqual(withAdvice(0));
+    store().set(size(100_000));
+    expect(handleCoordinationSettings(deps).settings).toEqual(ownerWithSize(100_000));
   });
 
-  it("coordination.set saves one setting and returns every setting", () => {
-    const output = handleCoordinationSet(advice(12), deps);
-    expect(coordinationSetRpc.output.parse(output)).toEqual({ settings: withAdvice(12) });
-    expect(store().read()).toEqual(withAdvice(12));
-    expect(handleCoordinationSet(advice(0), deps).settings.advice.everyFinished).toBe(0);
+  it("coordination.set saves one switch and returns the owner's switches, never a constant", () => {
+    const output = handleCoordinationSet(size(400_000), deps);
+    expect(coordinationSetRpc.output.parse(output)).toEqual({ settings: ownerWithSize(400_000) });
+    expect(output.settings).toEqual(ownerCoordinationOf(withSize(400_000)));
+    expect(store().read()).toEqual(withSize(400_000));
+    expect(handleCoordinationSet(size(100_000), deps).settings.rollover.contextTokens).toBe(100_000);
+    for (const section of ["main", "review", "maintenance", "integration", "compact", "handoff"]) expect(output.settings, section).not.toHaveProperty(section);
   });
 
   it("refuses an out-of-range value or an unknown setting with E_COORDINATION_INVALID, writing nothing", () => {
-    handleCoordinationSet(advice(6), deps);
+    handleCoordinationSet(size(200_000), deps);
     const before = fileBytes();
-    for (const input of [advice(-1), advice(51), advice(1e9), advice(4.5), advice("5"), { key: "handoff.enabled", value: 0 }, { key: "guard.compact", value: null }, {}]) {
+    for (const input of [size(-1), size(900_001), size(1e9), size(150_000.5), size("200000"), { key: "handoff.enabled", value: 0 }, { key: "guard.compact", value: null }, {}]) {
       expect(coordinationSetRpc.input.safeParse(input).success).toBe(false);
       expect(codeOf(() => handleCoordinationSet(input, deps))).toBe("E_COORDINATION_INVALID");
     }
     expect(fileBytes()).toBe(before);
-    expect(() => handleCoordinationSet(advice(51), deps)).toThrow(/from 0 \(off\) to 50; nothing was saved/);
+    expect(() => handleCoordinationSet(size(900_001), deps)).toThrow(/from 100000 to 900000; nothing was saved/);
   });
 
   it("checks the change before the data folder, and refuses without one (E_DATA_HOME_UNAVAILABLE)", () => {
     const unusable = { env: { PASEO_BM_HOME: "relative/path" }, homedir: () => root };
-    expect(codeOf(() => handleCoordinationSet(advice(99), unusable))).toBe("E_COORDINATION_INVALID");
-    expect(codeOf(() => handleCoordinationSet(advice(3), unusable))).toBe("E_DATA_HOME_UNAVAILABLE");
+    expect(codeOf(() => handleCoordinationSet(size(99), unusable))).toBe("E_COORDINATION_INVALID");
+    expect(codeOf(() => handleCoordinationSet(size(200_000), unusable))).toBe("E_DATA_HOME_UNAVAILABLE");
     expect(existsSync(home)).toBe(false);
   });
 
   it("refuses a store from a newer paseo-bm with E_COORDINATION_WRITE_FAILED, leaving it as it is", () => {
-    const newer = writeFile({ version: 2, advice: { everyFinished: 8 } });
-    expect(codeOf(() => handleCoordinationSet(advice(3), deps))).toBe("E_COORDINATION_WRITE_FAILED");
+    const newer = writeFile({ version: 2, rollover: { contextTokens: 300_000 } });
+    expect(codeOf(() => handleCoordinationSet(size(200_000), deps))).toBe("E_COORDINATION_WRITE_FAILED");
     expect(fileBytes()).toBe(newer);
   });
 
@@ -242,14 +254,14 @@ describe("coordination.settings and coordination.set (the owner's RPCs)", () => 
     mkdirSync(elsewhere);
     mkdirSync(home);
     symlinkSync(elsewhere, join(home, COORDINATION_DIR_NAME));
-    expect(codeOf(() => handleCoordinationSet(advice(3), deps))).toBe("E_COORDINATION_WRITE_FAILED");
+    expect(codeOf(() => handleCoordinationSet(size(200_000), deps))).toBe("E_COORDINATION_WRITE_FAILED");
     expect(readdirSync(elsewhere)).toEqual([]);
   });
 
   it("answers a data folder that cannot be created with E_DATA_HOME_UNAVAILABLE", () => {
     writeFileSync(join(root, "plain-file"), "");
     const uncreatable = { ...deps, env: { PASEO_BM_HOME: join(root, "plain-file", "data") } };
-    expect(codeOf(() => handleCoordinationSet(advice(3), uncreatable))).toBe("E_DATA_HOME_UNAVAILABLE");
+    expect(codeOf(() => handleCoordinationSet(size(200_000), uncreatable))).toBe("E_DATA_HOME_UNAVAILABLE");
   });
 
   it("registers both RPCs, and their codes are in the registry", () => {
@@ -257,231 +269,184 @@ describe("coordination.settings and coordination.set (the owner's RPCs)", () => 
     registerCoordinationRpcs({ handle } as unknown as Parameters<typeof registerCoordinationRpcs>[0], deps);
     expect(handle.mock.calls.map(([contract]) => (contract as { name: string }).name)).toEqual(["coordination.settings", "coordination.set"]);
     const set = handle.mock.calls.find(([contract]) => contract === coordinationSetRpc)![1] as (input: unknown) => unknown;
-    expect(set(advice(2))).toEqual({ settings: withAdvice(2) });
+    expect(set(size(200_000))).toEqual({ settings: ownerWithSize(200_000) });
     const read = handle.mock.calls.find(([contract]) => contract === coordinationSettingsRpc)![1] as (input: unknown) => unknown;
-    expect(read({})).toEqual({ settings: withAdvice(2), defaults: DEFAULT_COORDINATION_SETTINGS });
+    expect(read({})).toEqual({ settings: ownerWithSize(200_000), defaults: OWNER_DEFAULTS });
     expect(DASHBOARD_ERROR_CODES).toContain("E_COORDINATION_INVALID");
     expect(DASHBOARD_ERROR_CODES).toContain("E_COORDINATION_WRITE_FAILED");
   });
 
   it("are the owner's only: no agent tool sets these settings (PRD REQ-136 c)", () => {
-    const names = [...ORCHESTRATOR_SERVER_TOOLS, ...MANAGER_SERVER_TOOLS, ...AGENT_TOOLS].map((tool) => tool.name);
+    const names = [...MANAGER_SERVER_TOOLS, ...WORKER_SERVER_TOOLS, ...BOUND_SERVER_TOOLS, ...AGENT_TOOLS].map((tool) => tool.name);
     expect(names.length).toBeGreaterThan(0);
     expect(names.filter((name) => /coordination|cadence|settings/i.test(name))).toEqual([]);
   });
 });
 
 // ---------------------------------------------------------------------------
-// Phase 3: compaction and handoff (autonomy design §G.7; change-008 C2; bead 7gxw.9).
+// ADR-053 decision 8: every key but the owner's switches is a constant.
 // ---------------------------------------------------------------------------
 
 const NOW = new Date("2026-09-30T12:00:00.000Z");
-const LATER = new Date("2026-10-01T09:30:00.000Z");
-const numberKeys = Object.keys(COORDINATION_BOUNDS) as Array<keyof typeof COORDINATION_BOUNDS>;
 
-describe("the compaction and handoff settings: keys, defaults and bounds (§G.7 as derived at the Phase 3 start)", () => {
-  it("adds eight keys after the advice cadence, in the order Settings shows them", () => {
-    expect(COORDINATION_KEYS).toEqual([
-      "advice.everyFinished",
-      "compact.enabled",
-      "compact.managerTokensPerTurn",
-      "compact.workerTokensPerTurn",
-      "compact.contextShare",
-      "compact.maxPerAgent",
-      "handoff.enabled",
-      "handoff.requestTokens",
-      "handoff.maxPerRequest",
-      // Mission runtime design §3.2: a Main's context, compacted in place.
-      "main.compact",
-      "main.contextShare",
-      "main.contextTokens",
-      "main.hardShare",
-      // Delivery line design §5.2: the re-reviews of one batch.
-      "review.maxRereviews",
-      // Delivery line design §5.3: the calls one milestone batch is paid for in the request's cap.
-      "review.callsPerBatch",
-      // Delivery line design §2.6: size rollover.
-      "rollover.enabled",
-      "rollover.beads",
-      "rollover.turns",
-      "rollover.tokens",
-      // ADR-036, delivery line design §17.3: the Worker turn's own context.
-      "rollover.contextTokens",
-      "rollover.ceilingFactor",
-      // Delivery line design §6.6: the maintenance ceiling.
-      "maintenance.ceilingFactor",
-      // ADR-036, delivery line design §17.1: CI, off by default.
-      "integration.ci",
-      // ADR-045, The switch: the supervised line, on by default.
-      "line.supervised",
-      // ADR-049: archiving finished Workers and Reviewers, on by default, and the days they are left alone first.
-      "cleanup.archive",
-      "cleanup.idleDays",
-      // Missions Phase 2: the governor's thresholds and window (missions design §9.2, §9.3).
-      ...GOVERNOR_SETTINGS.map((name) => `governor.${name}`),
-    ]);
-  });
+/** The Worker compaction and handoff thresholds ADR-053 decision 6 retired. */
+const RETIRED_MECHANISM_KEYS = ["compact.managerTokensPerTurn", "compact.workerTokensPerTurn", "compact.contextShare", "compact.maxPerAgent", "handoff.requestTokens", "handoff.maxPerRequest"];
 
-  it("defaults to the Phase 2 measurement: each role's p75 per turn, the request p80, both mechanisms on", () => {
+/** A file 0.9.0 wrote with every key of its Coordination settings, none at its default. */
+const EVERY_OLD_KEY = {
+  version: 1,
+  compact: { enabled: true, workerTokensPerTurn: 6_000_000 },
+  handoff: { enabled: true, maxPerRequest: 2 },
+  main: { compact: false, contextShare: 0.7, contextTokens: 200_000, hardShare: 0.9 },
+  review: { maxRereviews: 5, callsPerBatch: 4, largeBudget: 8 },
+  rollover: { enabled: false, beads: 20, turns: 60, tokens: 80_000_000, contextTokens: 300_000, ceilingFactor: 2.5, defaultsVersion: 2 },
+  maintenance: { ceilingFactor: 3 },
+  integration: { ci: "on" },
+  line: { supervised: false },
+  cleanup: { archive: false, idleDays: 7 },
+  advice: { everyFinished: 5 },
+  governor: { windowMinutes: 30, quotaOther: 2 },
+  guard: { compact: { countsFrom: NOW.toISOString(), switchedOff: null }, handoff: { countsFrom: null, switchedOff: null } },
+};
+
+describe("the constants and the migration from 0.9.0's settings (ADR-053 decision 8, simplification plan §4 item 7)", () => {
+  it("every constant is the default its setting had, and the settings in effect hold them", () => {
+    expect(CONSTANT_COORDINATION_VALUES).toEqual({
+      "main.compact": true,
+      "main.contextShare": 0.6,
+      "main.contextTokens": 150_000,
+      "main.hardShare": 0.85,
+      "review.maxRereviews": 3,
+      "review.callsPerBatch": 3,
+      "rollover.enabled": true,
+      "rollover.beads": 15,
+      "rollover.turns": 40,
+      "rollover.tokens": 50_000_000,
+      "rollover.ceilingFactor": 1.5,
+      "maintenance.ceilingFactor": 2,
+      "integration.ci": "off",
+      "cleanup.idleDays": 3,
+    });
+    expect([REVIEW_MAX_REREVIEWS, REVIEW_CALLS_PER_BATCH, ROLLOVER_BEADS, ROLLOVER_TURNS, ROLLOVER_TOKENS, ROLLOVER_CEILING_FACTOR, MAINTENANCE_CEILING_FACTOR, CLEANUP_IDLE_DAYS]).toEqual([3, 3, 15, 40, 50_000_000, 1.5, 2, 3]);
     expect(DEFAULT_COORDINATION_SETTINGS).toEqual({
-      advice: { everyFinished: 5 },
-      compact: { enabled: true, managerTokensPerTurn: 390_000, workerTokensPerTurn: 5_700_000, contextShare: 0.5, maxPerAgent: 2 },
-      handoff: { enabled: true, requestTokens: 150_000_000, maxPerRequest: 2 },
+      compact: { enabled: false },
+      handoff: { enabled: false },
       main: { compact: true, contextShare: 0.6, contextTokens: 150_000, hardShare: 0.85 },
       review: { maxRereviews: 3, callsPerBatch: 3 },
-      rollover: { enabled: true, beads: 15, turns: 40, tokens: 50_000_000, contextTokens: 180_000, ceilingFactor: 2 },
+      rollover: { enabled: true, beads: 15, turns: 40, tokens: 50_000_000, contextTokens: 120_000, ceilingFactor: 1.5, defaultsVersion: ROLLOVER_DEFAULTS_VERSION },
       maintenance: { ceilingFactor: 2 },
       integration: { ci: "off" },
       line: { supervised: true },
       cleanup: { archive: true, idleDays: 3 },
-      governor: DEFAULT_COORDINATION_SETTINGS.governor,
-      guard: { compact: { countsFrom: null, switchedOff: null }, handoff: { countsFrom: null, switchedOff: null } },
     });
-    // "On for the providers the compaction spike passed" (§G.5 Verified): all three; any other provider never compacts.
+    for (const key of CONSTANT_COORDINATION_KEYS) {
+      const [group, field] = key.split(".") as [keyof CoordinationSettings, string];
+      expect((DEFAULT_COORDINATION_SETTINGS[group] as Record<string, unknown>)[field], key).toBe(CONSTANT_COORDINATION_VALUES[key]);
+      expect(COORDINATION_KEYS as readonly string[], key).not.toContain(key);
+    }
+    // `now` comes at 180,000 of context.
+    expect(ROLLOVER_CONTEXT_TOKENS).toEqual({ min: 100_000, max: 900_000, default: 120_000, whole: true });
+    expect(ROLLOVER_CONTEXT_TOKENS.default * ROLLOVER_CEILING_FACTOR).toBe(180_000);
+    expect(COORDINATION_BOUNDS).toEqual({ "rollover.contextTokens": ROLLOVER_CONTEXT_TOKENS });
+    // A Main is compacted, on the providers the compaction spike passed (§G.5 Verified); any other provider never compacts.
     expect(COMPACTION_PROVIDERS).toEqual(["claude", "codex", "opencode"]);
-    for (const provider of COMPACTION_PROVIDERS) expect(compactionOnFor(DEFAULT_COORDINATION_SETTINGS, provider)).toBe(true);
-    for (const provider of ["pi", "copilot", "unknown", null]) expect(compactionOnFor(DEFAULT_COORDINATION_SETTINGS, provider)).toBe(false);
-    const off = { compact: { ...DEFAULT_COORDINATION_SETTINGS.compact, enabled: false } };
-    expect(compactionOnFor(off, "claude")).toBe(false);
+    for (const provider of COMPACTION_PROVIDERS) expect(mainCompactionOnFor(provider)).toBe(true);
+    for (const provider of ["pi", "copilot", "unknown", null]) expect(mainCompactionOnFor(provider)).toBe(false);
+    // The maintenance ceiling is judged against a crossing at its constant factor.
+    expect(atMaintenanceCeiling({ figure: "contextTokens", value: 299_999, threshold: 150_000 }, DEFAULT_COORDINATION_SETTINGS)).toBe(false);
+    expect(atMaintenanceCeiling({ figure: "contextTokens", value: 300_000, threshold: 150_000 }, DEFAULT_COORDINATION_SETTINGS)).toBe(true);
+    expect(atMaintenanceCeiling(null, DEFAULT_COORDINATION_SETTINGS)).toBe(false);
   });
 
-  it("bounds every number: its minimum, default and maximum accepted, one step outside refused, a fraction only where a share is", () => {
-    expect(COMPACT_MANAGER_TOKENS_PER_TURN).toEqual({ min: 50_000, max: 100_000_000, default: 390_000, whole: true });
-    expect(COMPACT_WORKER_TOKENS_PER_TURN).toEqual({ min: 50_000, max: 100_000_000, default: 5_700_000, whole: true });
-    expect(COMPACT_CONTEXT_SHARE).toEqual({ min: 0.1, max: 0.9, default: 0.5, whole: false });
-    expect(COMPACT_MAX_PER_AGENT).toEqual({ min: 1, max: 5, default: 2, whole: true });
-    expect(HANDOFF_REQUEST_TOKENS).toEqual({ min: 10_000_000, max: 1_000_000_000, default: 150_000_000, whole: true });
-    expect(HANDOFF_MAX_PER_REQUEST).toEqual({ min: 1, max: 5, default: 2, whole: true });
-    for (const key of numberKeys) {
-      const { min, max, default: fallback, whole } = COORDINATION_BOUNDS[key];
-      const ok = (value: unknown) => liveCoordinationChangeSchema.safeParse({ key, value }).success;
-      for (const value of [min, fallback, max]) expect(ok(value), `${key} ${value}`).toBe(true);
-      const step = whole ? 1 : 0.01;
-      for (const value of [min - step, max + step, String(fallback), null, true, Number.NaN, Number.POSITIVE_INFINITY]) expect(ok(value), `${key} ${String(value)}`).toBe(false);
-      expect(ok(min + 0.5), `${key} fraction`).toBe(!whole);
-    }
-    expect(liveCoordinationChangeSchema.safeParse({ key: "compact.contextShare", value: 0.55 }).success).toBe(true);
+  it("a file holding every old key loads: the owner's switches are read, every constant is used whatever the file stores", () => {
+    writeFile(EVERY_OLD_KEY);
+    const read = store().read();
+    expect(read).toEqual({
+      ...DEFAULT_COORDINATION_SETTINGS,
+      rollover: { ...DEFAULT_COORDINATION_SETTINGS.rollover, contextTokens: 300_000 },
+      line: { supervised: false },
+      cleanup: { archive: false, idleDays: 3 },
+    });
+    expect(readCoordinationSettings(deps)).toEqual(read);
+    expect(handleCoordinationSettings(deps).settings).toEqual({ line: { supervised: false }, cleanup: { archive: false }, rollover: { contextTokens: 300_000 } });
+    // The retired sections are not read either (ADR-053 decision 1).
+    expect(read).not.toHaveProperty("guard");
+    expect(read).not.toHaveProperty("governor");
+    expect(coordinationSettingsOf({ version: 1, advice: { everyFinished: 9 } })).toEqual(DEFAULT_COORDINATION_SETTINGS);
   });
 
-  it("switches each mechanism with true or false only", () => {
-    for (const key of ["compact.enabled", "handoff.enabled"]) {
-      for (const value of [true, false]) expect(liveCoordinationChangeSchema.safeParse({ key, value }).success).toBe(true);
-      for (const value of [1, 0, "true", null]) expect(liveCoordinationChangeSchema.safeParse({ key, value }).success).toBe(false);
-    }
-  });
-
-  it("says each key's rule in one sentence, which every refusal repeats", () => {
-    expect(coordinationRuleOf("advice.everyFinished")).toBe("advice.everyFinished must be a whole number from 0 (off) to 50");
-    expect(coordinationRuleOf("compact.enabled")).toBe("compact.enabled must be true (on) or false (off)");
-    expect(coordinationRuleOf("compact.managerTokensPerTurn")).toBe("compact.managerTokensPerTurn must be a whole number from 50000 to 100000000");
-    expect(coordinationRuleOf("compact.contextShare")).toBe("compact.contextShare must be a number from 0.1 to 0.9");
-    expect(coordinationRuleOf("handoff.maxPerRequest")).toBe("handoff.maxPerRequest must be a whole number from 1 to 5");
-    expect(coordinationRuleOf("compact.tokensPerTurn")).toBeNull();
-    expect(coordinationRuleOf(undefined)).toBeNull();
-  });
-});
-
-// Delivery line design §2.6: the size rollover settings.
-describe("the rollover settings: keys, defaults and bounds (delivery line design §2.6)", () => {
-  it("defaults to on, 15 beads, 40 turns, 50M tokens and a factor of 2, each in its bounds", () => {
-    expect([ROLLOVER_BEADS, ROLLOVER_TURNS, ROLLOVER_TOKENS, ROLLOVER_CONTEXT_TOKENS, ROLLOVER_CEILING_FACTOR]).toEqual([
-      { min: 3, max: 100, default: 15, whole: true },
-      { min: 10, max: 500, default: 40, whole: true },
-      { min: 10_000_000, max: 1_000_000_000, default: 50_000_000, whole: true },
-      { min: 100_000, max: 900_000, default: 180_000, whole: true },
-      { min: 1.5, max: 5, default: 2, whole: false },
-    ]);
-    expect(coordinationRuleOf("rollover.enabled")).toBe("rollover.enabled must be true (on) or false (off)");
-    expect(coordinationRuleOf("rollover.ceilingFactor")).toBe("rollover.ceilingFactor must be a number from 1.5 to 5");
-    for (const value of [true, false]) expect(liveCoordinationChangeSchema.safeParse({ key: "rollover.enabled", value }).success).toBe(true);
-    expect(liveCoordinationChangeSchema.safeParse({ key: "rollover.enabled", value: 1 }).success).toBe(false);
-  });
-
-  it("reads a file an older build wrote at the defaults, and each rollover key on its own", () => {
-    writeFile({ version: 1, review: { maxRereviews: 2 } });
-    expect(store().read().rollover).toEqual(DEFAULT_COORDINATION_SETTINGS.rollover);
-    writeFile({ version: 1, rollover: { enabled: false, beads: 2, turns: 30, ceilingFactor: 3.5 } });
-    expect(store().read().rollover).toEqual({ enabled: false, beads: 15, turns: 30, tokens: 50_000_000, contextTokens: 180_000, ceilingFactor: 3.5 });
-    expect(codeOf(() => handleCoordinationSet({ key: "rollover.tokens", value: 9_999_999 }, deps))).toBe("E_COORDINATION_INVALID");
-    // ADR-036 §17.3: rollover.contextTokens in 100k to 900k; out of its bounds, read at its default.
-    for (const value of [99_999, 900_001]) expect(codeOf(() => handleCoordinationSet({ key: "rollover.contextTokens", value }, deps))).toBe("E_COORDINATION_INVALID");
-    writeFile({ version: 1, rollover: { contextTokens: 50_000 } });
-    expect(store().read().rollover.contextTokens).toBe(180_000);
-    writeFile({ version: 1, rollover: { contextTokens: 400_000 } });
-    expect(store().read().rollover.contextTokens).toBe(400_000);
-    // ADR-045 decision 10: a file that holds the figure keeps it, the old default included.
-    writeFile({ version: 1, rollover: { contextTokens: 250_000 } });
-    expect(store().read().rollover.contextTokens).toBe(250_000);
-  });
-});
-
-// Delivery line design §6.6: the maintenance ceiling.
-describe("the maintenance ceiling setting (delivery line design §6.6)", () => {
-  it("defaults to a factor of 2 in 1.5 to 5; an older file reads it at its default, and it is judged against a crossing", () => {
-    expect(MAINTENANCE_CEILING_FACTOR).toEqual({ min: 1.5, max: 5, default: 2, whole: false });
-    expect(coordinationRuleOf("maintenance.ceilingFactor")).toBe("maintenance.ceilingFactor must be a number from 1.5 to 5");
-    writeFile({ version: 1, rollover: { beads: 20 } });
-    expect(store().read().maintenance).toEqual({ ceilingFactor: 2 });
-    writeFile({ version: 1, maintenance: { ceilingFactor: 9 } });
-    expect(store().read().maintenance).toEqual({ ceilingFactor: 2 });
-    writeFile({ version: 1, maintenance: { ceilingFactor: 2.5 } });
-    expect(store().read().maintenance).toEqual({ ceilingFactor: 2.5 });
-    expect(codeOf(() => handleCoordinationSet({ key: "maintenance.ceilingFactor", value: 1.4 }, deps))).toBe("E_COORDINATION_INVALID");
-    const settings = DEFAULT_COORDINATION_SETTINGS;
-    expect(atMaintenanceCeiling({ figure: "requestTokens", value: 299_999_999, threshold: 150_000_000 }, settings)).toBe(false);
-    expect(atMaintenanceCeiling({ figure: "requestTokens", value: 300_000_000, threshold: 150_000_000 }, settings)).toBe(true);
-    expect(atMaintenanceCeiling(null, settings)).toBe(false);
-  });
-});
-
-// Delivery line design §5.6: review.maxRereviews and review.callsPerBatch are the review settings; the review budget per tier is retired.
-describe("the review settings: keys, defaults and bounds; the retired review budget ignored, dropped and refused", () => {
-  const NEW = ["review.maxRereviews", "review.callsPerBatch"] as const;
-
-  it("defaults to 3 re-reviews and 3 calls per milestone batch, each a whole number in its bounds", () => {
-    // Delivery line design §5.2: the re-reviews of one batch, 1 to 6, 3 by default.
-    expect(REVIEW_MAX_REREVIEWS).toEqual({ min: 1, max: 6, default: 3, whole: true });
-    expect(coordinationRuleOf("review.maxRereviews")).toBe("review.maxRereviews must be a whole number from 1 to 6");
-    // Delivery line design §5.3: the calls of one milestone batch in the cap, 2 to 6, 3 by default.
-    expect(REVIEW_CALLS_PER_BATCH).toEqual({ min: 2, max: 6, default: 3, whole: true });
-    expect(coordinationRuleOf("review.callsPerBatch")).toBe("review.callsPerBatch must be a whole number from 2 to 6");
-    expect(DEFAULT_COORDINATION_SETTINGS.review).toEqual({ maxRereviews: 3, callsPerBatch: 3 });
-    // The retired keys are no setting: no rule, not among the keys.
-    expect(RETIRED_COORDINATION_KEYS).toEqual(["review.smallBudget", "review.mediumBudget", "review.largeBudget"]);
-    for (const key of RETIRED_COORDINATION_KEYS) {
-      expect(coordinationRuleOf(key)).toBeNull();
-      expect(COORDINATION_KEYS as readonly string[]).not.toContain(key);
-    }
-  });
-
-  it("bounds the new keys: refuses one step outside with E_COORDINATION_INVALID and writes nothing; saves the bounds; the file stays version 1", () => {
-    for (const key of NEW) {
-      const { min, max } = COORDINATION_BOUNDS[key];
-      for (const value of [min - 1, max + 1, 2.5]) {
-        expect(codeOf(() => handleCoordinationSet({ key, value }, deps)), `${key} ${value}`).toBe("E_COORDINATION_INVALID");
-        expect(existsSync(file()), `${key} ${value}`).toBe(false);
+  it("a write keeps the stored values of every key that became a constant, and every section only 0.9.0 reads, unchanged; compaction and handoff are written off", () => {
+    writeFile(EVERY_OLD_KEY);
+    const changes = [
+      { key: "line.supervised", value: true },
+      { key: "cleanup.archive", value: true },
+      { key: "rollover.contextTokens", value: 250_000 },
+      { key: "compact.enabled", value: false },
+      { key: "handoff.enabled", value: false },
+    ];
+    for (const change of changes) {
+      handleCoordinationSet(change, deps);
+      const body = JSON.parse(readFileSync(file(), "utf8")) as Record<string, unknown>;
+      expect(body["version"], change.key).toBe(1);
+      // ADR-053 decision 6: 0.9.0 reads them off, not at its defaults (on); their thresholds are dropped.
+      expect(body["compact"], change.key).toEqual({ enabled: false });
+      expect(body["handoff"], change.key).toEqual({ enabled: false });
+      // A rollback to 0.9.0 reads what the owner had, not its defaults.
+      for (const section of ["main", "review", "maintenance", "integration", "advice", "governor", "guard"] as const) {
+        expect(JSON.stringify(body[section]), `${change.key} ${section}`).toBe(JSON.stringify(EVERY_OLD_KEY[section]));
       }
+      expect(body["rollover"], change.key).toMatchObject({ enabled: false, beads: 20, turns: 60, tokens: 80_000_000, ceilingFactor: 2.5, defaultsVersion: 2 });
+      expect((body["cleanup"] as Record<string, unknown>)["idleDays"], change.key).toBe(7);
     }
-    handleCoordinationSet({ key: "review.maxRereviews", value: 6 }, deps);
-    handleCoordinationSet({ key: "review.callsPerBatch", value: 2 }, deps);
+    const body = JSON.parse(readFileSync(file(), "utf8")) as Record<string, unknown>;
+    expect(body).toMatchObject({ line: { supervised: true }, cleanup: { archive: true, idleDays: 7 }, rollover: { contextTokens: 250_000 } });
+    // The constants are still used.
+    expect(readCoordinationSettings(deps)).toEqual({ ...withSize(250_000) });
+  });
+
+  it("coordination.set refuses every key that became a constant with a clear error naming its value, writing nothing; a stored decision on one still parses", () => {
+    expect(CONSTANT_COORDINATION_KEYS).toHaveLength(14);
+    const stored = { "integration.ci": "on" } as Record<string, unknown>;
+    for (const key of CONSTANT_COORDINATION_KEYS) {
+      const value = stored[key] ?? (typeof CONSTANT_COORDINATION_VALUES[key] === "boolean" ? false : 4);
+      expect(coordinationRuleOf(key), key).toBeNull();
+      expect(liveCoordinationChangeSchema.safeParse({ key, value }).success, key).toBe(false);
+      expect(coordinationChangeSchema.safeParse({ key, value }).success, key).toBe(true);
+      expect(coordinationSetRpc.input.safeParse({ key, value }).success, key).toBe(true);
+      expect(codeOf(() => handleCoordinationSet({ key, value }, deps)), key).toBe("E_COORDINATION_INVALID");
+      expect(codeOf(() => store().set({ key, value })), key).toBe("E_COORDINATION_INVALID");
+      expect(() => handleCoordinationSet({ key, value }, deps)).toThrow(
+        `${key} is no longer a setting: it is fixed at ${JSON.stringify(CONSTANT_COORDINATION_VALUES[key])}, and only line.supervised, cleanup.archive and rollover.contextTokens are set; nothing was saved`,
+      );
+    }
+    expect(existsSync(file())).toBe(false);
+    writeFile(EVERY_OLD_KEY);
     const before = fileBytes();
-    expect(() => handleCoordinationSet({ key: "review.maxRereviews", value: 0 }, deps)).toThrow("review.maxRereviews must be a whole number from 1 to 6; nothing was saved");
+    expect(codeOf(() => handleCoordinationSet({ key: "review.maxRereviews", value: 4 }, deps))).toBe("E_COORDINATION_INVALID");
     expect(fileBytes()).toBe(before);
-    const body = JSON.parse(fileBytes()!) as { version: number; review: unknown };
-    expect(body.version).toBe(COORDINATION_FILE_VERSION);
-    expect(COORDINATION_FILE_VERSION).toBe(1);
-    expect(body.review).toEqual({ maxRereviews: 6, callsPerBatch: 2 });
-    expect(readCoordinationSettings(deps).review).toEqual({ maxRereviews: 6, callsPerBatch: 2 });
+  });
+
+  it("the retired thresholds are retired keys: no rule, refused by coordination.set, a stored decision on one still parses", () => {
+    expect(RETIRED_COORDINATION_KEYS).toEqual(expect.arrayContaining(RETIRED_MECHANISM_KEYS));
+    for (const key of RETIRED_MECHANISM_KEYS) {
+      expect(coordinationRuleOf(key), key).toBeNull();
+      expect(liveCoordinationChangeSchema.safeParse({ key, value: 3 }).success, key).toBe(false);
+      expect(coordinationChangeSchema.safeParse({ key, value: 3 }).success, key).toBe(true);
+      expect(codeOf(() => handleCoordinationSet({ key, value: 3 }, deps)), key).toBe("E_COORDINATION_INVALID");
+      expect(() => handleCoordinationSet({ key, value: 3 }, deps)).toThrow(`${key} no longer exists`);
+    }
+    expect(existsSync(file())).toBe(false);
   });
 
   it("refuses an old review.*Budget key with E_COORDINATION_INVALID, whatever its value, and writes nothing", () => {
-    for (const key of RETIRED_COORDINATION_KEYS) {
+    expect(RETIRED_COORDINATION_KEYS.slice(0, 3)).toEqual(["review.smallBudget", "review.mediumBudget", "review.largeBudget"]);
+    for (const key of RETIRED_COORDINATION_KEYS.filter((retired) => retired.startsWith("review."))) {
       for (const value of [2, 4, 8]) {
         expect(codeOf(() => handleCoordinationSet({ key, value }, deps)), `${key} ${value}`).toBe("E_COORDINATION_INVALID");
         expect(codeOf(() => store().set({ key, value })), `${key} ${value}`).toBe("E_COORDINATION_INVALID");
       }
       expect(() => handleCoordinationSet({ key, value: 4 }, deps)).toThrow(
-        `${key} no longer exists: review.maxRereviews and review.callsPerBatch set the review cap; nothing was saved`,
+        `${key} no longer exists: the review cap is fixed, and review of Medium and Large work is always on; nothing was saved`,
       );
     }
     expect(existsSync(file())).toBe(false);
@@ -490,78 +455,93 @@ describe("the review settings: keys, defaults and bounds; the retired review bud
     expect(liveCoordinationChangeSchema.safeParse({ key: "review.largeBudget", value: 6 }).success).toBe(false);
   });
 
-  it("ignores an older file's review budget on read and drops it on the next write; each new key is read on its own", () => {
-    writeFile({ version: 1, advice: { everyFinished: 7 }, compact: { enabled: false }, handoff: { maxPerRequest: 3 } });
-    expect(store().read().review).toEqual({ maxRereviews: 3, callsPerBatch: 3 });
-    writeFile({ version: 1, review: { smallBudget: 3, mediumBudget: 5, largeBudget: 6, maxRereviews: 9, callsPerBatch: 4 } });
-    expect(store().read().review).toEqual({ maxRereviews: 3, callsPerBatch: 4 });
-    expect(coordinationSettingsOf({ review: { smallBudget: 3, largeBudget: 8 } }).review).toEqual({ maxRereviews: 3, callsPerBatch: 3 });
-    // The next write keeps what was read, in bounds, and the version; the old keys are gone.
-    store().set({ key: "review.maxRereviews", value: 2 });
-    const body = JSON.parse(fileBytes()!) as { version: number; review: Record<string, unknown> };
-    expect(body).toMatchObject({ version: 1 });
-    expect(body.review).toEqual({ maxRereviews: 2, callsPerBatch: 4 });
+  it("the retired switches take false only, which changes nothing, and refuse true with why", () => {
+    expect(RETIRED_SWITCH_KEYS).toEqual(["compact.enabled", "handoff.enabled"]);
+    for (const key of RETIRED_SWITCH_KEYS) {
+      expect(liveCoordinationChangeSchema.safeParse({ key, value: false }).success, key).toBe(true);
+      for (const value of [true, 1, 0, "false", null]) expect(liveCoordinationChangeSchema.safeParse({ key, value }).success, `${key} ${String(value)}`).toBe(false);
+      // A decision stored with either value still parses; only false is ever applied.
+      for (const value of [true, false]) expect(coordinationChangeSchema.safeParse({ key, value }).success, `${key} ${String(value)}`).toBe(true);
+      expect(coordinationRuleOf(key)).toBe(`${key} is retired and stays false (off): a Worker's session is kept small by rollover`);
+      expect(() => handleCoordinationSet({ key, value: true }, deps)).toThrow(`${key} is retired and stays false (off): a Worker's session is kept small by rollover; nothing was saved`);
+    }
+    expect(existsSync(file())).toBe(false);
+    expect(handleCoordinationSet({ key: "compact.enabled", value: false }, deps).settings).toEqual(OWNER_DEFAULTS);
+    expect(handleCoordinationSet({ key: "handoff.enabled", value: false }, deps).settings).toEqual(OWNER_DEFAULTS);
   });
 });
 
-describe("the compaction and handoff settings in the store and the owner's RPCs", () => {
-  const values: Record<string, { value: number | boolean | string; read: (settings: CoordinationSettings) => unknown }> = {
-    "compact.enabled": { value: false, read: (settings) => settings.compact.enabled },
-    "compact.managerTokensPerTurn": { value: 500_000, read: (settings) => settings.compact.managerTokensPerTurn },
-    "compact.workerTokensPerTurn": { value: 8_000_000, read: (settings) => settings.compact.workerTokensPerTurn },
-    "compact.contextShare": { value: 0.65, read: (settings) => settings.compact.contextShare },
-    "compact.maxPerAgent": { value: 3, read: (settings) => settings.compact.maxPerAgent },
-    "handoff.enabled": { value: false, read: (settings) => settings.handoff.enabled },
-    "handoff.requestTokens": { value: 200_000_000, read: (settings) => settings.handoff.requestTokens },
-    "handoff.maxPerRequest": { value: 1, read: (settings) => settings.handoff.maxPerRequest },
-    "main.compact": { value: false, read: (settings) => settings.main.compact },
-    "main.contextShare": { value: 0.7, read: (settings) => settings.main.contextShare },
-    "main.contextTokens": { value: 200_000, read: (settings) => settings.main.contextTokens },
-    "main.hardShare": { value: 0.9, read: (settings) => settings.main.hardShare },
-    "review.maxRereviews": { value: 5, read: (settings) => settings.review.maxRereviews },
-    "review.callsPerBatch": { value: 4, read: (settings) => settings.review.callsPerBatch },
-    "rollover.enabled": { value: false, read: (settings) => settings.rollover.enabled },
-    "rollover.beads": { value: 20, read: (settings) => settings.rollover.beads },
-    "rollover.turns": { value: 60, read: (settings) => settings.rollover.turns },
-    "rollover.tokens": { value: 80_000_000, read: (settings) => settings.rollover.tokens },
-    "rollover.contextTokens": { value: 300_000, read: (settings) => settings.rollover.contextTokens },
-    "rollover.ceilingFactor": { value: 2.5, read: (settings) => settings.rollover.ceilingFactor },
-    "maintenance.ceilingFactor": { value: 3, read: (settings) => settings.maintenance.ceilingFactor },
-    "integration.ci": { value: "on", read: (settings) => settings.integration.ci },
+// Delivery line design §2.6: the rollover size, the one number the owner sets.
+describe("the rollover size (delivery line design §2.6, ADR-053 decisions 6 and 8)", () => {
+  it("is a whole number from 100,000 to 900,000, 120,000 by default; one step outside is refused", () => {
+    const { min, max, default: fallback, whole } = COORDINATION_BOUNDS["rollover.contextTokens"];
+    expect(whole).toBe(true);
+    const ok = (value: unknown) => liveCoordinationChangeSchema.safeParse(size(value)).success;
+    for (const value of [min, fallback, max]) expect(ok(value), String(value)).toBe(true);
+    for (const value of [min - 1, max + 1, String(fallback), null, true, Number.NaN, Number.POSITIVE_INFINITY, min + 0.5]) expect(ok(value), String(value)).toBe(false);
+    expect(coordinationRuleOf("rollover.contextTokens")).toBe("rollover.contextTokens must be a whole number from 100000 to 900000");
+  });
+
+  it("reads a file an older build wrote at its default, and out of its bounds at its default", () => {
+    writeFile({ version: 1, review: { maxRereviews: 2 } });
+    expect(store().read().rollover).toEqual(DEFAULT_COORDINATION_SETTINGS.rollover);
+    for (const value of [99_999, 900_001]) expect(codeOf(() => handleCoordinationSet(size(value), deps))).toBe("E_COORDINATION_INVALID");
+    writeFile({ version: 1, rollover: { contextTokens: 50_000 } });
+    expect(store().read().rollover.contextTokens).toBe(120_000);
+    writeFile({ version: 1, rollover: { contextTokens: 400_000 } });
+    expect(store().read().rollover.contextTokens).toBe(400_000);
+    // ADR-045 decision 10: a file that holds the figure keeps it, an older default (250k) included.
+    writeFile({ version: 1, rollover: { contextTokens: 250_000 } });
+    expect(store().read().rollover.contextTokens).toBe(250_000);
+  });
+
+  it("ADR-053 decision 6: a file written under the first defaults reads its 180,000 as 120,000, and the next write stores 120,000 and 1.5 for a rollback; any other value is kept", () => {
+    expect(ROLLOVER_FIRST_DEFAULTS).toEqual({ contextTokens: 180_000, ceilingFactor: 2 });
+    // Written by an older build at its defaults (the owner never changed them): the new defaults.
+    writeFile({ version: 1, line: { supervised: true }, rollover: { enabled: true, beads: 15, turns: 40, tokens: 50_000_000, contextTokens: 180_000, ceilingFactor: 2 } });
+    expect(store().read().rollover).toEqual(DEFAULT_COORDINATION_SETTINGS.rollover);
+    store().set({ key: "line.supervised", value: false });
+    expect((JSON.parse(fileBytes()!) as { rollover: unknown }).rollover).toEqual(writtenRollover());
+    writeFile({ version: 1, rollover: { contextTokens: 180_000, ceilingFactor: 2, defaultsVersion: 1 } });
+    expect(store().read().rollover.contextTokens).toBe(120_000);
+    // Any other stored value is the owner's and is kept, in the file too.
+    writeFile({ version: 1, rollover: { contextTokens: 200_000, ceilingFactor: 2.5 } });
+    expect(store().read().rollover.contextTokens).toBe(200_000);
+    writeFile({ version: 1, rollover: { contextTokens: 180_000, ceilingFactor: 3 } });
+    expect(store().read().rollover.contextTokens).toBe(120_000);
+    store().set({ key: "cleanup.archive", value: false });
+    const body = JSON.parse(fileBytes()!) as { rollover: Record<string, unknown> };
+    expect(body.rollover).toMatchObject({ contextTokens: 120_000, ceilingFactor: 3, defaultsVersion: ROLLOVER_DEFAULTS_VERSION });
+  });
+
+  it("the owner's own 180,000, set under this build, is kept: the file says which defaults it was written under", () => {
+    handleCoordinationSet(size(180_000), deps);
+    expect(readCoordinationSettings(deps).rollover).toMatchObject({ contextTokens: 180_000, ceilingFactor: 1.5, defaultsVersion: ROLLOVER_DEFAULTS_VERSION });
+    expect((JSON.parse(fileBytes()!) as { rollover: Record<string, unknown> }).rollover).toMatchObject({ contextTokens: 180_000, ceilingFactor: 1.5, defaultsVersion: 2 });
+    // A file a newer build wrote, under later defaults, is read as written.
+    writeFile({ version: 1, rollover: { contextTokens: 180_000, ceilingFactor: 2, defaultsVersion: 3 } });
+    expect(store().read().rollover.contextTokens).toBe(180_000);
+  });
+});
+
+describe("the owner's switches in the store and the RPCs", () => {
+  const values: Record<string, { value: number | boolean; read: (settings: OwnerCoordinationSettings) => unknown }> = {
     "line.supervised": { value: false, read: (settings) => settings.line.supervised },
     "cleanup.archive": { value: false, read: (settings) => settings.cleanup.archive },
-    "cleanup.idleDays": { value: 7, read: (settings) => settings.cleanup.idleDays },
-    ...Object.fromEntries(
-      GOVERNOR_SETTINGS.map((name) => [`governor.${name}`, { value: GOVERNOR_BOUNDS[name].default + 1, read: (settings: CoordinationSettings) => settings.governor[name] }]),
-    ),
+    "rollover.contextTokens": { value: 300_000, read: (settings) => settings.rollover.contextTokens },
   };
 
-  it("coordination.set saves each field on its own and coordination.settings reads it back; nothing else changes", () => {
-    expect(Object.keys(values)).toEqual(COORDINATION_KEYS.slice(1));
+  it("coordination.set saves each switch on its own and coordination.settings reads it back; nothing else changes", () => {
+    expect(Object.keys(values)).toEqual([...COORDINATION_KEYS]);
     for (const [key, { value, read }] of Object.entries(values)) {
       rmSync(home, { recursive: true, force: true });
       const output = handleCoordinationSet({ key, value }, deps);
       expect(read(coordinationSetRpc.output.parse(output).settings), key).toBe(value);
       expect(read(handleCoordinationSettings(deps).settings), key).toBe(value);
-      // Only the one setting: every other reads as its default (the owner's switch also records itself in `guard`).
+      // Only the one switch: every other reads as its default.
       const others = Object.entries(values).filter(([other]) => other !== key);
-      for (const [other, { read: readOther }] of others) expect(readOther(output.settings), `${key} → ${other}`).toBe(readOther(DEFAULT_COORDINATION_SETTINGS));
-      expect(output.settings.advice).toEqual(DEFAULT_COORDINATION_SETTINGS.advice);
+      for (const [other, { read: readOther }] of others) expect(readOther(output.settings), `${key} → ${other}`).toBe(readOther(OWNER_DEFAULTS));
     }
-  });
-
-  it("integration.ci (ADR-036): off by default and in a file without it; off or on only, refused otherwise with its rule", () => {
-    expect(handleCoordinationSettings(deps).settings.integration).toEqual({ ci: "off" });
-    expect(coordinationSettingsOf({ version: 1, integration: { ci: "maybe" } }).integration).toEqual({ ci: "off" });
-    expect(coordinationSettingsOf({ version: 1, integration: { ci: "on" } }).integration).toEqual({ ci: "on" });
-    expect(handleCoordinationSet({ key: "integration.ci", value: "on" }, deps).settings.integration).toEqual({ ci: "on" });
-    expect(handleCoordinationSet({ key: "integration.ci", value: "off" }, deps).settings.integration).toEqual({ ci: "off" });
-    const before = fileBytes();
-    for (const value of [true, 1, "yes", null]) {
-      expect(coordinationSetRpc.input.safeParse({ key: "integration.ci", value }).success, String(value)).toBe(false);
-      expect(() => handleCoordinationSet({ key: "integration.ci", value }, deps)).toThrow('integration.ci must be "off" or "on"; nothing was saved');
-    }
-    expect(fileBytes()).toBe(before);
   });
 
   it("line.supervised (ADR-045, The switch): on by default and in a file without it; true or false only, refused otherwise with its rule", () => {
@@ -581,39 +561,25 @@ describe("the compaction and handoff settings in the store and the owner's RPCs"
     expect(fileBytes()).toBe(before);
   });
 
-  it("cleanup.archive and cleanup.idleDays (ADR-049): on after 3 days by default and in a file without them; a switch and a whole number of days from 1 to 30, refused otherwise with their rules", () => {
-    expect(CLEANUP_IDLE_DAYS).toEqual({ min: 1, max: 30, default: 3, whole: true });
-    expect(handleCoordinationSettings(deps).settings.cleanup).toEqual({ archive: true, idleDays: 3 });
-    expect(handleCoordinationSettings(deps).defaults.cleanup).toEqual({ archive: true, idleDays: 3 });
-    // A file an older build wrote has no cleanup group: both read at their defaults.
+  it("cleanup.archive (ADR-049): on by default and in a file without it; a switch, refused otherwise with its rule; the days are the constant 3", () => {
+    expect(handleCoordinationSettings(deps).settings.cleanup).toEqual({ archive: true });
+    expect(handleCoordinationSettings(deps).defaults.cleanup).toEqual({ archive: true });
+    // A file an older build wrote has no cleanup group: it reads at its default.
     expect(coordinationSettingsOf({ version: 1, line: { supervised: false } }).cleanup).toEqual({ archive: true, idleDays: 3 });
-    // Each read on its own: one out of its bounds or of the wrong kind reads as its default and costs the other nothing.
-    expect(coordinationSettingsOf({ version: 1, cleanup: { archive: "off", idleDays: 9 } }).cleanup).toEqual({ archive: true, idleDays: 9 });
+    // A switch of the wrong kind reads as its default; the stored days are never read.
+    expect(coordinationSettingsOf({ version: 1, cleanup: { archive: "off", idleDays: 9 } }).cleanup).toEqual({ archive: true, idleDays: 3 });
     expect(coordinationSettingsOf({ version: 1, cleanup: { archive: false, idleDays: 31 } }).cleanup).toEqual({ archive: false, idleDays: 3 });
-    expect(coordinationSettingsOf({ version: 1, cleanup: { archive: false, idleDays: 2.5 } }).cleanup).toEqual({ archive: false, idleDays: 3 });
-    expect(coordinationSettingsOf({ version: 1, cleanup: { archive: false, idleDays: 0 } }).cleanup).toEqual({ archive: false, idleDays: 3 });
     expect(coordinationSettingsOf({ version: 1, cleanup: "on" }).cleanup).toEqual({ archive: true, idleDays: 3 });
     expect(coordinationRuleOf("cleanup.archive")).toBe("cleanup.archive must be true (on) or false (off)");
-    expect(coordinationRuleOf("cleanup.idleDays")).toBe("cleanup.idleDays must be a whole number from 1 to 30");
     expect(agentCleanupOf(home)).toEqual({ archive: true, idleDays: 3 });
-    expect(handleCoordinationSet({ key: "cleanup.idleDays", value: 1 }, deps).settings.cleanup).toEqual({ archive: true, idleDays: 1 });
-    expect(handleCoordinationSet({ key: "cleanup.idleDays", value: 30 }, deps).settings.cleanup).toEqual({ archive: true, idleDays: 30 });
-    expect(handleCoordinationSet({ key: "cleanup.archive", value: false }, deps).settings.cleanup).toEqual({ archive: false, idleDays: 30 });
-    expect(agentCleanupOf(home)).toEqual({ archive: false, idleDays: 30 });
+    expect(handleCoordinationSet({ key: "cleanup.archive", value: false }, deps).settings.cleanup).toEqual({ archive: false });
+    expect(agentCleanupOf(home)).toEqual({ archive: false, idleDays: 3 });
     const before = fileBytes();
     for (const value of ["off", 0, null]) {
       expect(coordinationSetRpc.input.safeParse({ key: "cleanup.archive", value }).success, String(value)).toBe(false);
       expect(() => handleCoordinationSet({ key: "cleanup.archive", value }, deps)).toThrow("cleanup.archive must be true (on) or false (off); nothing was saved");
     }
-    for (const value of [0, 31, 2.5, "3", true]) {
-      expect(coordinationSetRpc.input.safeParse({ key: "cleanup.idleDays", value }).success, String(value)).toBe(false);
-      expect(() => handleCoordinationSet({ key: "cleanup.idleDays", value }, deps)).toThrow("cleanup.idleDays must be a whole number from 1 to 30; nothing was saved");
-    }
     expect(fileBytes()).toBe(before);
-    // A decision's prepared change says what it does, not the governor's words.
-    expect(preparedChangeTextOf({ kind: "coordination.set", change: { key: "cleanup.archive", value: false } })).toBe("turns archiving finished agents off (cleanup.archive false)");
-    expect(preparedChangeTextOf({ kind: "coordination.set", change: { key: "cleanup.idleDays", value: 1 } })).toBe("archives a finished Worker or Reviewer left alone for 1 day (cleanup.idleDays 1)");
-    expect(preparedChangeTextOf({ kind: "coordination.set", change: { key: "cleanup.idleDays", value: 7 } })).toBe("archives a finished Worker or Reviewer left alone for 7 days (cleanup.idleDays 7)");
   });
 
   it("agentCleanupOf (ADR-049) reads null, never throwing, when the settings cannot be read, so the pass archives nothing", () => {
@@ -622,7 +588,7 @@ describe("the compaction and handoff settings in the store and the owner's RPCs"
     expect(agentCleanupOf(home)).toBeNull();
   });
 
-  it("agentCleanupOf (ADR-049) reads the file's own state; the other readers still read an unusable file as the defaults", () => {
+  it("agentCleanupOf (ADR-049) reads the file's own state, with the constant days; the other readers still read an unusable file as the defaults", () => {
     const defaults = { archive: true, idleDays: 3 };
     expect(agentCleanupOf(home)).toEqual(defaults);
     const cases: Array<[unknown, { archive: boolean; idleDays: number } | null]> = [
@@ -632,15 +598,13 @@ describe("the compaction and handoff settings in the store and the owner's RPCs"
       [{ cleanup: { archive: true, idleDays: 3 } }, null],
       [{ version: 1 }, defaults],
       [{ version: 1, line: { supervised: false } }, defaults],
-      [{ version: 1, cleanup: { archive: false, idleDays: 9 } }, { archive: false, idleDays: 9 }],
+      [{ version: 1, cleanup: { archive: false, idleDays: 9 } }, { archive: false, idleDays: 3 }],
       [{ version: 1, cleanup: { archive: true } }, defaults],
-      [{ version: 1, cleanup: { idleDays: 5 } }, { archive: true, idleDays: 5 }],
-      // A switch that is not true or false is off; a window out of bounds or a group that is no object is unreadable.
+      [{ version: 1, cleanup: { idleDays: 5 } }, defaults],
+      // A switch that is not true or false is off; a group that is no object is unreadable; the stored days are not read.
       [{ version: 1, cleanup: { archive: "false", idleDays: 3 } }, { archive: false, idleDays: 3 }],
       [{ version: 1, cleanup: { archive: 1, idleDays: 3 } }, { archive: false, idleDays: 3 }],
-      [{ version: 1, cleanup: { archive: true, idleDays: 0 } }, null],
-      [{ version: 1, cleanup: { archive: true, idleDays: 2.5 } }, null],
-      [{ version: 1, cleanup: { archive: true, idleDays: "3" } }, null],
+      [{ version: 1, cleanup: { archive: true, idleDays: 0 } }, defaults],
       [{ version: 1, cleanup: "on" }, null],
       [{ version: 1, cleanup: null }, null],
     ];
@@ -654,141 +618,57 @@ describe("the compaction and handoff settings in the store and the owner's RPCs"
     writeFile({ version: 2, cleanup: { archive: false, idleDays: 9 } });
     expect(store().read().cleanup).toEqual(defaults);
   });
-
-  it("refuses each field out of its bounds with its rule and E_COORDINATION_INVALID, writing nothing", () => {
-    handleCoordinationSet(advice(6), deps);
-    const before = fileBytes();
-    for (const key of numberKeys) {
-      const { min, max } = COORDINATION_BOUNDS[key];
-      for (const value of [min - 1, max + 1, "1"]) {
-        expect(coordinationSetRpc.input.safeParse({ key, value }).success, `${key} ${String(value)}`).toBe(false);
-        expect(codeOf(() => handleCoordinationSet({ key, value }, deps))).toBe("E_COORDINATION_INVALID");
-      }
-      expect(() => handleCoordinationSet({ key, value: max * 2 }, deps)).toThrow(`${coordinationRuleOf(key)}; nothing was saved`);
-    }
-    expect(codeOf(() => handleCoordinationSet({ key: "compact.enabled", value: "on" }, deps))).toBe("E_COORDINATION_INVALID");
-    expect(fileBytes()).toBe(before);
-  });
-
-  it("reads each stored field on its own: one out of its bounds reads as its default and costs no other", () => {
-    writeFile({
-      version: 1,
-      advice: { everyFinished: 7 },
-      compact: { enabled: false, managerTokensPerTurn: 10, workerTokensPerTurn: 6_000_000, contextShare: 0.95, maxPerAgent: 3 },
-      handoff: { enabled: "no", requestTokens: 120_000_000, maxPerRequest: 0 },
-    });
-    expect(store().read()).toEqual({
-      ...DEFAULT_COORDINATION_SETTINGS,
-      advice: { everyFinished: 7 },
-      compact: { enabled: false, managerTokensPerTurn: 390_000, workerTokensPerTurn: 6_000_000, contextShare: 0.5, maxPerAgent: 3 },
-      handoff: { enabled: true, requestTokens: 120_000_000, maxPerRequest: 2 },
-    });
-    // A Phase 2 file (the advice cadence only) reads Phase 3's settings as their defaults.
-    expect(coordinationSettingsOf({ version: 1, advice: { everyFinished: 9 } })).toEqual(withAdvice(9));
-  });
-
-  it("keeps the guard's figures only while the mechanism is off, and a countsFrom only when it is a time", () => {
-    const switchedOff = { at: NOW.toISOString(), met: 6, checked: 10 };
-    const body = (enabled: boolean, countsFrom: unknown) => ({ version: 1, compact: { enabled }, guard: { compact: { countsFrom, switchedOff } } });
-    expect(coordinationSettingsOf(body(false, NOW.toISOString())).guard.compact).toEqual({ countsFrom: NOW.toISOString(), switchedOff });
-    expect(coordinationSettingsOf(body(true, "yesterday")).guard.compact).toEqual({ countsFrom: null, switchedOff: null });
-  });
-
-  it("the owner turning a mechanism on from off makes A-12 count afresh from then and ends the guard's switch-off; off keeps the count", () => {
-    const at = (date: Date) => createCoordinationStore(home, { now: () => date });
-    writeFile({ version: 1, compact: { enabled: false }, guard: { compact: { countsFrom: null, switchedOff: { at: NOW.toISOString(), met: 6, checked: 10 } } } });
-    expect(at(LATER).set({ key: "compact.enabled", value: true }).guard.compact).toEqual({ countsFrom: LATER.toISOString(), switchedOff: null });
-    // Setting it on again changes nothing; off keeps where the count starts.
-    expect(at(NOW).set({ key: "compact.enabled", value: true }).guard.compact.countsFrom).toBe(LATER.toISOString());
-    expect(at(NOW).set({ key: "compact.enabled", value: false }).guard.compact).toEqual({ countsFrom: LATER.toISOString(), switchedOff: null });
-    // The handoff guard is its own.
-    expect(store().read().guard.handoff).toEqual({ countsFrom: null, switchedOff: null });
-  });
-
-  it("the guard's switchOff only ever switches off, records when and why, changes no figure, and writes nothing when already off", () => {
-    const guarded = createCoordinationStore(home, { now: () => LATER });
-    store().set({ key: "compact.workerTokensPerTurn", value: 8_000_000 });
-    const off = guarded.switchOff("compact", { met: 6, checked: 10 });
-    expect(off.compact).toEqual({ ...DEFAULT_COORDINATION_SETTINGS.compact, enabled: false, workerTokensPerTurn: 8_000_000 });
-    expect(off.guard.compact).toEqual({ countsFrom: null, switchedOff: { at: LATER.toISOString(), met: 6, checked: 10 } });
-    expect(off.handoff).toEqual(DEFAULT_COORDINATION_SETTINGS.handoff);
-    const bytes = fileBytes();
-    expect(guarded.switchOff("compact", { met: 2, checked: 10 })).toEqual(off);
-    expect(fileBytes()).toBe(bytes);
-    // A file from a newer paseo-bm is never written.
-    const newer = writeFile({ version: 2, compact: { enabled: true } });
-    expect(codeOf(() => guarded.switchOff("handoff", { met: 1, checked: 10 }))).toBe("E_COORDINATION_WRITE_FAILED");
-    expect(fileBytes()).toBe(newer);
-  });
-
-  it("the owner turning a mechanism on through coordination.set ends its coordination-off alert, and only that one", () => {
-    const alerts = createAlertStore(home);
-    for (const subject of ["compact", "handoff"]) alerts.raise({ workspaceId: null, kind: "coordination-off", subject, detail: "Only 6 of its last 10 met their goal." });
-    handleCoordinationSet({ key: "compact.maxPerAgent", value: 3 }, deps);
-    handleCoordinationSet({ key: "compact.enabled", value: false }, deps);
-    expect(alerts.list({ open: true }).map((alert) => alert.subject)).toEqual(["compact", "handoff"]);
-    handleCoordinationSet({ key: "compact.enabled", value: true }, { ...deps, now: () => LATER });
-    expect(alerts.list({ open: true }).map((alert) => alert.key)).toEqual([alertKeyOf("coordination-off", null, "handoff")]);
-    expect(alerts.get(alertKeyOf("coordination-off", null, "compact"))?.clearedAt).toBe(LATER.toISOString());
-  });
 });
 
-describe("the crossing rule (change-008 C2): tokens per turn only where the counts cover the turn, else the context share", () => {
-  const S = DEFAULT_COORDINATION_SETTINGS;
-  const usage = (model: string, input: number, cached: number, context?: { used: number; max: number }): Usage => ({
-    inputTokens: input,
-    cachedInputTokens: cached,
-    outputTokens: 100,
-    costUsd: null,
-    costBasis: "unavailable",
-    model,
-    pricesUpdatedAt: null,
-    ...(context === undefined ? {} : { contextUsed: context.used, contextMax: context.max }),
-  });
-  const workerTurn = (model: string, input: number, cached: number, context?: { used: number; max: number }) =>
-    turnTokensOf(turn({ agentId: WORKER, role: "worker", at: at(1), turnId: "t-1", toolCalls: 12, usage: usage(model, input, cached, context) }));
+// Simplification plan §4.7 (ADR-053 decision 1): the Orchestrator's advice cadence and the governor are retired.
+describe("the retired advice and governor keys, and the rollback guarantee (simplification plan §4.7)", () => {
+  const ORCHESTRATOR_KEYS = ["advice.everyFinished", ...RETIRED_GOVERNOR_KEYS];
 
-  it("a Claude Worker turn at 5,700,000 tokens read crosses; a Codex Worker turn at 5,700,000 does not; a Codex turn at a context share of 0.5 does", () => {
-    const claude = workerTurn("claude-opus-5", 200_000, 5_500_000, { used: 60_000, max: 1_000_000 });
-    expect(claude).toMatchObject({ provider: "claude", coverage: "turn", tokensRead: 5_700_000 });
-    expect(compactCrossingOf("worker", claude, S)).toEqual({ figure: "tokensPerTurn", value: 5_700_000, threshold: 5_700_000 });
-
-    const codex = workerTurn("gpt-5.6-sol", 5_700_000, 5_000_000, { used: 100_000, max: 258_400 });
-    expect(codex).toMatchObject({ provider: "codex", coverage: "last-call", tokensRead: 5_700_000 });
-    expect(compactCrossingOf("worker", codex, S)).toBeNull();
-
-    const codexHalfFull = workerTurn("gpt-5.6-sol", 129_200, 120_000, { used: 129_200, max: 258_400 });
-    expect(codexHalfFull.contextShare).toBe(0.5);
-    expect(compactCrossingOf("worker", codexHalfFull, S)).toEqual({ figure: "contextShare", value: 0.5, threshold: 0.5 });
+  it("reads compaction and handoff off whatever a file stores, ignores the retired guard's record, and carries it through a write", () => {
+    const guard = { compact: { countsFrom: NOW.toISOString(), switchedOff: { at: NOW.toISOString(), met: 6, checked: 10 } }, handoff: { countsFrom: null, switchedOff: { at: NOW.toISOString(), met: 1, checked: 10 } } };
+    writeFile({
+      version: 1,
+      compact: { enabled: true, managerTokensPerTurn: 500_000, workerTokensPerTurn: 6_000_000, contextShare: 0.4, maxPerAgent: 3 },
+      handoff: { enabled: true, requestTokens: 120_000_000, maxPerRequest: 1 },
+      guard,
+    });
+    expect(store().read()).toMatchObject({ compact: { enabled: false }, handoff: { enabled: false } });
+    expect(store().read()).not.toHaveProperty("guard");
+    store().set({ key: "line.supervised", value: false });
+    const body = JSON.parse(fileBytes()!) as Record<string, unknown>;
+    expect(body["compact"]).toEqual({ enabled: false });
+    expect(body["handoff"]).toEqual({ enabled: false });
+    expect(body["guard"]).toEqual(guard);
+    // The owner's RPC answers the switches only, never a carried section.
+    expect(handleCoordinationSettings(deps).settings).not.toHaveProperty("guard");
   });
 
-  it("judges each role by its own threshold, and an OpenCode turn like a Codex one", () => {
-    const turnOf = (tokensRead: number, coverage: "turn" | "last-call" | "unknown", contextShare: number | null = null) => ({ coverage, tokensRead, contextShare });
-    expect(compactCrossingOf("manager", turnOf(390_000, "turn"), S)).toEqual({ figure: "tokensPerTurn", value: 390_000, threshold: 390_000 });
-    expect(compactCrossingOf("manager", turnOf(389_999, "turn"), S)).toBeNull();
-    expect(compactCrossingOf("worker", turnOf(390_000, "turn"), S)).toBeNull();
-    const openCode = workerTurn("opencode/big-pickle", 10, 6_000_000, { used: 90_000, max: 200_000 });
-    expect(openCode.coverage).toBe("last-call");
-    expect(compactCrossingOf("worker", openCode, S)).toBeNull();
-    expect(compactCrossingOf("worker", turnOf(9_000_000, "unknown", 0.2), S)).toBeNull();
-    expect(compactCrossingOf("manager", turnOf(10, "last-call", 0.6), S)).toEqual({ figure: "contextShare", value: 0.6, threshold: 0.5 });
-  });
-
-  it("counts either figure on Claude, tokens first; a turn without a reported context is judged by its tokens alone", () => {
-    const both = { coverage: "turn" as const, tokensRead: 6_000_000, contextShare: 0.7 };
-    expect(compactCrossingOf("worker", both, S)?.figure).toBe("tokensPerTurn");
-    expect(compactCrossingOf("worker", { ...both, tokensRead: 100_000 }, S)).toEqual({ figure: "contextShare", value: 0.7, threshold: 0.5 });
-    expect(compactCrossingOf("worker", { ...both, tokensRead: 100_000, contextShare: null }, S)).toBeNull();
-    expect(compactCrossingOf("worker", { coverage: "turn", tokensRead: null, contextShare: null }, S)).toBeNull();
-    // The owner's thresholds, not the defaults, decide.
-    const owner = { compact: { ...S.compact, workerTokensPerTurn: 8_000_000, contextShare: 0.8 } };
-    expect(compactCrossingOf("worker", both, owner)).toBeNull();
-  });
-
-  it("a request crosses handoff.requestTokens when its tokens read since it started or its last handoff reach it", () => {
-    expect(handoffCrossingOf(150_000_000, S)).toEqual({ figure: "requestTokens", value: 150_000_000, threshold: 150_000_000 });
-    expect(handoffCrossingOf(149_999_999, S)).toBeNull();
-    expect(handoffCrossingOf(null, S)).toBeNull();
-    expect(handoffCrossingOf(120_000_000, { handoff: { ...S.handoff, requestTokens: 100_000_000 } })?.threshold).toBe(100_000_000);
+  it("refuses advice.everyFinished and every governor.* key with E_COORDINATION_INVALID and why, writing nothing; a stored decision on one still parses", () => {
+    expect(RETIRED_COORDINATION_KEYS).toEqual(expect.arrayContaining(ORCHESTRATOR_KEYS));
+    expect(RETIRED_GOVERNOR_KEYS.length).toBeGreaterThan(0);
+    for (const key of RETIRED_GOVERNOR_KEYS) expect(key).toMatch(/^governor\./);
+    for (const key of ORCHESTRATOR_KEYS) {
+      expect(coordinationRuleOf(key), key).toBeNull();
+      expect(COORDINATION_KEYS as readonly string[], key).not.toContain(key);
+      expect(liveCoordinationChangeSchema.safeParse({ key, value: 5 }).success, key).toBe(false);
+      expect(coordinationChangeSchema.safeParse({ key, value: 5 }).success, key).toBe(true);
+      expect(codeOf(() => handleCoordinationSet({ key, value: 5 }, deps)), key).toBe("E_COORDINATION_INVALID");
+      expect(() => handleCoordinationSet({ key, value: 5 }, deps)).toThrow(
+        `${key} no longer exists: the Orchestrator and its governor are retired, and the mission's Main coordinates; nothing was saved`,
+      );
+    }
+    // With no file, none is created.
+    expect(existsSync(file())).toBe(false);
+    // With a file, its bytes stay as they are.
+    handleCoordinationSet(size(200_000), deps);
+    const before = fileBytes();
+    for (const key of ORCHESTRATOR_KEYS) {
+      for (const value of [0, 5, 30]) {
+        expect(codeOf(() => handleCoordinationSet({ key, value }, deps)), `${key} ${value}`).toBe("E_COORDINATION_INVALID");
+        expect(codeOf(() => store().set({ key, value })), `${key} ${value}`).toBe("E_COORDINATION_INVALID");
+      }
+    }
+    expect(fileBytes()).toBe(before);
+    expect(JSON.parse(before!)).toMatchObject({ version: 1, compact: { enabled: false }, handoff: { enabled: false } });
   });
 });

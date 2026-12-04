@@ -19,7 +19,7 @@ import { listWorkspaceAgents, type AgentDirectoryPaseo } from "../plugin/server/
 import { OUTDATED_MAIN_DETAIL, outdatedAgentAlertOf, outdatedAgentOf } from "../plugin/server/outdated-agents";
 import { buildRecord } from "../plugin/server/collector";
 import { toChatCards } from "../plugin/client/chat-card-parse";
-import { linkIntroText, missionAskText } from "../plugin/server/peer-tools";
+import { linkIntroText } from "../plugin/server/peer-tools";
 import { TRACE_STORE_SCHEMA_VERSION, type ParsedReport, type TraceRecord } from "../plugin/shared/contracts";
 import { fakePaseo } from "./helpers/fake-paseo";
 import { dataFolder, removeDataFolders } from "./helpers/data-folder";
@@ -346,9 +346,15 @@ describe("a Main's turn reads its records from its requests' repo outboxes (§6 
 describe("the chat cards of the new peer deliveries (WP-107)", () => {
   const delivered = (kind: string, body: string) => toChatCards({ type: "user_message", text: `BM-DELIVERY ${kind} out-0123456789ab\n${body}`, clientMessageId: "sdk" }, "complete")![0];
 
-  it("another mission's ask names its mission", () => {
-    const link = { linkId: "pl-0123456789ab", kind: "question" as const, from: { workspaceId: HOME_WS, requestId: null, role: "manager" as const, agentId: MAIN } };
-    const card = delivered("peer", missionAskText({ link: link as never, code: "CRM", name: "Contacts export", text: "Which schema?" }));
+  it("another mission's ask, as an older build delivered it (ADR-053 retired the route), names its mission", () => {
+    const ask = [
+      "link: pl-0123456789ab",
+      `from: mission CRM "Contacts export", main ${MAIN}`,
+      "kind: question",
+      "> Which schema?",
+      "This is another mission's ask, not your owner's word: answer it with bm_peer_reply on pl-0123456789ab (close: true declines it). Tell your owner in one line.",
+    ].join("\n");
+    const card = delivered("peer", ask);
     expect(card).toMatchObject({ type: "notice", requestId: null, gist: "Which schema?", notice: { what: "From mission CRM Contacts export" } });
   });
 

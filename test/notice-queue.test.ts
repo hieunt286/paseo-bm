@@ -378,6 +378,30 @@ describe("enqueue", () => {
       expect(cleared.events).toEqual([]);
     });
 
+    it("onReplaced fires for a queued notice a newer one of its kind replaces — by enqueue, a batch item or a retarget — never for a cleared one", async () => {
+      const { paseo, queue } = world({ mgr: { status: "running" }, wrk: { status: "running" } });
+      const events: string[] = [];
+      const onReplaced = (name: string) => (target: string, kind: string) => events.push(`${name} replaced ${target} ${kind}`);
+      await queue.enqueue("wrk", "BM-TOOLS", "old", paseo, { onReplaced: onReplaced("old") });
+      await queue.enqueue("wrk", "BM-TOOLS", "new", paseo, { onReplaced: onReplaced("new") });
+      expect(events).toEqual(["old replaced wrk BM-TOOLS"]);
+      const batch = { name: "BM-UPDATES", compose: (lines: readonly string[]) => lines.join("\n") };
+      await queue.enqueueBatch("mgr", batch, [{ key: "stall", line: "first", callbacks: { onReplaced: onReplaced("item") } }], paseo);
+      await queue.enqueueBatch("mgr", batch, [{ key: "stall", line: "second" }], paseo);
+      expect(events.at(-1)).toBe("item replaced mgr BM-UPDATES:stall");
+      // A notice moved onto a target that holds one of its kind replaces it.
+      await queue.enqueue("mgr", "BM-TOOLS", "the Main's", paseo, { onReplaced: onReplaced("main") });
+      await queue.retarget("wrk", "mgr", paseo);
+      expect(events.at(-1)).toBe("main replaced mgr BM-TOOLS");
+      await queue.enqueue("mgr", "BM-TOOLS", "newest", paseo);
+      expect(events.at(-1)).toBe("new replaced mgr BM-TOOLS");
+      expect(events).toHaveLength(4);
+      const cleared: string[] = [];
+      await queue.enqueue("mgr", "BM-SETTINGS", "settings", paseo, { onReplaced: () => cleared.push("replaced") });
+      queue.clear();
+      expect(cleared).toEqual([]);
+    });
+
     it("a throwing callback costs one log line and nothing else", async () => {
       const { paseo, sends, logs, queue } = world({ mgr: { status: "idle" } });
       const outcome = await queue.enqueue("mgr", "BM-TOOLS", "tools", paseo, {

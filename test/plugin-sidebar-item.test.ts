@@ -49,7 +49,11 @@ function draw(onOpen = vi.fn()) {
 
 describe("Beads Manager sidebar item", () => {
   it("shows live attention and update indicators, accessibility text, and navigation", async () => {
-    state.decisions = [{ id: "decision-1" }];
+    // A retired mechanism's stored card (an Orchestrator's, ADR-053 decision 1) needs nobody: it is not counted.
+    state.decisions = [
+      { id: "q:req-20260929T073348Z:Q1", options: [] },
+      { id: "o:3f1c2b9a-0d4e-4c55-9f00-1234567890ab", options: [] },
+    ];
     state.alerts = [{ key: "alert-1" }];
     state.updateAvailable = true;
     const { tree, onOpen } = draw();

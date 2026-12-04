@@ -7,7 +7,9 @@
  * oldest first.
  *
  * - **An entry** is one compaction the plugin started (`compaction.ts`): its
- *   target (a Manager or a Worker of a project), the provider that decides the
+ *   target (a mission's Main; an older build's file may also hold a Worker's
+ *   or another Manager's, which this build only reads — ADR-053 decision 6),
+ *   the provider that decides the
  *   command's form, the intervention it is logged as, its reason (the
  *   crossing in words, masked, one line) and where its sequence stands (`compaction.ts`): `waiting` for
  *   the target's idle moment after a safe point, `compacting` once the
@@ -18,8 +20,7 @@
  *   entry past its bound reads as ended (`staleEndingOf`) until a write
  *   records it.
  * - **Its compactions so far** (`sentCompactionsOf`) are the entries whose
- *   `/compact` went out: they count toward `compact.maxPerAgent` and key the
- *   `threshold.crossed` cycle (design §G.7).
+ *   `/compact` went out: they key the `threshold.crossed` cycle (design §G.7).
  * - **The send log** (`sent`) is what the plugin sent an agent for a
  *   compaction — the `/compact` and its `BM-STATE` — as the agent, the time
  *   and a SHA-256 of the text, never the text. Paseo stores the plugin's
@@ -44,11 +45,10 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { COMPACTION_PROVIDERS } from "../shared/coordination";
-import { INTERVENTION_WINDOW_MS } from "../shared/interventions";
+import { COMPACTION_PROVIDERS, INTERVENTION_WINDOW_MS } from "../shared/coordination";
 import { timeOrNull } from "../shared/time";
 import { capBy, createJsonFileStore, entriesOf } from "./data-files";
-import { ORCHESTRATOR_DIR_NAME } from "./orchestrator-store";
+import { ORCHESTRATOR_DIR_NAME } from "./data-home";
 
 export const COMPACTIONS_FILE = "compactions.json";
 /** The file format this build reads and writes. */

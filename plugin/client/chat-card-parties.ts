@@ -17,9 +17,9 @@ export interface Party {
   title: string | null;
 }
 
-/** A peer's role as a card names it; an agent without a known role has none. */
+/** A peer's role as a card names it; an agent without a known role (or a retired Orchestrator still on record, ADR-053 decision 1) has none. */
 function chatRoleOf(role: ChatPeer["role"]): ChatRole | null {
-  return role === "unknown" ? null : role;
+  return role === "manager" || role === "worker" || role === "reviewer" ? role : null;
 }
 
 /** A peer as a party of a card; `fallback` is its role when the peer is unknown or has none. */

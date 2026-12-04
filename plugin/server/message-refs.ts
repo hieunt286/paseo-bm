@@ -1,7 +1,7 @@
 /**
  * The references of a typed message (delivery line design §9.1; ADR-035
  * decision 8): `refs` names contracts at a version (`C2@v3`), outbox records
- * (`out-…`) and decisions (`q:…`, `m:…`, an arbitration `arb-…`), and each
+ * (`out-…`) and decisions (`q:…`, `m:…`), and each
  * id is checked here against the store that holds it — the missions of the
  * message, every workspace's outbox, the decision stores — with one refusal
  * line per unknown id. The act's own rules are here too: `agree` needs a
@@ -13,7 +13,6 @@
 import { DECISION_ID_PATTERN } from "../shared/decisions";
 import type { MessageAct, MessageRefs } from "../shared/bm-tools";
 import { createDecisionStore } from "./decision-store";
-import { ARBITRATION_ID_PATTERN, createArbitrationStore } from "./governor-conflicts";
 import { createMissionDecisionStore, isMissionDecisionId } from "./mission-decisions";
 import { createMissionStore, type Mission, type MissionContract } from "./mission-store";
 import { createOutbox } from "./outbox";
@@ -61,7 +60,6 @@ const recordKnown = (home: string, id: string): boolean => {
 const decisionKnown = (home: string, id: string): boolean => {
   try {
     if (isMissionDecisionId(id)) return createMissionDecisionStore(home).get(id) !== null;
-    if (ARBITRATION_ID_PATTERN.test(id)) return createArbitrationStore(home).get(id) !== null;
     return DECISION_ID_PATTERN.test(id) && createDecisionStore(home).get(id) !== null;
   } catch {
     return false;

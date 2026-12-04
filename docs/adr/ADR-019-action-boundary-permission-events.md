@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | **Accepted** (2026-09-30) for Claude and Codex, OpenCode keeping detection — decided by Claude under the owner's delegation, 2026-09-30, from the [spike report](../archive/operations/paseo-bm-action-boundary-spike-20260930.md) (see "Decision record"). Proposed 2026-09-29, direction approved by the owner with the autonomy design |
+| Status | **Superseded** by [ADR-053](ADR-053-one-coordinator-one-authority-rule-enforced-session-size.md) decision 4 (2026-12-03): no action boundary. Was **Accepted** (2026-09-30) for Claude and Codex, OpenCode keeping detection — decided by Claude under the owner's delegation, 2026-09-30, from the [spike report](../archive/operations/paseo-bm-action-boundary-spike-20260930.md) (see "Decision record"). Proposed 2026-09-29, direction approved by the owner with the autonomy design |
 | Date | 2026-09-29 |
 | Owner | hieu.nt10 |
 | Supersedes (if accepted) | [ADR-016](ADR-016-orchestrator-coordinates-workers-live.md) decision 1's `danger` and `outside` signals as the safety mechanism (they stay as detection) |

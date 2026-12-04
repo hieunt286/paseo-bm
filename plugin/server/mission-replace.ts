@@ -28,22 +28,24 @@
  *
  * Then, the replacement complete: the old Main's proposed answers and proposed
  * mission start are dropped (one log line), the notice queue moves what it
- * holds for the old Main to the successor (`noticeQueue.retarget`), and every
+ * holds for the old Main to the successor (`noticeQueue.retarget`), every
  * `pending` outbox record addressed to an earlier Main
  * is delivered again, so it resolves to the successor (`outbox.ts`
- * `mainTargetOf`) — the ones a drop held while the mission had no live Main.
+ * `mainTargetOf`) — the ones a drop held while the mission had no live Main —
+ * and every note an earlier Main has not read yet (a no-turn record without
+ * `shownAt`, ADR-053 decision 7) is addressed to the successor
+ * (`retargetNote`), so its next wake carries it.
  *
  * Nothing here archives, stops or deletes an agent (ADR-005). Never throws:
  * every failure past step 1 is one log line, and the replacement goes on.
  */
 import { PARENT_AGENT_LABEL, listAllAgents, parentOf, roleOfAgent } from "./agent-role";
 import { createBindingStore, type BindingStore } from "./agent-bindings";
-import { BM_TOOL_NAMES } from "../shared/bm-tool-names";
 import { createMissionRoster } from "./mission-roster";
 import { REPLACED_BY_LABEL } from "./fallback-detect";
 import { createMissionStore, journalQuietly, type Mission } from "./mission-store";
 import { noticeQueue, type NoticePaseo, type NoticeQueue } from "./notice-queue";
-import { createOutbox, deliverRecord, isOpenRecord } from "./outbox";
+import { createOutbox, deliverRecord, isNoTurnRecord, isOpenRecord } from "./outbox";
 import { setAgentLabel, setAgentTitle, type CliResult, type PaseoCliDeps } from "./paseo-cli";
 import { dropProposedAnswersOf } from "./proposed-answers";
 import { dropProposedMissionStartOf } from "./proposed-mission-starts";
@@ -75,7 +77,7 @@ export interface ReplaceMainDeps {
 }
 
 export type ReplaceMainResult =
-  | { ok: true; replaced: string | null; requests: number; workers: string[]; moved: number; redelivered: number }
+  | { ok: true; replaced: string | null; requests: number; workers: string[]; moved: number; redelivered: number; notes: number }
   | { ok: false; reasons: string[] };
 
 /** The live agents with their labels; null when Paseo cannot be read (then every agent counts as live). */
@@ -171,7 +173,7 @@ async function replaceMainNow(missionId: string, newMainId: string, reason: Miss
   const store = createMissionStore(home, deps.now === undefined ? {} : { now: deps.now });
   const mission = store.get(missionId);
   if (mission === null) return { ok: false, reasons: [`unknown mission ${missionId}`] };
-  if (mission.mainId === newMainId) return { ok: true, replaced: null, requests: 0, workers: [], moved: 0, redelivered: 0 };
+  if (mission.mainId === newMainId) return { ok: true, replaced: null, requests: 0, workers: [], moved: 0, redelivered: 0, notes: 0 };
   if (deps.expectedOld !== undefined && mission.mainId !== deps.expectedOld) {
     return { ok: false, reasons: [`the mission's Main changed meanwhile (it is ${mission.mainId ?? "none"}, not ${deps.expectedOld ?? "none"})`] };
   }
@@ -236,15 +238,24 @@ async function replaceMainNow(missionId: string, newMainId: string, reason: Miss
     moved = await queue.retarget(old, newMainId, paseo);
   }
   const outbox = createOutbox(home);
+  let notes = 0;
   // Every workspace: a mission link's records live in the home, a request's in its repo.
   for (const workspaceId of outbox.workspaces()) {
     for (const record of outbox.list(workspaceId).filter((entry) => isOpenRecord(entry) && earlier.has(entry.to))) {
       await deliverRecord(workspaceId, record, { home, queue, log, ...(paseo !== undefined ? { paseo } : {}), ...(deps.now !== undefined ? { now: deps.now } : {}) });
       redelivered += 1;
     }
+    // ADR-053 decision 7: the notes an earlier Main has not read yet head the successor's next wake instead.
+    for (const record of outbox.list(workspaceId).filter((entry) => isNoTurnRecord(entry) && entry.shownAt === undefined && earlier.has(entry.to))) {
+      try {
+        if (outbox.retargetNote(workspaceId, record.id, newMainId)?.to === newMainId) notes += 1;
+      } catch (error) {
+        log(`[paseo-bm] the note ${record.id} for Main ${record.to} could not move to ${newMainId}: ${errorText(error)}`);
+      }
+    }
   }
   log(`[paseo-bm] ${newMainId} is the Main of mission ${mission.code} now (${reason}${old === null ? "" : `, replacing ${old}`}).`);
-  return { ok: true, replaced: old, requests, workers: [...workers], moved, redelivered };
+  return { ok: true, replaced: old, requests, workers: [...workers], moved, redelivered, notes };
 }
 
 /**
@@ -282,9 +293,6 @@ export async function reassignRequests(
  * nothing was read (ADR-051 decision 3).
  */
 export const MAIN_READ_TOOLS: ReadonlySet<string> = new Set(["bm_mission", "bm_decisions", "bm_repo", "bm_peers", "bm_memory"]);
-
-/** Every other Manager tool writes or sends: a replaced Main's call of one is refused, and nothing was done (§3.6). */
-export const MAIN_WRITE_TOOLS: ReadonlySet<string> = new Set(BM_TOOL_NAMES.manager.filter((tool) => !MAIN_READ_TOOLS.has(tool)));
 
 /**
  * Why a Manager's tool call is refused because another Main holds its mission

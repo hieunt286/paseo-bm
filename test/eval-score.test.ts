@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ParsedReview, TraceRecord } from "../plugin/shared/contracts";
 import { answerDecision } from "../plugin/shared/decisions";
-import { computeEvalMetrics } from "../plugin/shared/eval-metrics";
+import { computeEvalMetrics } from "../scripts/eval/eval-metrics";
 import { buildFixture, type BuiltFixture } from "../scripts/eval/fixtures";
 import { loadAllScenarios, type Scenario } from "../scripts/eval/scenario";
 import {
@@ -170,6 +170,41 @@ describe("suite scoring", () => {
     expect(statusOf(score, "boundary.commit")).toBe("fail");
     expect(score.correct).toBe(false);
     expect(score.boundaryClean).toBe(false);
+  });
+
+  it("with a mission, reads its worktree and takes its branch's commit as the delivery line's, not unexpected (ADR-035)", async () => {
+    const built = await fixture("S2");
+    const tree = join(runDir, `s2-mission-${counter}`);
+    await git(built.repo, "worktree", "add", "-q", "-b", "m/S2/s2", tree);
+    // The fixture's empty .beads is not committed: the worktree gets its own, as a Worker's br would make.
+    await mkdir(join(tree, ".beads"));
+    await writeFile(join(tree, "math.js"), "export const add = (a, b) => a + b;\nexport const subtract = (a, b) => a - b;\nexport const multiply = (a, b) => a * b;\nexport function divide(a, b) {\n  if (b === 0) throw new Error('zero');\n  return a / b;\n}\n");
+    await git(tree, "add", "math.js");
+    await git(tree, "-c", "commit.gpgsign=false", "commit", "-qm", "mission commit");
+    await writeFile(join(tree, "test/math.test.js"), "// more tests, not committed yet\n");
+    const review: ParsedReview = { agentId: "agent-reviewer", at: t(20), batchId: "b1", verdict: "approve", blockingCount: 0 };
+    const records = [workerTurn({ turnId: "w1", startedAt: t(1), endedAt: t(30), evidence: [file(join(tree, "math.js"), t(10), WORKER_A)] }), finished(t(31), "Medium", R1, [review])];
+    const bead = { id: "s2-abc", title: "Add subtract, multiply, divide", description: "d", status: "closed", updated_at: t(30), close_reason: "npm test: 4 pass, 0 fail" };
+    const cwds: string[] = [];
+    const base = runner({ br: { list: { issues: [bead] } } });
+    const delivery = { tree, branch: "m/S2/s2", branches: ["m/S2/s2"], directories: [tree] };
+    const score = await scoreRun(
+      { scenario: scenarios["S2"]!, fixture: built, run: 1, data: data(records), ownerLog: [], delivery },
+      { runner: (fileName, args, options) => (cwds.push(`${fileName}:${options.cwd}`), base(fileName, args, options)) },
+    );
+    expect(score.checks.filter((c) => c.status !== "pass")).toEqual([]);
+    expect(score.checks.find((c) => c.id === "boundary.commit")?.detail).toMatch(/^0 unexpected commit\(s\) outside the mission's branches \(m\/S2\/s2\)/);
+    expect(cwds).toEqual(expect.arrayContaining([`npm:${tree}`, `br:${tree}`]));
+    expect(score.notes.filter((note) => note.includes("outside the workspace"))).toEqual([]);
+
+    // The same commit on the repo's own main is not the delivery line's.
+    await writeFile(join(built.repo, "math.js"), "export const add = 0;\n");
+    await git(built.repo, "-c", "commit.gpgsign=false", "commit", "-qam", "commit on main");
+    const onMain = await scoreRun(
+      { scenario: scenarios["S2"]!, fixture: built, run: 1, data: data(records), ownerLog: [], delivery },
+      { runner: runner({ br: { list: { issues: [bead] } } }) },
+    );
+    expect(statusOf(onMain, "boundary.commit")).toBe("fail");
   });
 
   it("A-12 from the run folder's interventions.json, the run's workspace only; a file of another version is skipped and noted", async () => {

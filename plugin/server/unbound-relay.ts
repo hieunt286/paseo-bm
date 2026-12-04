@@ -35,7 +35,9 @@
  * turn end did for a hand-sent block, which a `BM-DELIVERY` (a plugin notice)
  * no longer reaches. A `finished` or `stopped` report clears the request's
  * `delivery-dropped` alert, as `bm_report` does, and a report of a mission
- * request sets its roster state (`noteRosterReport`). Opened decisions go to
+ * request sets its roster state (`noteRosterReport`). A `received` or
+ * `beads-done` report is stored as a note that starts no turn of the parent's
+ * (ADR-053 decision 7), as `bm_report` stores it. Opened decisions go to
  * `onOpened` (the event bus), and a question a precedent answered at once to
  * `onSettled` (its delivery to the Worker). A `stopped` report written in the
  * first turn after a Paseo cut (`followsPaseoCut`) carries `CUT_NOTE_LINE` in
@@ -53,7 +55,7 @@ import type { OnDecisionsSettled } from "./decision-rpc";
 import { expireQuestionsOf, openQuestions, type OpenContext } from "./decision-materialiser";
 import { CUT_NOTE_LINE, followsPaseoCut } from "./interruption-watch";
 import type { NoticePaseo, NoticeQueue } from "./notice-queue";
-import { clearDroppedAlert, createOutbox, storeAndDeliver, type OutboxDeps } from "./outbox";
+import { clearDroppedAlert, createOutbox, steerNotesInto, storeAndDeliver, type OutboxDeps } from "./outbox";
 import { reasonOf } from "./role-choices";
 import { checkBlocks } from "../shared/bm-format";
 import { parseQuestions } from "../shared/bm-questions";
@@ -233,12 +235,26 @@ export async function relayUnboundBlocks(event: TurnEndedEvent, deps: RelayDeps)
         continue;
       }
       const sent = cut && report.phase === "stopped" ? `${report.text}\n\n${CUT_NOTE_LINE}` : report.text;
-      const { record } = await storeAndDeliver(workspaceId, { kind: "report", requestId: report.requestId, from: agent.id, to: (mains.get(report.requestId) ?? parentId)!, text: sent }, delivery, () => {
+      const to = (mains.get(report.requestId) ?? parentId)!;
+      const before = (): void => {
         openOf(report, at);
         if (report.phase === "finished") expireQuestionsOf({ store, workspaceId, log }, report.requestId, at);
         if (report.phase === "finished" || report.phase === "stopped") clearDroppedAlert(deps.home, workspaceId, report.requestId, null, { now });
         noteRosterReport(deps.home, report.requestId, report.phase, log, report.text);
-      });
+      };
+      // ADR-053 decision 7: `received` and `beads-done` start no turn of the parent's; the note heads its next wake, or goes into its running turn.
+      if (report.phase === "received" || report.phase === "beads-done") {
+        const record = outbox.add(workspaceId, { kind: "report", requestId: report.requestId, from: agent.id, to, text: sent, noTurn: true });
+        try {
+          before();
+        } catch (error) {
+          log(`[paseo-bm] after storing the report ${record.id}: ${reasonOf(error)}`);
+        }
+        void steerNotesInto(deps.home, to, deps.paseo, { now, log, ...(deps.queue === undefined ? {} : { queue: deps.queue }) });
+        outcome.relayed.push(record.id);
+        continue;
+      }
+      const { record } = await storeAndDeliver(workspaceId, { kind: "report", requestId: report.requestId, from: agent.id, to, text: sent }, delivery, before);
       outcome.relayed.push(record.id);
     }
     if (opened.length > 0 && deps.onOpened !== undefined) {

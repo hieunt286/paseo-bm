@@ -12,9 +12,8 @@
  * index of the repo's live entries, newest first (`MEMORY_INDEX_ENTRIES`,
  * text cut at `MEMORY_INDEX_TEXT`); a `query` gives the matching entries in
  * full (`MEMORY_QUERY_ENTRIES`), an `id` one entry; `retired: true` adds the
- * retired ones with why. The owner's precedents that hold there
- * (`precedent-store.ts`) follow as `precedent` entries — read through, never
- * copied. The owner's answers to a request's questions
+ * retired ones with why. The owner's precedents are retired (ADR-053
+ * decision 3), so none follows. The owner's answers to a request's questions
  * are added by the decision store (`decision-store.ts`, `ownerAnswerEntryOf`).
  *
  * Common rules (§7.15): a refusal is one line per reason and changes nothing;
@@ -31,13 +30,11 @@ import type { ServerToolAnswer, ServerTools } from "./decision-tools";
 import { MAX_ACTIVE_MEMORY, createMemoryStore, scopeOf, type MemoryEntry, type MemoryKind, type MemoryRetirement, type MemoryScope } from "./memory-store";
 import { createMissionStore, journalQuietly, type Mission } from "./mission-store";
 import { NOT_A_MAIN_MESSAGE, missionOfMain } from "./mission-tools";
-import { Refusal } from "./orchestrator-tool-context";
 import { directoryIn, listedWorkspaces, type DashboardPaseo } from "./paseo-directory";
 import { inCharter, placementOf, repoKeyOf } from "./placements";
-import { createPrecedentStore } from "./precedent-store";
 import { repoIn, type GitRunner } from "./repo-tool";
 import { readWorkspaceMeta } from "./trace-store";
-import { actingTools, answered, boundAs, fixThese, refused, withoutNulls, type BoundCaller } from "./tool-kit";
+import { Refusal, actingTools, answered, boundAs, fixThese, refused, withoutNulls, type BoundCaller } from "./tool-kit";
 
 const NOTHING = "Nothing was read or changed.";
 /** The live entries an index read shows, newest first (§18.3). */
@@ -46,8 +43,6 @@ export const MEMORY_INDEX_ENTRIES = 80;
 export const MEMORY_INDEX_TEXT = 160;
 /** The entries a query read shows in full, newest first. */
 export const MEMORY_QUERY_ENTRIES = 20;
-/** The owner's precedents an index read shows, newest first; a query finds the others. */
-export const MEMORY_INDEX_PRECEDENTS = 20;
 /** A caller that is neither a Main nor a bound Worker. */
 export const MEMORY_NOT_BOUND_MESSAGE = `bm_memory and bm_repo are only for a Main or a Worker paseo-bm created with its own tools. ${NOTHING}`;
 
@@ -182,16 +177,6 @@ export function createMemoryTools(deps: MemoryToolDeps): MemoryTools {
     if (input.op === "read") {
       const live = store.live(project);
       const retired = store.retired(project);
-      const precedents = createPrecedentStore(home)
-        .active(now(), project)
-        .map((precedent): ShownEntry => ({
-          id: precedent.id,
-          kind: "precedent",
-          text: `${precedent.subject}: ${precedent.text}`,
-          source: precedent.sourceDecisionId ?? "the owner's Settings",
-          by: "owner",
-          at: precedent.createdAt,
-        }));
       const counts = { project, live: live.length, retired: retired.length, limit: MAX_ACTIVE_MEMORY };
       if (input.id !== undefined) {
         const found = live.find((entry) => entry.id === input.id);
@@ -201,18 +186,15 @@ export function createMemoryTools(deps: MemoryToolDeps): MemoryTools {
       }
       const pool = newestFirst([...live.map((entry) => shown(entry)), ...(input.retired === true ? retired.map(({ entry, retirement }) => shown(entry, retirement)) : [])]);
       if (input.query !== undefined) {
-        const hits = [...pool, ...precedents].filter((entry) => matches(entry, input.query));
+        const hits = pool.filter((entry) => matches(entry, input.query));
         const entries = hits.slice(0, MEMORY_QUERY_ENTRIES);
         return answered({ ...counts, entries, ...(hits.length > entries.length ? { more: hits.length - entries.length } : {}) });
       }
       const index = pool.slice(0, MEMORY_INDEX_ENTRIES).map(indexed);
-      const shownPrecedents = newestFirst(precedents).slice(0, MEMORY_INDEX_PRECEDENTS);
       return answered({
         ...counts,
         index,
         ...(pool.length > index.length ? { more: `${pool.length - index.length} older entries: read with a query or an id` } : {}),
-        precedents: shownPrecedents,
-        ...(precedents.length > shownPrecedents.length ? { precedentsMore: `${precedents.length - shownPrecedents.length} older precedents: read with a query` } : {}),
       });
     }
     if (input.op === "add") {
@@ -280,7 +262,7 @@ export function createMemoryTools(deps: MemoryToolDeps): MemoryTools {
     const own = repoKeyOf(home, worker.workspaceId);
     const project = repoKeyOf(home, input.project ?? worker.workspaceId);
     if (project !== own) {
-      return refused(`bm_memory reads and adds to your own repo's memory only (${own}); ask another repo with bm_ask_project. ${NOTHING}`);
+      return refused(`bm_memory reads and adds to your own repo's memory only (${own}); in a mission, ask your Main about another repo with bm_ask_project. ${NOTHING}`);
     }
     return memory(input, project, { role: "worker", agentId: worker.agentId, missionId: worker.missionId ?? null });
   };

@@ -6,9 +6,9 @@ import { clearBindingCache } from "../plugin/server/agent-bindings";
 import { clearJsonFileCache } from "../plugin/server/data-files";
 import { createMissionStore } from "../plugin/server/mission-store";
 import { handOverMain, handleMissionEnsure, type MissionsPaseo } from "../plugin/server/missions-home";
-import { MAIN_READ_TOOLS, MAIN_WRITE_TOOLS, replaceMain, replacedMainRefusalOf } from "../plugin/server/mission-replace";
+import { MAIN_READ_TOOLS, replaceMain, replacedMainRefusalOf } from "../plugin/server/mission-replace";
 import { BM_TOOL_NAMES } from "../plugin/shared/bm-tool-names";
-import { DEFAULT_COORDINATION_SETTINGS, mainContextCrossingOf, mainContextHardOf } from "../plugin/shared/coordination";
+import { DEFAULT_COORDINATION_SETTINGS, mainContextCrossingOf } from "../plugin/shared/coordination";
 import { fakePaseo, type FakeAgent } from "./helpers/fake-paseo";
 import { fakeCli } from "./helpers/fake-cli";
 import { roleAliases, roleProfiles } from "./helpers/roles";
@@ -76,19 +76,6 @@ describe("the Main's figure (design §3.1, §3.2)", () => {
     expect(mainContextCrossingOf({ context: { tokens: 590_000 }, contextShare: 0.59 }, settings)).toEqual({ figure: "contextTokens", value: 590_000, threshold: 150_000 });
   });
 
-  it("the hard figure: hardShare of the window or contextTokens ÷ contextShare × hardShare, whichever holds", () => {
-    expect(mainContextHardOf({ context: { tokens: 0 }, contextShare: 0.84 }, settings)).toBe(false);
-    expect(mainContextHardOf({ context: { tokens: 0 }, contextShare: 0.85 }, settings)).toBe(true);
-    expect(mainContextHardOf({ context: { tokens: 212_499 }, contextShare: null }, settings)).toBe(false);
-    expect(mainContextHardOf({ context: { tokens: 212_500 }, contextShare: null }, settings)).toBe(true);
-    // A big window: the share stays low, the tokens reach the hard figure.
-    expect(mainContextHardOf({ context: { tokens: 212_499 }, contextShare: 212_499 / 1_000_000 }, settings)).toBe(false);
-    expect(mainContextHardOf({ context: { tokens: 212_500 }, contextShare: 212_500 / 1_000_000 }, settings)).toBe(true);
-    // A high share setting cannot bring it next to the compaction figure: never below 1.25 × contextTokens (187,500).
-    const high = { ...settings, main: { ...settings.main, contextShare: 0.9, hardShare: 0.95 } };
-    expect(mainContextHardOf({ context: { tokens: 187_499 }, contextShare: null }, high)).toBe(false);
-    expect(mainContextHardOf({ context: { tokens: 187_500 }, contextShare: null }, high)).toBe(true);
-  });
 });
 
 describe("one replacement path (design §3.4)", () => {
@@ -126,10 +113,13 @@ describe("one replacement path (design §3.4)", () => {
 
 describe("a replaced Main (design §3.6)", () => {
   const NAMED = "You were replaced by Main new-1 of mission XAI; tell the owner to continue in that Main's chat (the Missions screen opens it).";
+  /** Every Manager tool that is not a reading one writes or sends (§3.6). */
+  const MAIN_WRITE_TOOLS = BM_TOOL_NAMES.manager.filter((tool) => !MAIN_READ_TOOLS.has(tool));
 
   it("is refused every write or send tool, naming the current Main", async () => {
     await replaceMain(MISSION, "new-1", "owner", { home, log: () => {} });
     const old = { agentId: MAIN, missionId: MISSION };
+    expect(MAIN_WRITE_TOOLS.length).toBeGreaterThan(0);
     for (const tool of MAIN_WRITE_TOOLS) expect(replacedMainRefusalOf(home, old, tool), tool).toContain("You were replaced by Main new-1 of mission XAI");
     for (const tool of MAIN_WRITE_TOOLS) expect(replacedMainRefusalOf(home, old, tool), tool).toBe(`${NAMED} Nothing was done.`);
     expect(replacedMainRefusalOf(home, { agentId: "new-1", missionId: MISSION }, "bm_tell_worker")).toBeNull();
@@ -144,8 +134,8 @@ describe("a replaced Main (design §3.6)", () => {
     for (const tool of MAIN_READ_TOOLS) expect(replacedMainRefusalOf(home, old, tool, inputs[tool]), tool).toBe(`${NAMED} Nothing was read.`);
     // bm_memory reads with op read only; its add and remove write.
     expect(replacedMainRefusalOf(home, old, "bm_memory", { project: "wks-a", op: "add", kind: "fact", text: "x", source: "y" })).toBe(`${NAMED} Nothing was done.`);
-    // Every Manager tool is a reading or a writing one: none answers a replaced Main.
-    expect([...MAIN_READ_TOOLS, ...MAIN_WRITE_TOOLS].sort()).toEqual([...BM_TOOL_NAMES.manager].sort());
+    // Every reading tool is a Manager tool; every other Manager tool writes: none answers a replaced Main.
+    for (const tool of MAIN_READ_TOOLS) expect(BM_TOOL_NAMES.manager, tool).toContain(tool);
   });
 
   it("a Main of no mission, the current Main, and a mission that cannot be read are unaffected, reading or writing", async () => {

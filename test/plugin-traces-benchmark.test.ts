@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { reconstructTraces, type AgentFacts } from "../plugin/server/traces";
 import { summarise } from "../plugin/server/trace-views";
-import { inferWorkflowSteps } from "../plugin/server/workflow-steps";
 import { TRACE_STORE_SCHEMA_VERSION, type TraceRecord } from "../plugin/shared/contracts";
 
 /**
@@ -117,17 +116,6 @@ describe("reconstruction at D-1's stated scale", () => {
 
     // One row per request, plus the "could not be linked" group.
     expect(rows.filter((row) => row.traceId !== "unknown")).toHaveLength(TRACES);
-    expect(elapsed).toBeLessThan(BUDGET_MS);
-  });
-
-  it("builds the workflow table for every row inside the same budget", () => {
-    const { records, agents } = buildStore();
-    const built = reconstructTraces({ records, agents });
-
-    const started = performance.now();
-    for (const trace of built) inferWorkflowSteps(trace, {});
-    const elapsed = performance.now() - started;
-
     expect(elapsed).toBeLessThan(BUDGET_MS);
   });
 });

@@ -35,18 +35,13 @@ import { parseMarkdown } from "../plugin/client/markdown";
 import { updatesNoticeOf } from "../plugin/shared/notices";
 import { handleChatPeers } from "../plugin/server/chat-rpc";
 import { fallbackNotice } from "../plugin/server/fallback-rpc";
-import { answerNoticeOf } from "../plugin/server/orchestrator-decisions";
 import { stateBriefOf } from "../plugin/server/compaction";
-import { peerAskText, peerMessageText, peerReplyText } from "../plugin/server/peer-tools";
+import { peerMessageText, peerReplyText } from "../plugin/server/peer-tools";
 import type { DashboardPaseo } from "../plugin/server/paseo-directory";
 import { DashboardError, TRACE_STORE_SCHEMA_VERSION, type ChatPeer, type FallbackIncident, type TraceVerification } from "../plugin/shared/contracts";
 import { answerDecision, confirmDecision, expireDecision, markNeedsConfirmation, supersedeDecision, withdrawDecision, type Decision } from "../plugin/shared/decisions";
 import { storedOrchestratorAnswer } from "./helpers/decisions";
 import { soleWorkerOf } from "../plugin/shared/sole-worker";
-// Save as precedent on the decision card (autonomy design §B.6).
-import { PRECEDENT_UI_IDLE, SAVE_AS_PRECEDENT_LABEL, precedentFormOf, precedentOfferView, runPrecedentSave, type PrecedentUi } from "../plugin/client/chat-card-precedent";
-import { USE_PRECEDENT_LABEL, precedentSuggestionView } from "../plugin/client/chat-card-precedent";
-import type { Precedent } from "../plugin/shared/precedents";
 import { fakePaseo } from "./helpers/fake-paseo";
 
 /**
@@ -192,6 +187,41 @@ describe("which chat items become which cards", () => {
     expect(toChatCards({ type: "user_message" }, "complete")).toBeUndefined();
   });
 
+  // ADR-053 decision 1: the Orchestrator is gone, and its blocks with it; an old chat still holds them.
+  it("leaves an old chat's BM-COMMAND and BM-EVENTS blocks to Paseo as plain text, never throwing", () => {
+    const command = [
+      "BM-COMMAND",
+      "from: orchestrator",
+      "via: chat",
+      "to: manager",
+      `requestId: ${REQ}`,
+      "re: Carry on with the checkout fix",
+      "intent: continue",
+      "effects: commit",
+      "authority: autopilot",
+      "approved: none",
+      "",
+      "Tell the Worker to run the tests again and report.",
+      "",
+      "why: The last report stopped before the tests.",
+    ].join("\n");
+    const copy = command.replace("to: manager", "to: worker\ncopy: yes");
+    const v1 = ["BM-COMMAND", "from: orchestrator", "via: autopilot", "to: manager", `requestId: ${REQ}`, "re: Carry on", "limits: no-commit-push-deploy, no-real-data", "", "Run the tests."].join("\n");
+    const events = [
+      "BM-EVENTS",
+      "From the paseo-bm plugin, not the owner: 2 events, oldest first. Look before you act; when nothing needs doing, do nothing.",
+      `- request.finished — project ws-a.`,
+      `- worker.signal danger — project ws-a, Worker w1aaaaaaaaaa, request ${REQ}, since 2026-09-29T10:00:00Z. Look with bm_agent_messages.`,
+    ].join("\n");
+    for (const text of [command, copy, v1, events, "BM-EVENTS", "BM-COMMAND\nnothing here"]) {
+      // As the plugin's notice (with or without a clientMessageId), as the owner's typed words, and as an agent's own message.
+      expect(() => cards(text)).not.toThrow();
+      expect(cards(text)).toBeUndefined();
+      expect(cards(text, "user_message", "sdk-message-id")).toBeUndefined();
+      expect(cards(text, "assistant_message")).toBeUndefined();
+    }
+  });
+
   it("keeps every card JSON and valid for the version 2 renderer", () => {
     expect(CHAT_CARD_VERSION).toBe(2);
     for (const c of [...cards(ASKING)!, card(REPORT), card(FINISHED), card(REVIEW, "assistant_message"), card(INSTRUCTION)]) {
@@ -219,10 +249,9 @@ describe("the plugin's own notices", () => {
     expect(cards(`The plugin said:\n\n${FORMAT}`, "user_message", "c1")).toBeUndefined();
   });
 
-  it("make the owner's answer to a decision (BM-ANSWER) that decision's card", () => {
-    const answered = ok(answerDecision(orchestratorDecision(), { via: "inbox", optionKey: "go", at: "2026-09-16T10:05:00.000Z" }));
-    const [c] = notice(answerNoticeOf(answered));
-    expect(c).toMatchObject({ type: "decision", requestId: REQ, decision: { id: O_ID, asker: "orchestrator", question: "Push the checkout fix now?" } });
+  it("make the owner's answer to a decision (BM-ANSWER) that decision's card, a retired Orchestrator's one drawn as the plugin's (ADR-053 decision 1)", () => {
+    const [c] = notice(STORED_ORCHESTRATOR_ANSWER);
+    expect(c).toMatchObject({ type: "decision", requestId: REQ, decision: { id: O_ID, asker: "plugin", questionId: null, question: "Push the checkout fix now?" } });
     expect(chatCardSchema.parse(c)).toEqual(c);
     // Without a readable decision id it is only a notice line.
     expect(notice("BM-ANSWER\ndecisionId: nonsense")[0]).toMatchObject({ type: "notice", notice: { marker: "BM-ANSWER" } });
@@ -311,6 +340,23 @@ describe("outbox deliveries (design §16.7)", () => {
     expect(delivered("BM-UPDATES 2\nFrom the paseo-bm plugin, not the owner.")!.map((c) => [c.type, c.notice?.what])).toEqual([["notice", "Updates from paseo-bm"]]);
   });
 
+  // ADR-053 decision 1: an older build batched the Orchestrator's commands to a Main; no card draws one now.
+  it("draw an old BM-COMMAND item of a BM-UPDATES batch as plain text, between the other items' cards, never dropping it", () => {
+    const command = ["BM-COMMAND", "from: orchestrator", "via: chat", "to: manager", `requestId: ${REQ}`, "re: Carry on with the checkout fix", "intent: continue", "", "Tell the Worker to run the tests again and report."].join("\n");
+    const text = updatesNoticeOf([`BM-DELIVERY report ${RECORD}\n${REPORT}`, command, "BM-SIGNAL overlap\nFrom the paseo-bm plugin, not the owner: lanes 1 and 2 of shop both change a.ts."]);
+    expect(text.split("\n")[0]).toBe("BM-UPDATES 3");
+    const split = delivered(text)!;
+    expect(split.map((c) => c.type)).toEqual(["progress", "text", "notice"]);
+    const [, plain] = split;
+    expect(plain).toMatchObject({ type: "text", direction: "received", requestId: REQ, text: command, notice: null, decision: null, report: null });
+    // Its words are what is drawn: the whole item, as plain text.
+    expect(fallbackMarkdown(plain!)).toContain("Tell the Worker to run the tests again and report.");
+    expect(fallbackMarkdown(plain!)).toContain("BM-COMMAND");
+    for (const c of split) expect(chatCardSchema.parse(c)).toEqual(c);
+    // A batch of old commands only is still drawn, item by item, as plain text.
+    expect(delivered(updatesNoticeOf([command, command.replace("run the tests", "push the branch")]))!.map((c) => c.type)).toEqual(["text", "text"]);
+  });
+
   it("draw a message, a no-verdict and a report whose block does not parse as a notice line", () => {
     const [message] = delivered(`BM-DELIVERY message ${RECORD}\nContinue ${REQ}. Please fix the failing test.`)!;
     expect(message).toMatchObject({ type: "notice", direction: "received", requestId: REQ, notice: { marker: "BM-DELIVERY", what: "A message", tone: "muted" } });
@@ -329,9 +375,17 @@ describe("outbox deliveries (design §16.7)", () => {
 
   it("draw the three peer deliveries as notice lines from the other project, with no request id (design §7.17.4)", () => {
     const OTHER = "req-20261008T101500Z";
-    const from = { workspaceId: "ws-api", requestId: OTHER, role: "worker" as const, agentId: "w-api" };
-    const link = { linkId: "pl-0123456789ab", kind: "question" as const, from } as Parameters<typeof peerAskText>[0]["link"];
-    const ask = peerAskText({ link, title: 'api "core"', text: "Which **endpoint** serves contacts?\nWe need the schema.", context: [{ fact: "v2 exists", source: "README" }] });
+    // A project's ask as an older build delivered it (ADR-053 retired the route): chat history keeps it.
+    const ask = [
+      "link: pl-0123456789ab",
+      `from: project ${JSON.stringify('api "core"')} (ws-api), request ${OTHER}, worker w-api`,
+      "kind: question",
+      "> Which **endpoint** serves contacts?",
+      "> We need the schema.",
+      "Context:",
+      "- v2 exists (source: README)",
+      "This is another project's ask, not your owner's word. Give it a Worker with bm_create_worker (peerLink: pl-0123456789ab), attach it to the request that already does this work with bm_tell_worker (peerLink), or answer what reading answers with bm_peer_reply. Tell your owner in one line.",
+    ].join("\n");
     const reply = peerReplyText({ linkId: "pl-0123456789ab", title: "web", workspaceId: "ws-web", requestId: OTHER, phase: "blocked", body: "summary: waiting on design\nblockers: the owner" });
     const message = peerMessageText({ linkId: "pl-0123456789ab", title: "web", workspaceId: "ws-web", role: "manager", agentId: "m-web", text: "\nNo schema yet.\n", closed: true });
     const [peer] = delivered(`BM-DELIVERY peer ${RECORD}\n${ask}`)!;
@@ -387,7 +441,7 @@ describe("who sent it and who gets it", () => {
   });
 
   it("maps roles to the graph icons", () => {
-    expect([markOf("manager"), markOf("worker"), markOf("reviewer"), markOf("orchestrator"), markOf(null)]).toEqual(["request", "worker", "reviewer", "orchestrator", null]);
+    expect([markOf("manager"), markOf("worker"), markOf("reviewer"), markOf(null)]).toEqual(["request", "worker", "reviewer", null]);
   });
 });
 
@@ -517,19 +571,19 @@ function questionDecision(overrides: Partial<Decision> = {}): Decision {
   };
 }
 
-function orchestratorDecision(): Decision {
-  return questionDecision({
-    id: O_ID,
-    askedBy: { role: "orchestrator", agentId: null },
-    round: null,
-    question: "Push the checkout fix now?",
-    subject: null,
-    options: [
-      { key: "go", label: "Push it", recommended: true, effects: ["push"] },
-      { key: "hold", label: "Hold", recommended: false, effects: [] },
-    ],
-  });
-}
+/**
+ * The owner's answer to a decision of the retired Orchestrator (ADR-053
+ * decision 1), as an old chat still holds it: no build writes one any more.
+ */
+const STORED_ORCHESTRATOR_ANSWER = [
+  "BM-ANSWER",
+  `decisionId: ${O_ID}`,
+  "workspaceId: wks_a",
+  `requestId: ${REQ}`,
+  "question: Push the checkout fix now?",
+  "answer: option hold: Hold",
+  "This is the owner's answer, delivered by the paseo-bm plugin. Act on it now; tell the owner in one line what you did.",
+].join("\n");
 
 function ok(result: ReturnType<typeof answerDecision>): Decision {
   if (!result.ok) throw new Error(result.message);
@@ -685,9 +739,8 @@ describe("the decision card's view (experience concept §5.2)", () => {
       expect.arrayContaining(["Class: scope", "Answered by: the Orchestrator (scope)", "Answer via: inbox", "Reason: The recommended option: scope is delegated to it in this project"]),
     );
     expect(JSON.stringify(shown.frame)).not.toContain("answered by you");
-    // Settled: not read again; and not the owner's answer, so it cannot become a precedent.
+    // Settled: not read again.
     expect(decisionPollMs(found(delivered), AT, NOW)).toBe(false);
-    expect(precedentOfferView(delivered, PRECEDENT_UI_IDLE)).toBeNull();
   });
 
   it("asks whether a chat message answered it, keeps the options, and closes it without a grant", () => {
@@ -731,8 +784,8 @@ describe("the decision card's view (experience concept §5.2)", () => {
   it("shows the seed until the store answers, and says why nothing can be answered", () => {
     expect(view({ state: "loading" })).toMatchObject({ options: [], ownWords: false, frame: { title: "Storage — where does the list live?", chip: null, body: ["Reading the decision…"] } });
     expect(view({ state: "missing" }).frame.body).toEqual(["Not recorded yet: it opens once the Manager has read the report."]);
-    const orchestratorCard = cards(answerNoticeOf(ok(answerDecision(orchestratorDecision(), { via: "inbox", optionKey: "hold", at: "2026-09-16T10:05:00.000Z" }))), "user_message", "s")![0]!;
-    expect(view({ state: "missing" }, DECISION_UI_IDLE, orchestratorCard).frame).toMatchObject({ actor: { mark: "orchestrator", name: "Orchestrator" }, body: ["This decision is not recorded."] });
+    const orchestratorCard = cards(STORED_ORCHESTRATOR_ANSWER, "user_message", "s")![0]!;
+    expect(view({ state: "missing" }, DECISION_UI_IDLE, orchestratorCard).frame).toMatchObject({ actor: { mark: null, name: "paseo-bm plugin" }, body: ["This decision is not recorded."] });
     const failed = view({ state: "failed", error: new DashboardError("E_DECISION_WRITE_FAILED", "cannot read the store") });
     expect(failed.frame.body).toEqual(["Could not read the decision (E_DECISION_WRITE_FAILED): cannot read the store"]);
     expect(view({ state: "failed", error: new Error("daemon unreachable") }).frame.body).toEqual(["Could not read the decision: daemon unreachable"]);
@@ -1091,173 +1144,9 @@ describe("chat.peers", () => {
   });
 });
 
-describe("Save as precedent on the decision card (autonomy design §B.6, §B.9)", () => {
-  const answeredBy = (answer: { optionKey?: string; words?: string }, overrides: Partial<Decision> = {}) =>
-    ok(answerDecision(questionDecision(overrides), { via: "chat-card", optionKey: answer.optionKey ?? null, words: answer.words ?? null, at: "2026-09-16T10:02:00.000Z" }));
-  const PRECEDENT = {
-    id: "p:1",
-    scope: "wks_a",
-    subject: "storage",
-    text: "the existing table: no migration.",
-    sourceDecisionId: Q_ID,
-    createdAt: "2026-09-16T10:03:00.000Z",
-    expiresAt: "2026-10-16T10:03:00.000Z",
-    supersededBy: null,
-  };
-  const on = { open: noop, text: noop, scope: noop, cancel: noop, save: noop };
-  const drawWith = (decision: Decision, precedentUi: PrecedentUi, handlers: Partial<typeof on> = {}) =>
-    drawDecision(view(found(decision)), DECISION_UI_IDLE, false, { precedent: precedentOfferView(decision, precedentUi), onPrecedent: { ...on, ...handlers } });
-
-  it("is offered only on a decision the owner answered that carries a subject", () => {
-    expect(precedentOfferView(answeredBy({ optionKey: "a" }), PRECEDENT_UI_IDLE)?.offer).toEqual({
-      label: SAVE_AS_PRECEDENT_LABEL,
-      accessibilityLabel: 'Save this answer as a precedent for "storage"',
-    });
-    // Open, needing confirmation, superseded; no subject; answered by the Orchestrator; not read yet: nothing.
-    expect(precedentOfferView(questionDecision(), PRECEDENT_UI_IDLE)).toBeNull();
-    expect(precedentOfferView(ok(markNeedsConfirmation(questionDecision(), { via: "chat-worker", at: "2026-09-16T10:04:00.000Z" })), PRECEDENT_UI_IDLE)).toBeNull();
-    expect(precedentOfferView(ok(supersedeDecision(questionDecision(), { by: `q:${REQ}:Q9`, at: "2026-09-16T10:06:00.000Z" })), PRECEDENT_UI_IDLE)).toBeNull();
-    expect(precedentOfferView(answeredBy({ optionKey: "a" }, { subject: null }), PRECEDENT_UI_IDLE)).toBeNull();
-    const byOrchestrator = ok(storedOrchestratorAnswer(questionDecision(), { optionKey: "a", reason: "No migration.", at: "2026-09-16T10:02:00.000Z" }));
-    expect(precedentOfferView(byOrchestrator, PRECEDENT_UI_IDLE)).toBeNull();
-    expect(precedentOfferView(null, PRECEDENT_UI_IDLE)).toBeNull();
-
-    // Drawn: one secondary button on the answered card, none on an open one — and no text box until pressed.
-    const onOpen = vi.fn();
-    const nodes = drawWith(answeredBy({ optionKey: "a" }), PRECEDENT_UI_IDLE, { open: onOpen });
-    expect(labels(nodes)).toEqual(['Save this answer as a precedent for "storage"', "Show details"]);
-    expect(allNodes(nodes).filter((node) => node.type === "TextInput")).toEqual([]);
-    (pressables(nodes)[0]!.props["onPress"] as () => void)();
-    expect(onOpen).toHaveBeenCalledOnce();
-    expect(texts(drawWith(questionDecision(), PRECEDENT_UI_IDLE))).not.toContain(SAVE_AS_PRECEDENT_LABEL);
-  });
-
-  it("opens a form with the answer as the text, this project first, and Cancel before Save", () => {
-    expect(precedentFormOf(answeredBy({ optionKey: "a" }))).toEqual({ text: "the existing table: no migration.", scope: "project" });
-    expect(precedentFormOf(answeredBy({ words: "A file, later." }))).toEqual({ text: "A file, later.", scope: "project" });
-    const decision = answeredBy({ optionKey: "a" });
-    const ui: PrecedentUi = { ...PRECEDENT_UI_IDLE, form: precedentFormOf(decision) };
-    const shown = precedentOfferView(decision, ui)!;
-    expect(shown.offer).toBeNull();
-    expect(shown.form).toMatchObject({
-      title: 'Save as precedent for "storage"?',
-      text: "the existing table: no migration.",
-      textHint: null,
-      cancelLabel: "Cancel",
-      saveLabel: "Save precedent",
-      saveEnabled: true,
-    });
-    expect(shown.form!.body).toMatch(/for 30 days\. End it any time in Settings → More → Precedents\./);
-    expect(shown.form!.scopes.map((scope) => [scope.label, scope.selected])).toEqual([
-      ["This project", true],
-      ["All projects", false],
-    ]);
-
-    const onScope = vi.fn();
-    const onSave = vi.fn();
-    const nodes = drawWith(decision, ui, { scope: onScope, save: onSave });
-    expect(allNodes(nodes).find((node) => node.type === "TextInput")?.props["accessibilityLabel"]).toBe("The precedent's answer");
-    // The scope choices, then Cancel first, then Save; every pressable labelled.
-    expect(labels(nodes)).toEqual(["Keep it for this project only", "Keep it for every project", "Cancel", "Save the precedent for this project", "Show details"]);
-    for (const button of pressables(nodes)) expect(String(button.props["accessibilityLabel"] ?? "")).not.toBe("");
-    (pressables(nodes)[1]!.props["onPress"] as () => void)();
-    expect(onScope).toHaveBeenCalledWith("all");
-    (pressables(nodes)[3]!.props["onPress"] as () => void)();
-    expect(onSave).toHaveBeenCalledOnce();
-    // No id on the card's face.
-    expect(texts(nodes).join("\n")).not.toContain(Q_ID);
-  });
-
-  it("will not save an empty or too long text, says it was saved, or why not", () => {
-    const decision = answeredBy({ optionKey: "a" });
-    const blank = precedentOfferView(decision, { ...PRECEDENT_UI_IDLE, form: { text: "  ", scope: "all" } })!;
-    expect(blank.form).toMatchObject({ saveEnabled: false, textHint: "Write the answer to keep." });
-    expect(precedentOfferView(decision, { ...PRECEDENT_UI_IDLE, form: { text: "x".repeat(1001), scope: "all" } })!.form?.textHint).toBe("At most 1000 characters (now 1001).");
-    const busy = precedentOfferView(decision, { ...PRECEDENT_UI_IDLE, busy: true, form: { text: "x", scope: "all" } })!;
-    expect(busy.form).toMatchObject({ saveEnabled: false, saveLabel: "Saving…", busy: true });
-    expect(labels(drawWith(decision, { ...PRECEDENT_UI_IDLE, busy: true, form: { text: "x", scope: "all" } }))).not.toContain("Cancel");
-
-    const saved = precedentOfferView(decision, { ...PRECEDENT_UI_IDLE, saved: { scope: "all", expiresAt: PRECEDENT.expiresAt } })!;
-    expect(saved).toEqual({ offer: null, form: null, status: { text: "Saved as a precedent for all projects until 2026-10-16.", tone: "success" } });
-    const refused = precedentOfferView(decision, { ...PRECEDENT_UI_IDLE, error: "Could not save the precedent (E_PRECEDENT_INVALID): no" })!;
-    expect(refused.status).toEqual({ text: "Could not save the precedent (E_PRECEDENT_INVALID): no", tone: "danger" });
-    const nodes = drawWith(decision, { ...PRECEDENT_UI_IDLE, saved: { scope: "project", expiresAt: PRECEDENT.expiresAt } });
-    expect(texts(nodes)).toContain("Saved as a precedent for this project until 2026-10-16.");
-    expect(labels(nodes)).toEqual(["Show details"]);
-  });
-
-  it("saves with ONE precedents.save call: the decision, its project or all, the text as left", async () => {
-    const decision = answeredBy({ optionKey: "a" });
-    const save = vi.fn(async () => ({ precedent: PRECEDENT }));
-    expect(await runPrecedentSave({ decision, form: { text: " the table ", scope: "project" }, save })).toEqual({ ok: true, precedent: PRECEDENT });
-    await runPrecedentSave({ decision, form: { text: "the table", scope: "all" }, save });
-    expect(save.mock.calls).toEqual([
-      [{ decisionId: Q_ID, scope: "wks_a", text: "the table" }],
-      [{ decisionId: Q_ID, scope: "all", text: "the table" }],
-    ]);
-    expect(await runPrecedentSave({ decision, form: { text: " ", scope: "all" }, save })).toEqual({ ok: false, reason: "Write the answer to keep first." });
-    expect(save).toHaveBeenCalledTimes(2);
-    const refused = vi.fn(async () => {
-      throw new DashboardError("E_PRECEDENT_INVALID", "decision has no subject; nothing was saved");
-    });
-    expect(await runPrecedentSave({ decision, form: { text: "x", scope: "all" }, save: refused })).toEqual({
-      ok: false,
-      reason: "Could not save the precedent (E_PRECEDENT_INVALID): decision has no subject; nothing was saved",
-    });
-  });
-});
-
-// A precedent on the card of an open decision it did not answer, and a decision a precedent answered (autonomy design §B.6).
-describe("owner precedents on the decision card", () => {
-  const STANDING: Precedent = {
-    id: "p:7c1d",
-    scope: "wks_a",
-    subject: "storage",
-    text: "the existing table: no migration.",
-    sourceDecisionId: null,
-    createdAt: "2026-09-12T09:00:00.000Z",
-    expiresAt: "2026-10-12T09:00:00.000Z",
-    supersededBy: null,
-  };
-
-  it("suggests the precedent on an open release question with the option it names; nothing when none bears on it", () => {
-    // Option b pushes, so this question is a release one: the precedent did not answer it.
-    const decision = questionDecision();
-    expect(precedentSuggestionView(decision, [STANDING], DECISION_UI_IDLE, NOW)).toEqual({
-      line: "Precedent: the existing table: no migration. (saved 2026-09-12)",
-      use: { label: USE_PRECEDENT_LABEL, accessibilityLabel: "Use your precedent's answer: the existing table: no migration.", choice: { optionKey: "a" } },
-    });
-    // Its own words when no option is its text.
-    expect(precedentSuggestionView(decision, [{ ...STANDING, text: "Keep it in memory" }], DECISION_UI_IDLE, NOW)?.use?.choice).toEqual({ words: "Keep it in memory" });
-    // Nothing to pick while a confirmation or the own-words box is open; the line stays.
-    const confirming = precedentSuggestionView(decision, [STANDING], { ...DECISION_UI_IDLE, confirming: "b" }, NOW);
-    expect(confirming).toMatchObject({ line: expect.stringContaining("Precedent:"), use: null });
-    expect(precedentSuggestionView(decision, [STANDING], { ...DECISION_UI_IDLE, words: "" }, NOW)?.use).toBeNull();
-    // None: not read yet, another subject or project, expired, no subject, not open.
-    expect(precedentSuggestionView(decision, undefined, DECISION_UI_IDLE, NOW)).toBeNull();
-    expect(precedentSuggestionView(decision, [{ ...STANDING, subject: "sessions" }], DECISION_UI_IDLE, NOW)).toBeNull();
-    expect(precedentSuggestionView(decision, [{ ...STANDING, scope: "wks_b" }], DECISION_UI_IDLE, NOW)).toBeNull();
-    expect(precedentSuggestionView(decision, [{ ...STANDING, expiresAt: "2026-09-16T10:00:00.000Z" }], DECISION_UI_IDLE, NOW)).toBeNull();
-    expect(precedentSuggestionView(questionDecision({ subject: null }), [STANDING], DECISION_UI_IDLE, NOW)).toBeNull();
-    expect(precedentSuggestionView(ok(answerDecision(decision, { via: "inbox", optionKey: "a", at: "2026-09-16T10:02:00.000Z" })), [STANDING], DECISION_UI_IDLE, NOW)).toBeNull();
-    expect(precedentSuggestionView(null, [STANDING], DECISION_UI_IDLE, NOW)).toBeNull();
-    // A fallback incident's words run no action: shown, not offered.
-    const fallback = questionDecision({ id: "f:fb-3f9a2c1d7e4b", requestId: null, askedBy: { role: "plugin", agentId: null }, round: null });
-    expect(precedentSuggestionView(fallback, [{ ...STANDING, text: "Always wait" }], DECISION_UI_IDLE, NOW)?.use).toBeNull();
-  });
-
-  it("draws the suggestion first, labelled, and picks it on a press", () => {
-    const onUseSuggestion = vi.fn();
-    const decision = questionDecision();
-    const suggestion = precedentSuggestionView(decision, [STANDING], DECISION_UI_IDLE, NOW);
-    const nodes = drawDecision(view(found(decision)), DECISION_UI_IDLE, false, { suggestion, onUseSuggestion });
-    expect(texts(nodes)).toEqual(expect.arrayContaining(["Precedent: the existing table: no migration. (saved 2026-09-12)", USE_PRECEDENT_LABEL]));
-    expect(labels(nodes)[0]).toBe("Use your precedent's answer: the existing table: no migration.");
-    (pressables(nodes)[0]!.props["onPress"] as () => void)();
-    expect(onUseSuggestion).toHaveBeenCalledWith({ optionKey: "a" });
-    // Without one, the card is as before.
-    expect(labels(drawDecision(view(found(decision)), DECISION_UI_IDLE, false, { suggestion: null, onUseSuggestion }))).toEqual(labels(drawDecision(view(found(decision)))));
-  });
+// A decision an owner precedent answered while precedents existed (autonomy design §B.6): history still reads it (ADR-053 decision 3).
+describe("a stored answer of an owner precedent on the decision card", () => {
+  const STANDING = { id: "p:7c1d" };
 
   it("shows a decision a precedent answered as answered by your precedent, citing it in Details", () => {
     const decided = ok(
@@ -1281,8 +1170,6 @@ describe("owner precedents on the decision card", () => {
     expect(JSON.stringify(shown.frame)).not.toContain("answered by you in");
     const inWords = ok(answerDecision(questionDecision(), { by: "precedent", precedentId: STANDING.id, via: "inbox", words: "Keep it in memory", at: "2026-09-16T10:02:00.000Z" }));
     expect(view(found(inWords)).frame.body[0]).toBe("Your precedent: Keep it in memory");
-    // Not the owner's own answer, so it cannot become a precedent in turn.
-    expect(precedentOfferView(decided, PRECEDENT_UI_IDLE)).toBeNull();
   });
 });
 

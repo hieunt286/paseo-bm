@@ -16,7 +16,7 @@ import { MISSION_JOURNAL_SHOWN, MISSION_NOT_BOUND_MESSAGE, MISSION_SETTLED_SHOWN
 import { ensureMissionsHome, missionsHomeDirOf, type MissionsPaseo } from "../plugin/server/missions-home";
 import { createOutbox } from "../plugin/server/outbox";
 import { createRequestRegistry } from "../plugin/server/request-registry";
-import { clearProposedMissionStarts, proposedMissionStartOf } from "../plugin/server/proposed-mission-starts";
+import { clearProposedMissionStarts, takeProposedMissionStart } from "../plugin/server/proposed-mission-starts";
 import { decisionsListRpc } from "../plugin/shared/contracts";
 import { DECISION_ID_PATTERN, answerDecision } from "../plugin/shared/decisions";
 import { at, msg, turn } from "./fixtures/orchestrator-traces";
@@ -111,7 +111,7 @@ describe("bm_mission_start (§4)", () => {
     expect(refused.text).toContain("input.repos: wks-gone is archived");
     expect(refused.text).toContain("input.repos: wks-nope is not a workspace Paseo lists");
     expect(refused.text).toContain("input.repos: wks-own is a paseo-bm home, not a repository");
-    expect(proposedMissionStartOf("main-2", TURN)).toBeNull();
+    expect(takeProposedMissionStart("main-2", TURN)).toBeNull();
   });
 
   it("only proposes; the turn's end records it only when the turn holds the owner's own message", async () => {
@@ -149,7 +149,7 @@ describe("bm_mission_start (§4)", () => {
 });
 
 describe("bm_mission (§4)", () => {
-  it("reads the caller's mission with its roster, open questions, owner cards, level and journal; refuses a non-Main", async () => {
+  it("reads the caller's mission with its roster, open questions, owner cards, switch and journal; refuses a non-Main", async () => {
     const { json, call } = await setup();
     expect(await call("bm_mission", {})).toEqual({ ok: false, text: NOT_A_MAIN_MESSAGE });
     const { mission, who } = missionOf();
@@ -161,7 +161,9 @@ describe("bm_mission (§4)", () => {
     expect(read["requests"]).toEqual([
       expect.objectContaining({ requestId: "req-20261009T100000Z", repo: { workspaceId: "wks-a", folder: "/repo/api" }, workerId: "wkr-1", phase: null, openQuestions: [] }),
     ]);
-    expect(read["level"]).toEqual({ level: 2, delegated: ["proceed", "staffing"], owner: ["scope-repo", "answer-technical", "answer-effects", "split"] });
+    // ADR-053 decision 3: who answers the Workers' questions; a new mission starts at technical.
+    expect(read["answers"]).toBe("technical");
+    expect(read).not.toHaveProperty("level");
     expect(read["journal"]).toEqual([expect.objectContaining({ kind: "note", text: "hello" })]);
     expect(read["ownerCards"]).toEqual([]);
     expect(read).not.toHaveProperty("settledMore");
@@ -389,14 +391,15 @@ describe("bm_mission_update (§4, §4.1)", () => {
     expect(shown.map((entry) => entry["status"])).toEqual(["agreed", "proposed"]);
   });
 
-  it("adds a repo at once only when scope-repo is delegated", async () => {
+  it("adding a repo is always the owner's card (ADR-053 decision 3), even with scope-repo or level 4 stored", async () => {
     const { json } = await setup();
     const { mission, who } = missionOf();
     expect((await json("bm_mission_update", { repos: { add: ["wks-b"] } }, who))["decisionId"]).toMatch(MISSION_DECISION_ID_PATTERN);
     expect(createMissionStore(home).get(mission.missionId)!.charter.repos).toEqual(["wks-a"]);
+    createMissionAutonomyStore(home).setLevel(mission.missionId, 4);
     createMissionAutonomyStore(home).setCell(mission.missionId, "scope-repo", "delegate");
-    expect((await json("bm_mission_update", { repos: { add: ["/repo/web"] } }, who))["decisionId"]).toBeNull();
-    expect(createMissionStore(home).get(mission.missionId)!.charter.repos).toEqual(["wks-a", "wks-b"]);
+    expect((await json("bm_mission_update", { repos: { add: ["/repo/web"] } }, who))["decisionId"]).toMatch(MISSION_DECISION_ID_PATTERN);
+    expect(createMissionStore(home).get(mission.missionId)!.charter.repos).toEqual(["wks-a"]);
   });
 
   /** ADR-047: a charter that names a repo by a live id and by its key loses both when the repo is removed. */

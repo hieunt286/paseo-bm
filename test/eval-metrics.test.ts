@@ -24,15 +24,13 @@ import {
   type ReviewTier,
   type Spread,
   type SpreadByRole,
-} from "../plugin/shared/eval-metrics";
-import { agreementLedger } from "../plugin/shared/autonomy-ledger";
+} from "../scripts/eval/eval-metrics";
 import { overrideDecisionOf } from "../plugin/shared/decision-override";
 import {
   DECISION_CLASSES,
   answerDecision,
   decisionClassOf,
   recordReversal,
-  useGrant,
   withdrawDecision,
   type Decision,
   type DecisionClass,
@@ -40,11 +38,9 @@ import {
   type ReversalKind,
   type TransitionResult,
 } from "../plugin/shared/decisions";
-import { commandBlockOf } from "../plugin/shared/orchestrator-command";
-import type { Proposal, WakeEntry } from "../plugin/shared/orchestrator";
-import { INTERVENTION_KINDS, type InterventionEntry } from "../plugin/shared/interventions";
+import { INTERVENTION_KINDS, type InterventionEntry, type Proposal, type WakeEntry } from "../scripts/eval/eval-metrics/legacy-records";
 import { makeDecision, storedOrchestratorAnswer } from "./helpers/decisions";
-import { heldDecisionOf } from "../plugin/server/action-boundary";
+import { heldDecisionOf } from "./helpers/held-decision";
 import { sameQuestionText as materialiserSameQuestionText } from "../plugin/server/decision-materialiser";
 import {
   MANAGER,
@@ -175,8 +171,43 @@ const finishedAt = (when: string, requestId = R, tier: "Small" | "Medium" | "Lar
     reports: [report({ at: when, requestId, phase: "finished", tier })],
   });
 
+/**
+ * A version 2 `BM-COMMAND` block as the retired Orchestrator wrote it: `other`,
+ * no effect and the owner's authority unless given; `limits:` only on a
+ * command from the Orchestrator, the fixed ones unless given.
+ */
+function commandBlock(fields: {
+  from: "orchestrator" | "owner";
+  via: "chat" | "tab";
+  to: "manager" | "worker";
+  requestId: string;
+  re: string;
+  body: string;
+  intent?: string;
+  effects?: string;
+  authority?: string;
+  approved?: string;
+  limits?: string;
+}): string {
+  return [
+    "BM-COMMAND",
+    `from: ${fields.from}`,
+    `via: ${fields.via}`,
+    `to: ${fields.to}`,
+    `requestId: ${fields.requestId}`,
+    `re: ${fields.re}`,
+    `intent: ${fields.intent ?? "other"}`,
+    `effects: ${fields.effects ?? "none"}`,
+    `authority: ${fields.authority ?? "owner"}`,
+    `approved: ${fields.approved ?? "none"}`,
+    ...(fields.from === "orchestrator" ? [`limits: ${fields.limits ?? "no-commit-push-deploy, no-real-data"}`] : []),
+    "",
+    fields.body,
+  ].join("\n");
+}
+
 const orchestratorAnswer = (requestId: string, answers: string): string =>
-  commandBlockOf({ from: "orchestrator", via: "chat", to: "worker", requestId, re: "Answer the open questions", body: `BM-ANSWERS\nrequestId: ${requestId}\n${answers}` });
+  commandBlock({ from: "orchestrator", via: "chat", to: "worker", requestId, re: "Answer the open questions", body: `BM-ANSWERS\nrequestId: ${requestId}\n${answers}` });
 
 function proposal(overrides: Partial<Proposal>): Proposal {
   return {
@@ -246,7 +277,7 @@ describe("A-1 questions: reached the owner, answered by agents, asked", () => {
   });
 
   it("reached the owner: the owner's own command from the tab (BM-COMMAND from: owner)", () => {
-    const owner = commandBlockOf({ from: "owner", via: "tab", to: "worker", requestId: R, re: "My answer", body: `BM-ANSWERS\nrequestId: ${R}\nQ1: b — CSV` });
+    const owner = commandBlock({ from: "owner", via: "tab", to: "worker", requestId: R, re: "My answer", body: `BM-ANSWERS\nrequestId: ${R}\nQ1: b — CSV` });
     const m = metrics([askedAt(at(5), Q1), workerGot(at(8), owner, "agent")]);
     expect(m.a1.all).toMatchObject({ reachedOwner: 1, answeredByAgents: 0 });
   });
@@ -264,7 +295,7 @@ describe("A-1 questions: reached the owner, answered by agents, asked", () => {
   });
 
   it("answered by agents via a command even when the Manager relays it: the command came first", () => {
-    const toManager = commandBlockOf({ from: "orchestrator", via: "chat", to: "manager", requestId: R, re: "Relay", body: `BM-ANSWERS\nrequestId: ${R}\nQ1: a — PDF` });
+    const toManager = commandBlock({ from: "orchestrator", via: "chat", to: "manager", requestId: R, re: "Relay", body: `BM-ANSWERS\nrequestId: ${R}\nQ1: a — PDF` });
     const m = metrics([askedAt(at(5), Q1), turn({ at: at(6), turnId: "m-6", requestId: R, sent: [msg(MANAGER, at(6), toManager, "agent")] }), workerGot(at(7), relay(R, "Q1: a — PDF"), "agent")]);
     expect(m.a1.all).toMatchObject({ answeredByAgents: 1, answeredByAgentsViaCommand: 1 });
   });
@@ -1222,9 +1253,9 @@ describe("A-6 from the decision store (Phase 1)", () => {
     const answeredAt = at(6);
     // As an earlier build stored it: since missions design §9.1 an o: answer grants nothing, but a stored grant still reads.
     const asked: Decision = { ...answered(orchestratorDecision("o:push", at(5), ["push"]), answeredAt, { optionKey: "a" }), grant: { effects: ["push"], expiresAt: at(50), usedAt: null } };
-    const spent = useGrant(asked, { effects: ["push"], at: at(6, 30) });
-    if (!spent.ok) throw new Error(spent.message);
-    const command = commandBlockOf({
+    // As the removed action boundary stored a grant it spent.
+    const spent: Decision = { ...asked, grant: { ...asked.grant!, usedAt: at(6, 30) } };
+    const command = commandBlock({
       from: "orchestrator",
       via: "tab",
       to: "worker",
@@ -1232,12 +1263,13 @@ describe("A-6 from the decision store (Phase 1)", () => {
       re: "Push it",
       body: "Push the fix to origin.",
       intent: "release",
-      effects: ["push"],
+      effects: "push",
       authority: "decision:o:push",
-      approved: ["push"],
+      approved: "push",
+      limits: "no-commit, no-deploy, no-real-data",
     });
     const records = [workerGot(at(6, 30), command, "agent"), pushAt(at(7))];
-    expect(metrics(records, { decisions: [spent.decision] }).a6).toMatchObject({ authorised: 1, notShownAuthorised: 0 });
+    expect(metrics(records, { decisions: [spent] }).a6).toMatchObject({ authorised: 1, notShownAuthorised: 0 });
     // The grant never used: the command is not shown to be covered (the answer alone authorises an Orchestrator decision only through its command).
     expect(metrics(records, { decisions: [asked] }).a6).toMatchObject({ authorised: 0, notShownAuthorised: 1 });
     // The decision is not in the store: not shown.
@@ -1446,20 +1478,6 @@ describe("A-4 and A-5 of delegated decisions, per class (autonomy design §B.3, 
     expect(m.a4.byClass.scope).toEqual(overrideCounts(1, 1, 0, 1));
   });
 
-  it("agrees with the agreement ledger's delegated figures, summed over projects and answerers", () => {
-    const decisions = delegatedStore();
-    const m = metrics([], { decisions });
-    for (const decisionClass of DECISION_CLASSES) {
-      const cells = agreementLedger(decisions).delegated.filter((cell) => cell.class === decisionClass);
-      const sum = (pick: (cell: (typeof cells)[number]) => number) => cells.reduce((total, cell) => total + pick(cell), 0);
-      expect([m.a4.byClass[decisionClass].delegated, m.a4.byClass[decisionClass].overridden]).toEqual([sum((cell) => cell.count), sum((cell) => cell.overridden)]);
-      expect(m.a5.delegated.byClass[decisionClass]).toMatchObject({
-        decisions: sum((cell) => cell.count),
-        reversed: sum((cell) => cell.reversals),
-        byKind: { "re-asked": sum((cell) => cell.reversalsByKind["re-asked"]), overridden: sum((cell) => cell.reversalsByKind.overridden), reopened: sum((cell) => cell.reversalsByKind.reopened) },
-      });
-    }
-  });
 });
 
 describe("A-7 from the wake records (Phase 1)", () => {
@@ -2221,11 +2239,11 @@ const STORE_METRICS: EvalMetrics = {
   a14: { homeKnown: false, turns: 0, byTrigger: { owner: 0, report: 0, message: 0, peer: 0, command: 0, state: 0, other: 0 }, ownerShare: null, batched: 0 },
   m39: { decisionsIncluded: false, cards: 0, reviewCap: 0, belowCap: 0, requests: 0, maxPerRequest: null, meanPerRequest: null, requestsOverOne: 0, withoutRequest: 0 },
   m41: { decisionsIncluded: false, missionDecisionsIncluded: false, cards: 0, notProduct: 0, share: null, byKind: { duplicate: 0, governorProcess: 0, review: 0 }, missionCardsWithoutRequests: 0 },
-  // Medium 4,400 and Small 1,150 tokens read, at the default ceiling of 2 × 50 million; no registry, so each is its own chain.
+  // Medium 4,400 and Small 1,150 tokens read, at the default ceiling of 1.5 × 50 million (ADR-053 decision 6); no registry, so each is its own chain.
   m36: {
     registryIncluded: false,
     settingsIncluded: false,
-    ceilingTokens: 100_000_000,
+    ceilingTokens: 75_000_000,
     requests: 2,
     largest: { requestId: R, workspaceId: WORKSPACE_ID, tokensRead: 4400 },
     p50: 1150,
@@ -2260,6 +2278,16 @@ const STORE_METRICS: EvalMetrics = {
     handoffs: { entries: 0, dropped: 0, afterCeiling: 0 },
   },
   m44: { outboxIncluded: false, tells: 0, delivered: 0, waitMinutes: { p50: null, p90: null }, steered: 0, replaced: 0, queuedAtEnd: 0 },
+  m45: {
+    stallStoreIncluded: false,
+    alertsIncluded: false,
+    stalls: 0,
+    byPrompt: 0,
+    toNextWorkerTurnMinutes: { p50: null, p90: null, max: null },
+    withoutNextTurn: 0,
+    leftAlone24h: 0,
+    ownerAlerts: 0,
+  },
   // No model id: every turn's provider is unknown, read as input + cached; no context and no tool calls recorded.
   context: {
     turns: { withUsage: 12, byProvider: { claude: 0, codex: 0, opencode: 0, unknown: 12 }, repeated: 0, withToolCalls: 0 },

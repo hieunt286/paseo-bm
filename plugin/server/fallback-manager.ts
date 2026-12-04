@@ -123,7 +123,7 @@ export function createManagerSwitch(deps: ManagerSwitchDeps = {}): FallbackActio
   return async (incident, paseo, rpcDeps: FallbackRpcDeps) => {
     const now = rpcDeps.now ?? deps.now ?? (() => new Date());
     const home = rpcDeps.home ?? null;
-    if (home === null) throw new DashboardError("E_FALLBACK_NOT_FOUND", `${unusableDataHomeMessage()}; see Settings → Data`);
+    if (home === null) throw new DashboardError("E_FALLBACK_NOT_FOUND", `${unusableDataHomeMessage()}; see Settings → More → Data`);
     if (incident.role !== "manager") throw new DashboardError("E_FALLBACK_NO_CANDIDATE", `not a Manager incident (${incident.role})`);
 
     // 1. Still pending, with a candidate, and the old Manager not replaced yet.

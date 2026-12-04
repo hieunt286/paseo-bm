@@ -3,22 +3,21 @@
  * shared by `manager.ensure` (the launcher's line) and the roles line of
  * Settings, so both name the same roles the same way.
  *
- * A machine updated from 0.4.x already has three roles and gets only the
- * fourth (orchestrator design §3.1): "created its roles" would then claim
- * something that did not happen, so a partial creation names each role.
+ * A machine that already has some of the roles gets only the missing ones:
+ * "created its roles" would then claim something that did not happen, so a
+ * partial creation names each role.
  *
  * Pure: no import at all.
  */
 
 /** Every role `ensureRoles` creates, in the order Setup lists them. */
-const ALL_ROLES = ["manager", "worker", "reviewer", "orchestrator"] as const;
+const ALL_ROLES = ["manager", "worker", "reviewer"] as const;
 
 /** The name each role carries in Paseo (`label` of its alias, `name` of its profile). */
 const DISPLAY_NAMES: Readonly<Record<string, string>> = {
   manager: "Beads Manager",
   worker: "Beads Worker",
   reviewer: "Beads Reviewer",
-  orchestrator: "Beads Orchestrator",
 };
 
 /** `a`, `a and b`, `a, b and c`. */
@@ -51,7 +50,7 @@ export function rolesDefaultsText(baseProvider: string, model: string, reviewer?
 /**
  * `paseo-bm created its roles with defaults (<provider> · <model>). Change them in <where>.`
  * when every role was created; otherwise the same sentence naming the roles
- * created (`its Beads Orchestrator role … Change it …`). A Reviewer created on
+ * created (`its Beads Reviewer role … Change it …`). A Reviewer created on
  * another model family is named inside the parentheses (`rolesDefaultsText`).
  * `null` when nothing was created or the defaults are unknown.
  */

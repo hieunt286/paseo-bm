@@ -2,21 +2,20 @@ import { describe, expect, it, vi } from "vitest";
 import { allNodes, pressables, renderTree, texts, type RNode } from "./helpers/element-tree";
 
 /**
- * Delta 20260918f: the pieces a project's page and the Beads board share, expanded with
- * the element-tree helper (hook-free views only). `react-native` is replaced by
- * the named stand-ins of test/stubs/react-native.ts. Which screens draw them,
- * which hold their state in hooks, is read from the source in view-source.test.ts;
- * the project page's header is rendered in plugin-work-model.test.ts.
+ * Delta 20260918f: the shared bead row and status tabs of `ui.tsx`, expanded
+ * with the element-tree helper (hook-free views only). `react-native` is
+ * replaced by the named stand-ins of test/stubs/react-native.ts. Which screens
+ * draw them, which hold their state in hooks, is read from the source in
+ * view-source.test.ts. The screen header and the board the Beads board drew
+ * went with it (ADR-053 decision 8).
  */
 
 // The root tsconfig has no `jsx`, so the .tsx module is loaded through a
 // non-literal specifier that `tsc --noEmit` does not resolve.
 const uiPath = "../plugin/client/ui.tsx";
-const { BeadRowCard, KanbanBoard, StatusTabs, WorkspaceScreenHeader } = (await import(uiPath)) as {
+const { BeadRowCard, StatusTabs } = (await import(uiPath)) as {
   BeadRowCard: (props: Record<string, unknown>) => unknown;
-  KanbanBoard: (props: Record<string, unknown>) => unknown;
   StatusTabs: (props: Record<string, unknown>) => unknown;
-  WorkspaceScreenHeader: (props: Record<string, unknown>) => unknown;
 };
 
 const styles = {
@@ -34,41 +33,7 @@ const theme = {
   colors: new Proxy({}, { get: (_target, key) => `#${String(key)}` }),
 };
 
-function header(props: Record<string, unknown>): Array<RNode | string> {
-  return renderTree(WorkspaceScreenHeader({ styles, right: "RIGHT", backLabel: "Back to workspaces", ...props }));
-}
-
-describe("the header of a project's page and the Beads board", () => {
-  it("draws ←, the title and the screen's own buttons, and names the ← for screen readers", () => {
-    const onBack = vi.fn();
-    const tree = header({ title: "Beads · repo", onBack });
-    const [back] = pressables(tree);
-    expect(back!.props.accessibilityLabel).toBe("Back to workspaces");
-    expect(back!.props.onPress).toBe(onBack);
-    expect(texts(tree)).toEqual(["←", "Beads · repo"]);
-    // The right-hand side comes last in the row.
-    const row = tree[0] as RNode;
-    expect(row.children.at(-1)).toBe("RIGHT");
-  });
-
-  it("has no ← when there is nowhere to go back to (the workspace's own tab)", () => {
-    const tree = header({ title: null });
-    expect(pressables(tree)).toEqual([]);
-    expect(texts(tree)).toEqual([]);
-    // A spacer keeps the buttons on the right.
-    expect(allNodes(tree).some((node) => node.type === "View" && JSON.stringify(node.props.style) === JSON.stringify({ flex: 1 }))).toBe(true);
-  });
-
-  it("puts the surface's status strip right under its row, and nothing when there is none (F3)", () => {
-    const withStatus = header({ title: "Metric · repo", status: "STATUS" });
-    expect(withStatus).toHaveLength(2);
-    expect((withStatus[0] as RNode).type).toBe("View");
-    expect(withStatus[1]).toBe("STATUS");
-    expect(header({ title: "Metric · repo" })).toHaveLength(1);
-  });
-});
-
-describe("one bead row for the Beads screen and the Beads in this chat panel (S4)", () => {
+describe("one bead row for the Beads in this chat panel (S4)", () => {
   const bead = { id: "bm-1", title: "Lock an account", status: "in_progress", ready: false };
   const row = (open: boolean) =>
     renderTree(BeadRowCard({ bead, open, onToggle: vi.fn(), meta: "META", detail: "DETAIL", styles, theme }));
@@ -93,67 +58,7 @@ describe("one bead row for the Beads screen and the Beads in this chat panel (S4
   });
 });
 
-describe("the Beads board and its status tabs (delta 20260925 §3.1)", () => {
-  const bead = (id: string) => ({ id, title: id, status: "in_progress", ready: false }) as unknown as Record<string, unknown>;
-  const column = (bucket: string, label: string, beads: string[], extra: Record<string, unknown> = {}) => ({
-    bucket,
-    label,
-    total: beads.length,
-    beads: beads.map(bead),
-    hidden: 0,
-    empty: "Nothing here.",
-    ...extra,
-  });
-
-  it("draws every column in order with its name and size, and says so when one is empty", () => {
-    const tree = renderTree(
-      KanbanBoard({
-        columns: [
-          column("in_progress", "In progress", ["p1", "p2"]),
-          column("blocked", "Blocked", []),
-          column("ready", "Ready", ["r1"], { total: 9, hidden: 8 }),
-        ],
-        perRow: 3,
-        gap: 8,
-        renderBead: (row: { id: string }) => `ROW:${row.id}`,
-        styles,
-      }),
-    );
-    expect(texts(tree)).toEqual([
-      "In progress · 2",
-      "Blocked · 0",
-      "Nothing here.",
-      "Ready · 9",
-      "+8 more · narrow the filters to see them",
-    ]);
-    expect(JSON.stringify(tree)).toContain("ROW:p1");
-    expect(JSON.stringify(tree)).toContain("ROW:p2");
-    // A column header is not coloured: the status is in the words (delta 20260925 §3.2).
-    const header = allNodes(tree).find((node) => node.type === "Text")!;
-    expect(header.props.style).toBe(styles.sectionTitle);
-  });
-
-  it("gives each column a cell of exactly 100 / perRow percent, so a row never wraps early", () => {
-    const cells = (perRow: number) =>
-      allNodes(
-        renderTree(
-          KanbanBoard({
-            columns: [column("in_progress", "In progress", ["p1"]), column("blocked", "Blocked", ["b1"])],
-            perRow,
-            gap: 8,
-            renderBead: () => null,
-            styles,
-          }),
-        ),
-      )
-        .map((node) => node.props.style as { flexBasis?: string } | undefined)
-        .filter((style) => style?.flexBasis !== undefined)
-        .map((style) => style!.flexBasis);
-    expect(cells(2)).toEqual(["50%", "50%"]);
-    expect(cells(4)).toEqual(["25%", "25%"]);
-    expect(cells(1)).toEqual(["100%", "100%"]);
-  });
-
+describe("the status tabs (delta 20260925 §3.1)", () => {
   it("names the tabs for a screen reader, marks the chosen one, and reports a press", () => {
     const onSelect = vi.fn();
     const tree = renderTree(

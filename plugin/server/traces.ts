@@ -36,12 +36,7 @@ export interface AgentFacts {
   id: string;
   /** Closed by Paseo's idle collection, its session kept: a send resumes it (ADR-042). */
   resting?: boolean;
-  /**
-   * `orchestrator` only from `bmAgentsOf(…, { includeOrchestrator: true })`,
-   * which no reconstruction reads: the assessment agent is never part of a
-   * request's trace (orchestrator design §3.2).
-   */
-  role: "manager" | "worker" | "reviewer" | "orchestrator" | "unknown";
+  role: "manager" | "worker" | "reviewer" | "unknown";
   status: string;
   parentAgentId: string | null;
   createdAt: string | null;

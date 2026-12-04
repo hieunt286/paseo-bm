@@ -4,10 +4,10 @@
  * stays open. One thread per decision, stored beside the decision store
  * (`server/decision-thread-store.ts`), read by `decisions.thread` and the card.
  *
- * - Only a Worker's question (`q:`) or an Orchestrator's decision (`o:`) has
- *   an asker to ask (`askableKindOf`). A held request (`h:`) has none — its
- *   Worker is mid-call —, nor has a fallback incident (`f:`) or the owner's
- *   own override (`r:`).
+ * - Only a Worker's question (`q:`) has an asker to ask (`askableKindOf`). A
+ *   held request (`h:`) has none — its Worker is mid-call —, nor has a
+ *   fallback incident (`f:`), the owner's own override (`r:`), or a decision
+ *   of the retired Orchestrator (`o:`, ADR-053 decision 1).
  * - An entry is the owner's (`by: owner`) or the asker's (`by: asker`). On the
  *   owner's entry `agentId` is the asker the question was delivered to; on the
  *   asker's, the agent that replied, when known.
@@ -46,12 +46,11 @@ export const decisionThreadSchema = z.object({
 export type DecisionThread = z.infer<typeof decisionThreadSchema>;
 
 /** The kinds of decision whose asker can be asked back. */
-export type AskableKind = "question" | "orchestrator";
+export type AskableKind = "question";
 
-/** `question` for `q:`, `orchestrator` for `o:`, else null (held, fallback, override, not a decision id). */
+/** `question` for `q:`, else null (held, fallback, override, a retired Orchestrator decision, not a decision id). */
 export function askableKindOf(decisionId: string): AskableKind | null {
-  const kind = decisionKindOf(decisionId);
-  return kind === "question" || kind === "orchestrator" ? kind : null;
+  return decisionKindOf(decisionId) === "question" ? "question" : null;
 }
 
 /** True while the owner's last question has no reply yet. */

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { priceFor, priceUsage, type ListedPrices } from "../plugin/server/cost";
 import { costOf, forgetModelCosts, listedPricesFor, priceOfCost } from "../plugin/server/model-costs";
 import { LOOKUP_TIMEOUT_MS } from "../plugin/server/role-mode";
-import { handleTracesGet, handleTracesList } from "../plugin/server/dashboard-rpc";
+import { handleTracesList } from "../plugin/server/dashboard-rpc";
 import type { DashboardPaseo } from "../plugin/server/paseo-directory";
 import { appendRecord, clearTraceStoreCache } from "../plugin/server/trace-store";
 import { clearBeadsCache } from "../plugin/server/beads-store";
@@ -452,7 +452,7 @@ describe("the Dashboard read RPCs price from the listed rates", () => {
     clearTraceStoreCache();
   }
 
-  it("prices the listed model in traces.list and traces.get, leaves the provider-less record unpriced, and asks once", async () => {
+  it("prices the listed model in traces.list, leaves the provider-less record unpriced, and asks once", async () => {
     await seed();
     const { paseo, listModels } = dashboardPaseo();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -468,10 +468,6 @@ describe("the Dashboard read RPCs price from the listed rates", () => {
       expect(row.usage.costUsd).toBe(32.9);
       expect(row.notices.join(" ")).toContain("gpt-5.6-sol");
       expect(row.workerUsage.find((entry) => entry.agentId === "w1")?.usage.costUsd).toBe(2.4);
-
-      const { trace } = await handleTracesGet({ workspaceId: WS, traceId: row.traceId }, paseo);
-      expect(trace.usage.costUsd).toBe(32.9);
-      expect(trace.usageByModel?.find((entry) => entry.model === "qwen3-coder")?.usage.costUsd).toBe(2.4);
 
       expect(listModels.mock.calls.map((call) => call[0])).toEqual(["bm-worker"]);
       expect(warn).not.toHaveBeenCalled();

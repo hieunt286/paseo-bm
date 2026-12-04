@@ -5,13 +5,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import contribute from "../plugin/index.server";
 import { ROLE_PROMPT_SEPARATOR, applyAgentTools, applyRoleInstructions, applyRoleModel, chooseModeId, registerRoleHook, workspaceOfFolder, type AgentCreateRequest, type ProviderMode } from "../plugin/server/role-hook";
-import { LOOKUP_TIMEOUT_MS, ROLE_GETS_MODE, TIMED_OUT, capabilityOf, forgetModes, modesFor, runPostureOf, withTimeout } from "../plugin/server/role-mode";
-import { HAND_PATH_HEADING, MANAGER_HAND_PATH, OWNER_PRECEDENTS_HEADING, REVIEWER_HAND_PATH, WORKER_HAND_PATH, currentInstructions } from "../plugin/server/role-instructions";
+import { LOOKUP_TIMEOUT_MS, PROMPTING_CREATOR_MODES, ROLE_GETS_MODE, TIMED_OUT, capabilityOf, creatorModeKept, forgetModes, modesFor, runPostureOf, withTimeout } from "../plugin/server/role-mode";
+import { HAND_PATH_HEADING, MANAGER_HAND_PATH, REVIEWER_HAND_PATH, WORKER_HAND_PATH, currentInstructions } from "../plugin/server/role-instructions";
 import { createCoordinationStore } from "../plugin/server/coordination-store";
-import { createAutonomyStore } from "../plugin/server/autonomy-store";
-import { BOUNDARY_MODES, boundaryPostureOf, creatorModeOffBoundary } from "../plugin/server/role-mode";
 import { currentInstructionsHash, instructionsHashOf, roleTextOf } from "../plugin/server/instructions-label";
-import { forgetCreatedBoundaries, takeCreatedBoundary } from "../plugin/server/created-boundary";
 import { HOOK_BINDING_ENV, clearBindingCache, createBindingStore, hookTagOf, type BindingStore } from "../plugin/server/agent-bindings";
 import { binderOf } from "../plugin/server/agent-tools";
 
@@ -39,7 +36,6 @@ const roleMd = (role: string) => readFileSync(join(repoRoot, "plugin", "roles", 
 const managerMd = roleMd("manager");
 const workerMd = roleMd("worker");
 const reviewerMd = roleMd("reviewer");
-const orchestratorMd = roleMd("orchestrator");
 /**
  * What a Worker gets on a host that cannot read the bm-reviewer modes: its role
  * text plus the fallback Reviewer mode `auto` (delta 20260918g §4.9, owner
@@ -48,18 +44,12 @@ const orchestratorMd = roleMd("orchestrator");
  */
 /** The owner's review budget a new Worker is told, at its defaults (autonomy design §G.7, bead 7gxw.12). */
 const BUDGET_LINE = "Review: up to 3 re-reviews per batch while blocking findings fall; cap per request: Small 3, Medium 6, Large 12 calls.";
-/**
- * A Worker's and a Reviewer's own `Action boundary` facts line (autonomy design
- * §D.2, change-010): off, with why, unless the project's switch is on. A host
- * that lists no workspace cannot tell the project.
- */
-const BOUNDARY_UNKNOWN = "Action boundary: off — the project could not be told from the agent's folder";
-const BOUNDARY_OFF = "Action boundary: off — the project's boundary is off";
-/** Every creation the hook cannot tell is bound gets the hand path of design §16.12 after its facts lines. */
-const workerFacts = (reviewerMode: string, boundary = BOUNDARY_UNKNOWN) =>
-  `${workerMd.trimEnd()}\n\n## Runtime facts\n\nReviewer mode: \`${reviewerMode}\` — pass it as \`settings.modeId\` when you create a Reviewer.\n${BUDGET_LINE}\n${boundary}\n\n${WORKER_HAND_PATH}\n`;
+/** Every creation the hook cannot tell is bound gets the hand path of design §16.12 after its facts lines (ADR-053 decision 4: no `Action boundary` line). */
+const workerFacts = (reviewerMode: string) =>
+  `${workerMd.trimEnd()}\n\n## Runtime facts\n\nReviewer mode: \`${reviewerMode}\` — pass it as \`settings.modeId\` when you create a Reviewer.\n${BUDGET_LINE}\n\n${WORKER_HAND_PATH}\n`;
 const workerWithFallback = workerFacts("auto");
-const reviewerWith = (boundary = BOUNDARY_UNKNOWN) => `${reviewerMd.trimEnd()}\n\n## Runtime facts\n\n${boundary}\n\n${REVIEWER_HAND_PATH}\n`;
+/** An unbound Reviewer has no facts line: its role text and its hand path. */
+const reviewerWith = () => `${reviewerMd.trimEnd()}\n\n## Runtime facts\n\n${REVIEWER_HAND_PATH}\n`;
 /** An unbound agent with no facts line: its role text and its hand path. */
 const managerUnbound = `${managerMd.trimEnd()}\n\n## Runtime facts\n\n${MANAGER_HAND_PATH}\n`;
 const workerUnbound = `${workerMd.trimEnd()}\n\n## Runtime facts\n\n${WORKER_HAND_PATH}\n`;
@@ -741,37 +731,26 @@ describe("run posture — review b4 fixes (delta 20260921 §4.2.2)", () => {
 });
 
 /**
- * The fourth role (orchestrator design §3.1, REQ-077 c): a `bm-orchestrator`
- * creation gets roles/orchestrator.md, its profile's model and thinking, and a
- * mode under the Reviewer's rule — never a dangerous or planning one, never
- * auto-approve — no Paseo tools, and on a provider that can pre-approve MCP
- * tools its own tools, all pre-approved, at `/mcp/orchestrator/<secret>`
- * (§5.1, WP-603).
+ * The Orchestrator is retired (ADR-053 decision 1): `bm-orchestrator` runs no
+ * role, so a creation on it is not paseo-bm's. The hook leaves it as it is —
+ * no role text, mode, model or tools — and hands the endpoint no Paseo
+ * handle for it; no role's tools carry an Orchestrator path or tool.
  */
-describe("before(\"agent.create\") for bm-orchestrator (orchestrator design §3.1)", () => {
-  const orchestratorProfile = (extra: Record<string, unknown> = {}) => ({
-    id: "bm-orchestrator",
-    name: "Beads Orchestrator",
-    provider: "bm-orchestrator",
-    model: "claude-opus-5",
-    ...extra,
-  });
-  function paseoFor(options: { base?: string; modes?: ProviderMode[]; profile?: Record<string, unknown> | null; features?: unknown[] } = {}) {
-    const listModes = vi.fn(async () => ({ modes: options.modes ?? CLAUDE_MODES }));
-    const listFeatures = vi.fn(async () => ({ features: options.features ?? [] }));
+describe("before(\"agent.create\") leaves a retired bm-orchestrator creation alone (ADR-053 decision 1)", () => {
+  function paseoFor() {
+    const listModes = vi.fn(async () => ({ modes: CLAUDE_MODES }));
+    const listFeatures = vi.fn(async () => ({ features: [] }));
     const get = vi.fn(async () => ({
       config: {
-        providers: { "bm-orchestrator": { extends: options.base ?? "claude", label: "Beads Orchestrator" } },
-        agentProfiles: options.profile === null ? [] : [options.profile ?? orchestratorProfile()],
+        providers: { "bm-orchestrator": { extends: "claude", label: "Beads Orchestrator" } },
+        agentProfiles: [{ id: "bm-orchestrator", name: "Beads Orchestrator", provider: "bm-orchestrator", model: "claude-opus-5", modeId: "bypassPermissions" }],
       },
     }));
-    return { listModes, paseo: { providers: { listModes, listFeatures }, config: { get } } };
+    return { listModes, get, paseo: { providers: { listModes, listFeatures }, config: { get } } };
   }
-  const SECRET = "ab".repeat(32);
-  /** The endpoint's URLs: the Orchestrator's carries the secret (§5.1). */
-  const urlFor = (role: string) => `http://127.0.0.1:4567/mcp/${role}${role === "orchestrator" ? `/${SECRET}` : ""}`;
-  const ORCHESTRATOR_URL = `http://127.0.0.1:4567/mcp/orchestrator/${SECRET}`;
-  const ORCHESTRATOR_GRANTS = ["bm_projects", "bm_missions", "bm_request", "bm_agent_messages", "bm_govern", "bm_arbitrate", "bm_create_main", "bm_decisions", "bm_ask_owner", "bm_decide", "bm_direct_worker", "bm_repo", "bm_note", "bm_findings", "bm_why", "bm_reply"].map((tool) => ({ kind: "mcp", server: "paseo-bm", tool }));
+  const urlFor = (role: string) => `http://127.0.0.1:4567/mcp/${role}`;
+  /** The tools only the retired Orchestrator had; the Manager's bm_decisions and the Worker's bm_reply are their own faces. */
+  const ORCHESTRATOR_ONLY = ["bm_projects", "bm_missions", "bm_request", "bm_agent_messages", "bm_govern", "bm_arbitrate", "bm_create_main", "bm_ask_owner", "bm_decide", "bm_direct_worker", "bm_note", "bm_findings", "bm_why"];
   /** The hook as index.server registers it, with a tool endpoint serving every role. */
   function hookWithTools(paseo: unknown, usePaseo?: (paseo: unknown) => void) {
     let hook: ((input: { request: AgentCreateRequest }, context: unknown) => unknown) | undefined;
@@ -780,32 +759,17 @@ describe("before(\"agent.create\") for bm-orchestrator (orchestrator design §3.
       (await hook!({ request: { config } as unknown as AgentCreateRequest }, { paseo })) as AgentCreateRequest | undefined;
   }
 
-  it("chooses its mode by the Reviewer's rule", () => {
-    expect(ROLE_GETS_MODE.orchestrator).toBe(true);
-    expect(chooseModeId("orchestrator", CLAUDE_MODES, undefined)).toBe("auto");
-    expect(chooseModeId("orchestrator", CODEX_MODES, "full-access")).toBe("auto");
-    expect(chooseModeId("orchestrator", CLAUDE_MODES, "plan")).toBe("auto");
-    expect(chooseModeId("orchestrator", CLAUDE_MODES, "bypassPermissions", "bypassPermissions")).toBe("auto");
-    expect(chooseModeId("orchestrator", CLAUDE_MODES, "default")).toBeUndefined();
-  });
-
-  it("gets roles/orchestrator.md, its profile's model and thinking, and auto, with its own tools and no Paseo tools", async () => {
-    const { listModes, paseo } = paseoFor({ profile: orchestratorProfile({ thinkingOptionId: "high" }) });
-    const create = hookWithTools(paseo);
-    vi.spyOn(console, "warn").mockImplementation(() => {});
-    const result = await create({ provider: "bm-orchestrator/claude-haiku-5", cwd: "/repo" });
-    expect(result?.config).toMatchObject({
-      provider: "bm-orchestrator/claude-opus-5",
-      systemPrompt: orchestratorMd,
-      thinkingOptionId: "high",
-      modeId: "auto",
-      cwd: "/repo",
-    });
-    expect(listModes).toHaveBeenCalledWith("bm-orchestrator", { cwd: "/repo" });
-    // No Paseo tools (it cannot create or message agents); only its own tool server, at the secret path (WP-603).
-    expect(result?.config).not.toHaveProperty("paseoTools");
-    expect(result?.config?.mcpServers).toEqual({ "paseo-bm": { type: "http", url: ORCHESTRATOR_URL, alwaysLoad: true } });
-    expect(result?.config?.toolPolicy).toEqual({ preapproved: ORCHESTRATOR_GRANTS });
+  it("changes nothing on it and looks nothing up: no role text, mode, model, tools or Paseo handle", async () => {
+    const { listModes, get, paseo } = paseoFor();
+    const given: unknown[] = [];
+    const create = hookWithTools(paseo, (handle) => given.push(handle));
+    expect(await create({ provider: "bm-orchestrator/claude-haiku-5", cwd: "/repo" })).toBeUndefined();
+    expect(await create({ provider: "bm-orchestrator", cwd: "/repo", modeId: "bypassPermissions" })).toBeUndefined();
+    expect(listModes).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    expect(given).toEqual([]);
+    const { run } = setup();
+    expect(await run({ config: { provider: "bm-orchestrator", cwd: "/repo" } })).toBeUndefined();
   });
 
   it("hands the endpoint the context's Paseo handle on every paseo-bm creation, and a failing hand-over costs nothing", async () => {
@@ -813,73 +777,30 @@ describe("before(\"agent.create\") for bm-orchestrator (orchestrator design §3.
     const given: unknown[] = [];
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const create = hookWithTools(paseo, (handle) => given.push(handle));
-    await create({ provider: "bm-orchestrator/claude-opus-5", cwd: "/repo" });
+    await create({ provider: "bm-worker/claude-opus-5", cwd: "/repo" });
     await create({ provider: "claude/opus", cwd: "/repo" });
     expect(given).toEqual([paseo]);
     const broken = hookWithTools(paseo, () => {
       throw new Error("boom");
     });
-    expect((await broken({ provider: "bm-orchestrator/claude-opus-5", cwd: "/repo" }))?.config?.toolPolicy).toEqual({ preapproved: ORCHESTRATOR_GRANTS });
+    expect(String((await broken({ provider: "bm-worker/claude-opus-5", cwd: "/repo" }))?.config?.systemPrompt)).toContain(workerMd.trimEnd());
   });
 
-  it.each([
-    ["dangerous", "bypassPermissions"],
-    ["planning", "plan"],
-  ])("replaces a %s mode, from its creator or from its profile, with the Reviewer's pick", async (_tier, modeId) => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const fromCreator = await hookWithTools(paseoFor().paseo)({ provider: "bm-orchestrator/claude-opus-5", cwd: "/repo", modeId });
-    expect(fromCreator?.config?.modeId).toBe("auto");
-    expect(warn.mock.calls.some(([line]) => String(line).includes(`"${modeId}"`))).toBe(true);
-    const fromProfile = await hookWithTools(paseoFor({ profile: orchestratorProfile({ modeId }) }).paseo)({ provider: "bm-orchestrator/claude-opus-5", cwd: "/repo" });
-    expect(fromProfile?.config?.modeId).toBe("auto");
-  });
-
-  it("keeps auto-approve off on an untiered provider, even when its profile turns it on", async () => {
-    const { paseo } = paseoFor({
-      base: "opencode",
-      modes: [{ id: "build", label: "Build" }, { id: "review", label: "Review" }],
-      features: [{ type: "toggle", id: "auto_accept", value: false }],
-      profile: orchestratorProfile({ model: "anthropic/claude-sonnet-4-6", featureValues: { auto_accept: true } }),
-    });
-    const result = await hookWithTools(paseo)({ provider: "bm-orchestrator/anthropic/claude-sonnet-4-6", cwd: "/repo" });
-    expect(result?.config?.featureValues).toEqual({ auto_accept: false });
-    expect(result?.config?.modeId).toBe("build");
-    expect(runPostureOf("orchestrator", "untiered", [{ id: "build" }], null, null)).toEqual({ modeId: "build", featureValues: { auto_accept: false } });
-  });
-
-  it("still gets its instructions when no profile or mode can be read", async () => {
-    const { run } = setup();
-    expect((await run({ config: { provider: "bm-orchestrator", cwd: "/repo" } }))?.config?.systemPrompt).toBe(orchestratorMd);
-  });
-
-  it("gets its tools at /mcp/orchestrator/<secret> on Claude, Codex and OpenCode only, and no other role gets any of them", () => {
+  it("gives it no tool server on any base provider, and no other role an Orchestrator path or tool", () => {
     const tools = { urlFor };
     const request = { config: { provider: "bm-orchestrator/m", cwd: "/repo" } } as unknown as AgentCreateRequest;
+    for (const base of ["claude", "codex", "opencode", "pi", null]) expect(applyAgentTools(request, tools, base)).toBeUndefined();
     for (const base of ["claude", "codex", "opencode"]) {
-      const out = applyAgentTools(request, tools, base);
-      expect(out?.config.mcpServers).toEqual({ "paseo-bm": { type: "http", url: ORCHESTRATOR_URL, alwaysLoad: true } });
-      expect(out?.config.toolPolicy).toEqual({ preapproved: ORCHESTRATOR_GRANTS });
-      expect(out?.config).not.toHaveProperty("paseoTools");
       for (const provider of ["bm-manager/m", "bm-worker/m", "bm-reviewer/m", "bm-worker-fallback-2/m"]) {
         const other = applyAgentTools({ config: { provider, cwd: "/repo" } } as unknown as AgentCreateRequest, tools, base);
         expect(other?.config.mcpServers?.["paseo-bm"]).not.toMatchObject({ url: expect.stringContaining("orchestrator") });
-        // The Manager's bm_decisions is its own read-only face at /mcp/manager (autonomy design §A.9), not the Orchestrator's;
-        // the Worker's bm_reply is its own face at /mcp/worker (change-014 outcome 3).
-        const orchestratorOnly = ORCHESTRATOR_GRANTS.map((entry) => entry.tool).filter((tool) => tool !== "bm_decisions" && tool !== "bm_reply");
-        for (const grant of other?.config.toolPolicy?.preapproved ?? []) expect(orchestratorOnly).not.toContain(grant.tool);
+        for (const grant of other?.config.toolPolicy?.preapproved ?? []) expect(ORCHESTRATOR_ONLY).not.toContain(grant.tool);
       }
     }
-    // Paseo refuses a toolPolicy on Pi, Oh My Pi, Copilot and other ACP providers: the agent must still be created.
-    for (const base of ["pi", "omp", "copilot", null]) expect(applyAgentTools(request, tools, base)).toBeUndefined();
   });
 
-  it("the registered hook gives it no tool server when its base provider cannot pre-approve tools", async () => {
-    vi.spyOn(console, "warn").mockImplementation(() => {});
-    const result = await hookWithTools(paseoFor({ base: "pi" }).paseo)({ provider: "bm-orchestrator/claude-opus-5", cwd: "/repo" });
-    expect(result?.config?.systemPrompt).toBe(orchestratorMd);
-    expect(result?.config).not.toHaveProperty("mcpServers");
-    expect(result?.config).not.toHaveProperty("toolPolicy");
-    expect(result?.config).not.toHaveProperty("paseoTools");
+  it("gives only the three roles a start mode", () => {
+    expect(ROLE_GETS_MODE).toEqual({ manager: false, worker: true, reviewer: true });
   });
 });
 
@@ -918,12 +839,11 @@ describe("applyRoleModel logs its corrections and writes nothing", () => {
 });
 
 /**
- * Autonomy design §B.6, §B.9 (PRD REQ-124 b, REQ-117 c): a new Manager or
- * Worker is given the owner's active precedents of the workspace whose folder
- * is its `cwd`, and the global ones, newest 20, as `## Owner precedents`
- * after its Runtime facts. A Reviewer and the Orchestrator get none.
+ * ADR-053 decision 3: the owner's precedents are retired. A new agent's prompt
+ * is its role text and its Runtime facts, whatever precedents file an earlier
+ * build left in the data folder: no `## Owner precedents` part follows them.
  */
-describe("before(\"agent.create\") — the owner's precedents (design §B.6)", () => {
+describe("before(\"agent.create\") — no owner precedents (ADR-053 decision 3)", () => {
   let dataHome: string;
   const listing = {
     workspaces: {
@@ -960,11 +880,8 @@ describe("before(\"agent.create\") — the owner's precedents (design §B.6)", (
     mkdirSync(join(dataHome, "autonomy"), { recursive: true });
     writeFileSync(join(dataHome, "autonomy", "precedents.json"), JSON.stringify({ version: 1, entries: list }));
   };
-  const section = (prompt: unknown) => {
-    const text = String(prompt);
-    const at = text.indexOf(`${OWNER_PRECEDENTS_HEADING}\n\n`);
-    return at === -1 ? null : text.slice(at).split("\n").filter((line) => line.startsWith("- `"));
-  };
+  /** What follows the role text: the role files still name the heading, the facts never carry it. */
+  const afterRoleText = (prompt: unknown, roleText: string) => String(prompt).slice(roleText.trimEnd().length);
 
   beforeEach(() => {
     dataHome = mkdtempSync(join(isolatedHome, "bm-precedents-"));
@@ -990,75 +907,51 @@ describe("before(\"agent.create\") — the owner's precedents (design §B.6)", (
     expect(readFileSync(join(dataHome, "role-extras.json"), "utf8")).toBe(old);
   });
 
-  it("gives a new Worker the workspace's and the global active ones, newest 20, after its Runtime facts", async () => {
+  it("gives a new Worker its role text and Runtime facts alone, even with a precedents file in the data folder", async () => {
     writePrecedents(entries);
     const { run } = setup(listing);
     const prompt = String((await run({ config: { provider: "bm-worker", cwd: "/repo" } }))?.config?.systemPrompt);
-    const lines = section(prompt);
-    expect(lines).toHaveLength(20);
-    expect(lines![0]).toBe("- `subject-global` — Answer global. (all projects, until 2099-10-20)");
-    expect(lines![1]).toBe("- `subject-mine-20` — Answer mine-20. (this project, until 2099-10-20)");
-    // The two oldest of the workspace's fall past the 20 newest.
-    expect(lines!.slice(1).map((line) => /`(subject-mine-\d+)`/.exec(line)?.[1])).toEqual(mine.slice(2).reverse().map((p) => p.subject));
-    for (const other of ["subject-theirs", "subject-expired", "subject-superseded"]) expect(prompt).not.toContain(other);
-    // After the role text and its Runtime facts, which keep their order.
-    expect(prompt.startsWith(`${workerFacts("auto", BOUNDARY_OFF).trimEnd()}\n\n${OWNER_PRECEDENTS_HEADING}\n\n`)).toBe(true);
+    expect(prompt).toBe(workerFacts("auto"));
+    for (const absent of ["## Owner precedents", "subject-global", "subject-mine-20"]) expect(afterRoleText(prompt, workerMd)).not.toContain(absent);
     // The bm.instructions label is the role file's hash, and agent-labels.ts still finds the role text in the prompt.
     expect(prompt).toContain(roleTextOf("worker"));
     expect(currentInstructionsHash("worker")).toBe(instructionsHashOf(workerMd));
   });
 
-  it("gives a new Manager the same part, and a Reviewer or the Orchestrator none", async () => {
+  it("gives a new Manager and a Reviewer none either", async () => {
     writePrecedents(entries);
     const { run } = setup(listing);
     const manager = String((await run({ config: { provider: "bm-manager", cwd: "/repo" } }))?.config?.systemPrompt);
-    expect(section(manager)).toHaveLength(20);
+    expect(manager).toBe(managerUnbound);
     expect(manager).toContain(roleTextOf("manager"));
-    for (const provider of ["bm-reviewer", "bm-orchestrator"]) {
-      const prompt = (await run({ config: { provider, cwd: "/repo" } }))?.config?.systemPrompt;
-      expect(String(prompt), provider).not.toContain(OWNER_PRECEDENTS_HEADING);
-    }
+    expect(afterRoleText(manager, managerMd)).not.toContain("## Owner precedents");
+    const reviewer = (await run({ config: { provider: "bm-reviewer", cwd: "/repo" } }))?.config?.systemPrompt;
+    expect(reviewer).toBe(reviewerWith());
   });
 
-  it("gives only the global ones when the workspace of the cwd cannot be told", async () => {
-    writePrecedents(entries);
-    for (const [paseo, cwd] of [[listing, "/elsewhere"], [{}, "/repo"], [{ workspaces: { list: async () => { throw new Error("busy"); } } }, "/repo"]] as const) {
-      const { run } = setup(paseo);
-      const prompt = (await run({ config: { provider: "bm-worker", cwd } }))?.config?.systemPrompt;
-      expect(section(prompt)).toEqual(["- `subject-global` — Answer global. (all projects, until 2099-10-20)"]);
-    }
-  });
-
-  it("gives a new Worker the owner's review cap from Settings → Coordination; a Worker created before keeps its own (delivery line design §5.6)", async () => {
+  it("gives a new Worker the fixed review cap: review.callsPerBatch is the constant 3, and a file that still stores 2 is ignored (delivery line design §5.6; ADR-053 decision 8)", async () => {
     const { run } = setup(listing);
     const before = String((await run({ config: { provider: "bm-worker", cwd: "/repo" } }))?.config?.systemPrompt);
     expect(before).toContain(`\n${BUDGET_LINE}\n`);
-    createCoordinationStore(dataHome).set({ key: "review.callsPerBatch", value: 2 });
+    expect(() => createCoordinationStore(dataHome).set({ key: "review.callsPerBatch", value: 2 })).toThrow("review.callsPerBatch is no longer a setting: it is fixed at 3");
+    mkdirSync(join(dataHome, "coordination"), { recursive: true });
+    writeFileSync(createCoordinationStore(dataHome).path, JSON.stringify({ version: 1, review: { callsPerBatch: 2 } }));
     const after = String((await run({ config: { provider: "bm-worker", cwd: "/repo" } }))?.config?.systemPrompt);
-    expect(after).toContain("\nReview: up to 3 re-reviews per batch while blocking findings fall; cap per request: Small 2, Medium 4, Large 8 calls.\n");
-    // The earlier Worker's instructions were fixed when it was created: nothing sends it the new cap.
-    expect(before).toContain(`\n${BUDGET_LINE}\n`);
+    expect(after).toContain(`\n${BUDGET_LINE}\n`);
+    expect(after).not.toContain("Small 2");
     // Only a Worker is told a cap.
-    for (const provider of ["bm-manager", "bm-reviewer", "bm-orchestrator"]) {
+    for (const provider of ["bm-manager", "bm-reviewer"]) {
       expect(String((await run({ config: { provider, cwd: "/repo" } }))?.config?.systemPrompt), provider).not.toContain("cap per request");
     }
   });
 
-  it("writes no heading when there are none, or when the store cannot be read, and still creates the agent", async () => {
+  it("writes no heading whatever the retired precedents file holds, even an unreadable one, and still creates the agent", async () => {
     const { run } = setup(listing);
-    expect((await run({ config: { provider: "bm-worker", cwd: "/repo" } }))?.config?.systemPrompt).toBe(workerFacts("auto", BOUNDARY_OFF));
+    expect((await run({ config: { provider: "bm-worker", cwd: "/repo" } }))?.config?.systemPrompt).toBe(workerFacts("auto"));
     writePrecedents([entry("expired", { expiresAt: "2000-01-01T00:00:00.000Z" }), entry("theirs", { scope: "ws-2" })]);
-    expect((await run({ config: { provider: "bm-worker", cwd: "/repo" } }))?.config?.systemPrompt).toBe(workerFacts("auto", BOUNDARY_OFF));
+    expect((await run({ config: { provider: "bm-worker", cwd: "/repo" } }))?.config?.systemPrompt).toBe(workerFacts("auto"));
     writeFileSync(join(dataHome, "autonomy", "precedents.json"), "{ not json");
     expect((await run({ config: { provider: "bm-manager", cwd: "/repo" } }))?.config?.systemPrompt).toBe(managerUnbound);
-  });
-
-  it("keeps a Manager's prompt that manager.ensure already built with its precedents, without a second copy", async () => {
-    writePrecedents(entries);
-    const { run } = setup(listing);
-    // manager.ensure read the store a moment earlier, when only the global one existed.
-    const built = `${managerMd.trimEnd()}\n\n${OWNER_PRECEDENTS_HEADING}\n\n- \`subject-global\` — Answer global. (all projects, until 2099-10-20)\n`;
-    expect(await run({ config: { provider: "bm-manager/opus", cwd: "/repo", systemPrompt: built } })).toBeUndefined();
   });
 });
 
@@ -1075,49 +968,41 @@ describe("workspaceOfFolder", () => {
 });
 
 /**
- * The action boundary per project (autonomy design §D.2, change-009 C2,
- * change-010 C1–C5): off by default; where the owner turned it on, a new
- * Worker or Reviewer on Claude or Codex starts in the least permissive mode,
- * and its Runtime facts say `Action boundary: on`. Elsewhere today's modes,
- * and a creator's boundary mode is moved back to today's pick.
+ * ADR-053 decision 4: there is no action boundary. A project whose stored
+ * policy still has the switch on (an older build's data) changes nothing: a
+ * new Worker or Reviewer starts under today's rule, the plugin sets no
+ * provider options for it, and no Runtime facts carry an `Action boundary`
+ * line.
  */
-describe("before(\"agent.create\") — the action boundary per project (autonomy design §D.2, change-010)", () => {
+describe("before(\"agent.create\") — no action boundary (ADR-053 decision 4)", () => {
   let dataHome: string;
-  const ON_AT = "2026-10-01T08:00:00.000Z";
-  const OPENCODE = [{ id: "bytes", label: "Bytes" }, { id: "review", label: "Review" }];
-  const MODES: Record<string, ProviderMode[]> = { claude: CLAUDE_MODES, codex: CODEX_MODES, opencode: OPENCODE, pi: [] };
-  const CODEX_WORKER_OPTIONS = { approval_policy: "untrusted", sandbox_mode: "danger-full-access", web_search: "disabled" };
-  const CODEX_REVIEWER_OPTIONS = { approval_policy: "untrusted", sandbox_mode: "workspace-write", web_search: "disabled" };
-  const ON = "Action boundary: on";
+  const MODES: Record<string, ProviderMode[]> = { claude: CLAUDE_MODES, codex: CODEX_MODES };
 
-  /** A host with two projects (`/on` has the boundary on, `/off` not), each alias on `bases`' provider, and the profiles given. */
-  function host(bases: Record<string, string>, profiles: Array<Record<string, unknown>> = []) {
+  /** A host with two projects (`/on` had the boundary on in an older build, `/off` not), each alias on `bases`' provider. */
+  function host(bases: Record<string, string>) {
     return {
       workspaces: {
         list: async () => ({ entries: [{ workspace: { id: "ws-on", directory: "/on" } }, { workspace: { id: "ws-off", directory: "/off" } }] }),
       },
       providers: {
         listModes: async (alias: string) => ({ modes: MODES[bases[alias] ?? ""] ?? [] }),
-        listFeatures: async () => ({ features: [{ type: "toggle", id: "auto_accept", value: false }] }),
+        listFeatures: async () => ({ features: [] }),
       },
       config: {
         get: async () => ({
-          config: { providers: Object.fromEntries(Object.entries(bases).map(([alias, base]) => [alias, { extends: base }])), agentProfiles: profiles },
+          config: { providers: Object.fromEntries(Object.entries(bases).map(([alias, base]) => [alias, { extends: base }])), agentProfiles: [] },
         }),
       },
     };
   }
   const prompt = (result: Request | undefined) => String(result?.config?.systemPrompt);
-  const boundaryLine = (result: Request | undefined) => {
-    const text = prompt(result);
-    const at = text.lastIndexOf("\n## Runtime facts\n");
-    return at === -1 ? null : (/^Action boundary: .*$/m.exec(text.slice(at))?.[0] ?? null);
-  };
 
   beforeEach(() => {
     dataHome = mkdtempSync(join(isolatedHome, "bm-boundary-"));
     process.env.PASEO_BM_HOME = dataHome;
-    createAutonomyStore(dataHome).setBoundary({ workspaceId: "ws-on", enabled: true, confirmed: true }, ON_AT);
+    // The retired autonomy policy an older build wrote, with `ws-on`'s switch on.
+    mkdirSync(join(dataHome, "autonomy"), { recursive: true });
+    writeFileSync(join(dataHome, "autonomy", "policy.json"), JSON.stringify({ version: 1, projects: {}, challenger: {}, boundary: { "ws-on": { enabled: true, at: "2026-10-01T08:00:00.000Z" } } }));
     vi.spyOn(console, "warn").mockImplementation(() => {});
   });
   afterEach(() => {
@@ -1125,109 +1010,46 @@ describe("before(\"agent.create\") — the action boundary per project (autonomy
     rmSync(dataHome, { recursive: true, force: true });
   });
 
-  it("the modes table is §D.2's, by base provider and role", () => {
-    expect(BOUNDARY_MODES).toEqual({
-      claude: { worker: { modeId: "default" }, reviewer: { modeId: "default" } },
-      codex: { worker: { modeId: "auto", providerOptions: CODEX_WORKER_OPTIONS }, reviewer: { modeId: "auto", providerOptions: CODEX_REVIEWER_OPTIONS } },
-    });
-    const on = (role: "worker" | "reviewer" | "manager" | "orchestrator", base: string | null, profileModeId: string | null = null, modes: ProviderMode[] | null = CLAUDE_MODES) =>
-      boundaryPostureOf({ role, base, project: "on", modes, profileModeId });
-    expect(on("worker", "claude")).toEqual({ on: true, modeId: "default" });
-    expect(on("reviewer", "codex", null, CODEX_MODES)).toEqual({ on: true, modeId: "auto", providerOptions: CODEX_REVIEWER_OPTIONS });
-    expect(on("manager", "claude")).toBeNull();
-    expect(on("orchestrator", "claude")).toBeNull();
-    expect(on("worker", "opencode", null, OPENCODE)).toEqual({ on: false, reason: "its provider is only watched (detection)" });
-    expect(on("worker", null)).toEqual({ on: false, reason: "its provider could not be read" });
-    expect(on("worker", "claude", "acceptEdits")).toEqual({ on: false, reason: "its profile's mode is set by hand" });
-    // A list without the boundary mode: today's rule. A list that cannot be read: the table (Claude and Codex list them).
-    expect(on("worker", "claude", null, [m("bypassPermissions", "dangerous")])).toEqual({ on: false, reason: "its provider does not list the boundary's mode" });
-    expect(on("worker", "claude", null, null)).toEqual({ on: true, modeId: "default" });
-    expect(boundaryPostureOf({ role: "worker", base: "claude", project: "off", modes: CLAUDE_MODES, profileModeId: null })).toEqual({ on: false, reason: "the project's boundary is off" });
-    expect(boundaryPostureOf({ role: "worker", base: "claude", project: "unknown", modes: CLAUDE_MODES, profileModeId: null })).toEqual({
-      on: false,
-      reason: "the project could not be told from the agent's folder",
-    });
-    // Off: a creator's boundary mode counts as none; another mode is kept.
-    expect(creatorModeOffBoundary("worker", "claude", "default")).toBeUndefined();
-    expect(creatorModeOffBoundary("worker", "claude", "acceptEdits")).toBe("acceptEdits");
-    expect(creatorModeOffBoundary("orchestrator", "claude", "default")).toBe("default");
-  });
-
-  it("on: a Claude Worker and Reviewer start in default, a creator's bypassPermissions corrected with one log line", async () => {
+  it("a project whose stored switch is still on: today's modes, no provider options, no Action boundary line", async () => {
     const { run } = setup(host({ "bm-worker": "claude", "bm-reviewer": "claude", "bm-manager": "claude" }));
-    const warn = vi.mocked(console.warn);
-    const worker = await run({ config: { provider: "bm-worker", cwd: "/on", modeId: "bypassPermissions" } });
-    expect(worker?.config?.modeId).toBe("default");
-    expect(worker?.config).not.toHaveProperty("providerOptions");
-    expect(boundaryLine(worker)).toBe(ON);
-    expect(warn.mock.calls.some((call) => /"bypassPermissions".*action boundary.*"default"/.test(String(call[0])))).toBe(true);
-    // The Worker is told the Reviewer's boundary mode to pass.
-    expect(prompt(worker)).toContain("Reviewer mode: `default` — pass it as `settings.modeId` when you create a Reviewer.");
-    const reviewer = await run({ config: { provider: "bm-reviewer/claude-sonnet-5", cwd: "/on", modeId: "default" } });
-    expect(reviewer?.config?.modeId).toBe("default");
-    expect(boundaryLine(reviewer)).toBe(ON);
-  });
-
-  it("on: a Codex Worker in auto with the danger-full-access options, a Codex Reviewer in auto with the workspace-write options", async () => {
-    const { run } = setup(host({ "bm-worker": "codex", "bm-reviewer": "codex" }));
-    const worker = await run({ config: { provider: "bm-worker", cwd: "/on", modeId: "full-access", providerOptions: { model_reasoning_summary: "auto", sandbox_mode: "read-only" } } });
-    expect(worker?.config).toMatchObject({ modeId: "auto", providerOptions: { model_reasoning_summary: "auto", ...CODEX_WORKER_OPTIONS } });
-    expect(boundaryLine(worker)).toBe(ON);
-    expect(prompt(worker)).toContain("Reviewer mode: `auto` —");
-    const reviewer = await run({ config: { provider: "bm-reviewer", cwd: "/on", modeId: "full-access" } });
-    expect(reviewer?.config).toMatchObject({ modeId: "auto", providerOptions: CODEX_REVIEWER_OPTIONS });
-    expect(boundaryLine(reviewer)).toBe(ON);
-  });
-
-  it("on: a mode hand-set on the profile wins, and the facts say the boundary is off for it", async () => {
-    const { run } = setup(host({ "bm-worker": "claude", "bm-reviewer": "claude", "bm-manager": "claude" }, [{ id: "bm-worker", modeId: "acceptEdits" }]));
-    const worker = await run({ config: { provider: "bm-worker", cwd: "/on" } });
-    expect(worker?.config?.modeId).toBe("acceptEdits");
-    expect(boundaryLine(worker)).toBe("Action boundary: off — its profile's mode is set by hand");
-    // The Manager is told the profile's mode, not the boundary's.
-    const manager = await run({ config: { provider: "bm-manager", cwd: "/on" } });
-    expect(prompt(manager)).toContain("Worker mode: `acceptEdits` —");
-  });
-
-  it("on: the Orchestrator keeps auto and gets no facts line; the Manager's own mode is untouched and it is told the Worker's boundary mode", async () => {
-    const { run } = setup(host({ "bm-worker": "claude", "bm-reviewer": "codex", "bm-manager": "claude", "bm-orchestrator": "claude" }));
-    const orchestrator = await run({ config: { provider: "bm-orchestrator", cwd: "/on" } });
-    expect(orchestrator?.config?.modeId).toBe("auto");
-    expect(prompt(orchestrator)).not.toContain("Action boundary");
-    const manager = await run({ config: { provider: "bm-manager", cwd: "/on", modeId: "bypassPermissions" } });
-    expect(manager?.config?.modeId).toBe("bypassPermissions");
-    expect(prompt(manager)).toContain("Worker mode: `default` — pass it as `settings.modeId` when you create a Worker.");
-    expect(prompt(manager)).not.toContain("Action boundary");
-  });
-
-  it("on: OpenCode and a provider without modes keep today's posture, only watched", async () => {
-    const { run } = setup(host({ "bm-worker": "opencode", "bm-reviewer": "pi" }));
-    const worker = await run({ config: { provider: "bm-worker", cwd: "/on" } });
-    expect(worker?.config).toMatchObject({ modeId: "bytes", featureValues: { auto_accept: true } });
-    expect(worker?.config).not.toHaveProperty("providerOptions");
-    expect(boundaryLine(worker)).toBe("Action boundary: off — its provider is only watched (detection)");
-    const reviewer = await run({ config: { provider: "bm-reviewer", cwd: "/on", modeId: "default" } });
-    expect(reviewer?.config).not.toHaveProperty("modeId");
-    expect(boundaryLine(reviewer)).toBe("Action boundary: off — its provider is only watched (detection)");
-  });
-
-  it("off, or a project it cannot find: today's modes, and a creator's boundary mode is moved back to today's pick", async () => {
-    const { run } = setup(host({ "bm-worker": "claude", "bm-reviewer": "claude", "bm-manager": "claude" }));
-    for (const [cwd, line] of [
-      ["/off", "Action boundary: off — the project's boundary is off"],
-      ["/elsewhere", "Action boundary: off — the project could not be told from the agent's folder"],
-    ] as const) {
-      const fresh = await run({ config: { provider: "bm-worker", cwd } });
-      expect(fresh?.config?.modeId, cwd).toBe("bypassPermissions");
-      expect(boundaryLine(fresh), cwd).toBe(line);
-      expect(prompt(fresh), cwd).toContain("Reviewer mode: `auto` —");
-      // Runtime facts written while the switch was on: the Worker would ask with nobody answering.
-      expect((await run({ config: { provider: "bm-worker", cwd, modeId: "default" } }))?.config?.modeId, cwd).toBe("bypassPermissions");
-      expect((await run({ config: { provider: "bm-reviewer", cwd, modeId: "default" } }))?.config?.modeId, cwd).toBe("auto");
-      // Another mode the creator chose is kept, as today.
-      expect((await run({ config: { provider: "bm-worker", cwd, modeId: "acceptEdits" } }))?.config?.modeId, cwd).toBe("acceptEdits");
+    for (const cwd of ["/on", "/off", "/elsewhere"]) {
+      const worker = await run({ config: { provider: "bm-worker", cwd } });
+      expect(worker?.config?.modeId, cwd).toBe("bypassPermissions");
+      expect(worker?.config, cwd).not.toHaveProperty("providerOptions");
+      expect(prompt(worker), cwd).toContain("Reviewer mode: `auto` —");
+      const reviewer = await run({ config: { provider: "bm-reviewer", cwd } });
+      expect(reviewer?.config?.modeId, cwd).toBe("auto");
       const manager = await run({ config: { provider: "bm-manager", cwd } });
       expect(prompt(manager), cwd).toContain("Worker mode: `bypassPermissions` —");
+      for (const created of [worker, reviewer, manager]) expect(prompt(created).slice(prompt(created).lastIndexOf("\n## Runtime facts\n")), cwd).not.toContain("Action boundary");
+    }
+    // A Codex Worker keeps the mode its creator chose, and the plugin adds no creation options.
+    const { run: codex } = setup(host({ "bm-worker": "codex", "bm-reviewer": "codex" }));
+    const worker = await codex({ config: { provider: "bm-worker", cwd: "/on", modeId: "full-access" } });
+    expect(worker?.config?.modeId).toBe("full-access");
+    expect(worker?.config).not.toHaveProperty("providerOptions");
+  });
+
+  it("a creator's mode that asks on every permission counts as none for a Worker or Reviewer; another mode or role keeps it", () => {
+    expect(PROMPTING_CREATOR_MODES).toEqual({ claude: { worker: "default", reviewer: "default" }, codex: { worker: "auto", reviewer: "auto" } });
+    expect(creatorModeKept("worker", "claude", "default")).toBeUndefined();
+    expect(creatorModeKept("reviewer", "claude", "default")).toBeUndefined();
+    expect(creatorModeKept("worker", "codex", "auto")).toBeUndefined();
+    expect(creatorModeKept("reviewer", "codex", "auto")).toBeUndefined();
+    expect(creatorModeKept("worker", "claude", "acceptEdits")).toBe("acceptEdits");
+    expect(creatorModeKept("worker", "claude", undefined)).toBeUndefined();
+    expect(creatorModeKept(null, "claude", "default")).toBe("default");
+    expect(creatorModeKept("manager", "claude", "default")).toBe("default");
+    expect(creatorModeKept("worker", "opencode", "default")).toBe("default");
+    expect(creatorModeKept("worker", null, "default")).toBe("default");
+  });
+
+  it("the hook replaces a creator's Always Ask mode with today's pick, in every project; another chosen mode is kept", async () => {
+    const { run } = setup(host({ "bm-worker": "claude", "bm-reviewer": "claude", "bm-manager": "claude" }));
+    for (const cwd of ["/on", "/off", "/elsewhere"]) {
+      expect((await run({ config: { provider: "bm-worker", cwd, modeId: "default" } }))?.config?.modeId, cwd).toBe("bypassPermissions");
+      expect((await run({ config: { provider: "bm-reviewer", cwd, modeId: "default" } }))?.config?.modeId, cwd).toBe("auto");
+      expect((await run({ config: { provider: "bm-worker", cwd, modeId: "acceptEdits" } }))?.config?.modeId, cwd).toBe("acceptEdits");
     }
     const { run: codex } = setup(host({ "bm-worker": "codex", "bm-reviewer": "codex" }));
     const worker = await codex({ config: { provider: "bm-worker", cwd: "/off", modeId: "auto" } });
@@ -1235,46 +1057,12 @@ describe("before(\"agent.create\") — the action boundary per project (autonomy
     expect(worker?.config).not.toHaveProperty("providerOptions");
   });
 
-  // Live check 2026-10-01 F1: agent.created sees no prompt yet, so the hook keeps what it applied for it.
-  it("records the boundary it applied to each Worker and Reviewer, by alias and folder, for agent.created's bm.boundary", async () => {
-    forgetCreatedBoundaries();
-    const { run } = setup(host({ "bm-worker": "codex", "bm-reviewer": "claude", "bm-manager": "claude", "bm-orchestrator": "claude" }));
-    await run({ config: { provider: "bm-worker/gpt-5.6-luna", cwd: "/on", modeId: "full-access" } });
-    await run({ config: { provider: "bm-reviewer", cwd: "/off" } });
-    await run({ config: { provider: "bm-manager", cwd: "/on" } });
-    await run({ config: { provider: "bm-orchestrator", cwd: "/on" } });
-    // agent.created names the alias with or without the model, and the same folder.
-    expect(takeCreatedBoundary("bm-worker", "/on/")).toBe("on");
-    expect(takeCreatedBoundary("bm-worker", "/on")).toBeNull();
-    expect(takeCreatedBoundary("bm-reviewer/claude-sonnet-5", "/off")).toBe("off");
-    // Nothing for the roles the boundary does not cover.
-    expect(takeCreatedBoundary("bm-manager", "/on")).toBeNull();
-    expect(takeCreatedBoundary("bm-orchestrator", "/on")).toBeNull();
-  });
-
-  it("a Phase 2/3 policy file, an absent and a malformed entry read as off", async () => {
-    const { run } = setup(host({ "bm-worker": "claude", "bm-reviewer": "claude" }));
-    for (const boundary of [undefined, { "ws-on": { enabled: false, at: ON_AT } }, { "ws-on": { enabled: true } }, { "ws-on": true }, "on"]) {
-      writeFileSync(
-        join(dataHome, "autonomy", "policy.json"),
-        JSON.stringify({ version: 1, projects: {}, challenger: {}, ...(boundary === undefined ? {} : { boundary }) }),
-      );
-      const worker = await run({ config: { provider: "bm-worker", cwd: "/on" } });
-      expect(worker?.config?.modeId, JSON.stringify(boundary)).toBe("bypassPermissions");
-      expect(boundaryLine(worker), JSON.stringify(boundary)).toBe("Action boundary: off — the project's boundary is off");
-    }
-  });
-
-  it("a hook that runs out of its budget leaves the facts line off (no line) and the creator's mode as it was", async () => {
-    forgetCreatedBoundaries();
+  it("a hook that runs out of its budget leaves the creator's mode as it was, with no facts line", async () => {
     const never = new Promise(() => {});
     const { run } = setup({ ...host({ "bm-worker": "claude" }), workspaces: { list: () => never }, providers: { listModes: () => never } });
     const result = await pastLookupBudget(() => run({ config: { provider: "bm-worker", cwd: "/on", modeId: "default" } }));
     expect(result?.config?.systemPrompt).toBe(workerUnbound);
     expect(result?.config?.modeId).toBe("default");
-    expect(boundaryLine(result)).toBeNull();
-    // Outside the boundary, so agent.created labels it off (live check 2026-10-01 F1).
-    expect(takeCreatedBoundary("bm-worker", "/on")).toBe("off");
   });
 });
 

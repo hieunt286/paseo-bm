@@ -271,15 +271,15 @@ describe("setup.status: what the machine's setup looks like (0.4.0, design §7.1
 
   const statusDeps = () => ({ ...deps(), env: { PATH: "" }, isExecutable: () => false, run: async () => ({ code: 0, output: "" }) });
 
-  it("reports the roles, the switch, the sign-ins and the data folder", async () => {
+  it("reports the roles, the switch, the sign-ins and the data folder; an older machine's bm-orchestrator entries are no role (ADR-053 decision 1)", async () => {
     const status = await handleSetupStatus(setUpDaemon(), statusDeps());
 
     expect(status.setup).toMatchObject({
-      roles: { present: ["manager", "worker", "reviewer", "orchestrator"], missing: [], created: null, cleanedUpAt: null },
+      roles: { present: ["manager", "worker", "reviewer"], missing: [], created: null, cleanedUpAt: null },
       agentTools: { injectIntoAgents: true, setBy: null },
       logins: [
         { provider: "claude", roles: ["manager", "worker"], state: "logged-in", loginCommand: "claude auth login" },
-        { provider: "codex", roles: ["reviewer", "orchestrator"], state: "logged-out", loginCommand: "codex login" },
+        { provider: "codex", roles: ["reviewer"], state: "logged-out", loginCommand: "codex login" },
       ],
       skillsRun: null,
       dataHome: { path: home, source: "default", reason: null },
@@ -298,7 +298,7 @@ describe("setup.status: what the machine's setup looks like (0.4.0, design §7.1
 
     const status = await handleSetupStatus(bare, statusDeps());
 
-    expect(status.setup?.roles).toMatchObject({ present: [], missing: ["manager", "worker", "reviewer", "orchestrator"] });
+    expect(status.setup?.roles).toMatchObject({ present: [], missing: ["manager", "worker", "reviewer"] });
     expect(status.setup?.agentTools).toEqual({ injectIntoAgents: false, setBy: null });
     expect(status.setup?.logins).toEqual([]);
   });

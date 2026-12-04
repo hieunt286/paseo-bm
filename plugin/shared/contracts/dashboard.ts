@@ -3,21 +3,16 @@ import { z } from "zod";
 import {
   agentIdSchema,
   agentRoleSchema,
-  evidenceSchema,
   guardrailReportSchema,
-  parsedReportSchema,
-  parsedReviewSchema,
   tierSchema,
-  traceMessageSchema,
   usageSchema,
   workspaceIdSchema,
 } from "./persisted";
 
 /**
- * The Dashboard: the views of the trace store (a request's row and detail,
- * tokens and context per agent), the bead and workspace figures, and the
- * `traces.*` RPCs that read, delete and move traces. The record they are
- * built from is in `persisted.ts`.
+ * The Dashboard: the views of the trace store (a request's row), the bead and
+ * workspace figures, and the `traces.*` RPCs that list, delete and move
+ * traces. The record they are built from is in `persisted.ts`.
  * Import from `shared/contracts.ts`, which re-exports this module.
  */
 
@@ -196,138 +191,6 @@ export const traceSummarySchema = z.object({
   chainPosition: z.number().int().positive().optional(),
 });
 
-/** Timing of one agent inside a trace (design §7.1). */
-export const agentTimingSchema = z.object({
-  agentId: agentIdSchema,
-  role: agentRoleSchema,
-  startedAt: z.string().nullable(),
-  lastActivityAt: z.string().nullable(),
-  ms: z.number().int().nonnegative().nullable(),
-  state: traceStateSchema,
-});
-
-/** Timing of one Manager turn (design §7.1). */
-export const turnTimingSchema = z.object({
-  turnId: z.string().nullable(),
-  startedAt: z.string().nullable(),
-  endedAt: z.string().nullable(),
-  ms: z.number().int().nonnegative().nullable(),
-});
-
-/**
- * The twelve fixed feature-workflow steps the Dashboard reports on (REQ-045a;
- * `review_plan` added by delta 20260917-workflow-skills §5.5).
- */
-export const workflowStepSchema = z.enum([
-  "classify_tier",
-  "prd",
-  "design",
-  "adr",
-  "plan",
-  "review_plan",
-  "convert_to_beads",
-  "polish_beads",
-  "implement",
-  "review_batches",
-  "build_and_tests",
-  "close_with_evidence",
-]);
-
-/**
- * One row of the workflow table. `skipped` is only legal when the Worker stated
- * a tier that REQ-036 allows to skip that step; everything else is `unknown`
- * (REQ-045d) — the rule that keeps the table from accusing a good run.
- */
-export const workflowStepResultSchema = z.object({
-  step: workflowStepSchema,
-  status: z.enum(["done", "skipped", "unknown"]),
-  confidence: confidenceSchema,
-  evidence: z.array(evidenceSchema),
-  note: z.string().nullable(),
-});
-
-/** A bead the trace touched, with its current state read from the store (REQ-044). */
-export const traceBeadSchema = z.object({
-  id: z.string().min(1),
-  title: z.string().nullable(),
-  statusNow: z.string().nullable(),
-  action: z.enum(["created", "updated", "closed", "ready"]),
-  confidence: confidenceSchema,
-  evidence: z.array(evidenceSchema),
-});
-
-/**
- * A provider-internal sub-agent seen only as a tool-call trace. Paseo 0.8 gives
- * plugins no way to list them (`listProviderSubagents` is `DaemonClient`-only),
- * so these are counted as traces, and labelled as such (REQ-042e).
- */
-export const subAgentTraceSchema = z.object({
-  agentId: agentIdSchema,
-  subAgentType: z.string().nullable(),
-  description: z.string().nullable(),
-  count: z.number().int().nonnegative(),
-});
-
-/**
- * One combination of model, thinking option and mode an agent ran on, and in
- * how many turns (delta 20260918 §4.3, REQ-058 a–c). `recorded: false` means the
- * turn predates the collector recording it (or its snapshot could not be read):
- * the model then comes from `usage` and thinking/mode are unknown — which is not
- * the same as `recorded: true` with `thinkingOptionId: null`, the provider's default.
- */
-export const runtimeRowSchema = z.object({
-  model: z.string().nullable(),
-  thinkingOptionId: z.string().nullable(),
-  modeId: z.string().nullable(),
-  recorded: z.boolean(),
-  turns: z.number().int().positive(),
-});
-
-/** Full detail of one trace (design §4.3). */
-export const traceDetailSchema = traceSummarySchema.extend({
-  sent: z.object({
-    userRequest: traceMessageSchema.nullable(),
-    workerInitialPrompts: z.array(traceMessageSchema),
-    reviewRequests: z.array(traceMessageSchema.extend({ batchId: z.string().nullable() })),
-  }),
-  received: z.object({
-    reports: z.array(parsedReportSchema),
-    reviews: z.array(parsedReviewSchema),
-    managerReplies: z.array(traceMessageSchema),
-  }),
-  timing: z.object({
-    totalMs: z.number().int().nonnegative().nullable(),
-    managerTurns: z.array(turnTimingSchema),
-    workers: z.array(agentTimingSchema),
-    reviewers: z.array(agentTimingSchema),
-    basis: z.string(),
-  }),
-  usageByAgent: z.array(
-    z.object({
-      agentId: agentIdSchema,
-      role: agentRoleSchema,
-      usage: usageSchema,
-      /** What this agent ran on, one row per distinct combination (delta 20260918 §4.3). */
-      runtime: z.array(runtimeRowSchema).optional(),
-    }),
-  ),
-  /** Tokens and cost per model the agents actually ran (delta 20260918 §4.3, REQ-058d). */
-  usageByModel: z.array(z.object({ model: z.string().nullable(), usage: usageSchema })).optional(),
-  beads: z.array(traceBeadSchema),
-  workflowSteps: z.array(workflowStepResultSchema),
-  subAgentTraces: z.array(subAgentTraceSchema),
-  /** Messages the user typed directly to an agent of this request, oldest first. */
-  userMessages: z.array(traceMessageSchema),
-  /** Skills each agent loaded, oldest first. */
-  skills: z.array(z.object({ agentId: agentIdSchema, skill: z.string(), at: z.string().nullable() })),
-  /**
-   * The Workers that took the request over by a handoff, each with the Worker
-   * it replaced (their `bm.handoffFrom` label; autonomy design §G.6). Absent
-   * when there was none, and from a server before it.
-   */
-  handoffs: z.array(z.object({ agentId: agentIdSchema, from: agentIdSchema })).optional(),
-});
-
 /**
  * Bead statistics of one workspace (REQ-046). `present: false` means the
  * workspace has no `.beads/issues.jsonl` — an empty state, not an error.
@@ -374,69 +237,6 @@ export const tracesListRpc = defineRpc({
     notices: z.array(z.string()),
   }),
 });
-
-/** `traces.get` — full detail of one trace; unknown id fails `E_TRACE_NOT_FOUND`. */
-export const tracesGetRpc = defineRpc({
-  name: "traces.get",
-  input: z.object({
-    workspaceId: workspaceIdSchema,
-    traceId: z.string().min(1),
-  }),
-  output: z.object({
-    trace: traceDetailSchema,
-  }),
-});
-
-/** The most context points `traces.agents` sends per agent: its newest turns that have one. */
-export const CONTEXT_TREND_MAX = 24;
-
-/**
- * One agent's tokens and context over a scope (autonomy design §G.2 Shown),
- * each turn read with `turnTokensOf` beside the agent's turn before it that
- * had usage. Numbers only: the id is the client's key, shown only under a
- * request's Details.
- */
-export const agentTokenFiguresSchema = z.object({
-  agentId: agentIdSchema,
-  role: agentRoleSchema,
-  /** The agent's turns in scope, and those with usage. */
-  turns: z.number().int().nonnegative(),
-  turnsWithUsage: z.number().int().nonnegative(),
-  /** Tokens read over the turns with usage, each by its provider's counting. */
-  tokensRead: z.number().nonnegative(),
-  /** Turns with usage whose provider reports only the last model call (Codex, OpenCode): their tokens read are a lower bound. */
-  lastCallTurns: z.number().int().nonnegative(),
-  /** The context at the end of each turn that has one, oldest first: the newest `CONTEXT_TREND_MAX`. */
-  contextTrend: z.array(z.number().nonnegative()).max(CONTEXT_TREND_MAX),
-  /** Turns in scope with a context figure (`contextTrend` holds the newest), and how many of them are estimates. */
-  contextTurns: z.number().int().nonnegative(),
-  contextEstimated: z.number().int().nonnegative(),
-  /** The largest context in scope; null with none. */
-  contextPeak: z.number().nonnegative().nullable(),
-  /** The newest window the provider reported in scope; null when none was. */
-  contextMax: z.number().int().positive().nullable(),
-  /** Compactions recorded in scope. */
-  compactions: z.number().int().nonnegative(),
-});
-
-/**
- * `traces.agents` — reads only. Tokens and context per agent (autonomy design
- * §G.2): with `traceId`, of every agent over that request's turns; without,
- * of each agent Paseo lists in the workspace (not archived) over its life.
- * An unknown `traceId` fails `E_TRACE_NOT_FOUND`.
- */
-export const tracesAgentsRpc = defineRpc({
-  name: "traces.agents",
-  input: z.object({
-    workspaceId: workspaceIdSchema,
-    traceId: z.string().min(1).optional(),
-  }),
-  output: z.object({
-    agents: z.array(agentTokenFiguresSchema),
-  }),
-});
-
-export type AgentTokenFigures = z.infer<typeof agentTokenFiguresSchema>;
 
 /**
  * Scope of a deletion. Exactly one of the three shapes (REQ-054a); the union is
@@ -515,17 +315,6 @@ export const tracesWorkspacesRpc = defineRpc({
   }),
 });
 
-/** `beads.stats` — counts of the workspace's bead store; missing file is not an error. */
-export const beadsStatsRpc = defineRpc({
-  name: "beads.stats",
-  input: z.object({
-    workspaceId: workspaceIdSchema,
-  }),
-  output: z.object({
-    stats: beadStatsSchema,
-  }),
-});
-
 /**
  * `workspaces.overview` — per listed workspace: its bead counts (null when the
  * workspace has no readable bead store) and how many Workers are running now.
@@ -553,8 +342,6 @@ export const workspacesOverviewRpc = defineRpc({
           manager: z.number().int().nonnegative(),
           worker: z.number().int().nonnegative(),
           reviewer: z.number().int().nonnegative(),
-          /** Running Orchestrator assessments (orchestrator design §3.2); absent from a 0.4.x server. */
-          orchestrator: z.number().int().nonnegative().optional(),
         }),
       }),
     ),
@@ -582,16 +369,8 @@ export type Confidence = z.infer<typeof confidenceSchema>;
 export type TraceState = z.infer<typeof traceStateSchema>;
 export type WorkspaceState = z.infer<typeof workspaceStateSchema>;
 export type TraceSummary = z.infer<typeof traceSummarySchema>;
-export type TraceDetail = z.infer<typeof traceDetailSchema>;
-export type AgentTiming = z.infer<typeof agentTimingSchema>;
-export type TurnTiming = z.infer<typeof turnTimingSchema>;
-export type WorkflowStep = z.infer<typeof workflowStepSchema>;
-export type WorkflowStepResult = z.infer<typeof workflowStepResultSchema>;
-export type TraceBead = z.infer<typeof traceBeadSchema>;
-export type SubAgentTrace = z.infer<typeof subAgentTraceSchema>;
 export type BeadStats = z.infer<typeof beadStatsSchema>;
 export type StoreSize = z.infer<typeof storeSizeSchema>;
-export type RuntimeRow = z.infer<typeof runtimeRowSchema>;
 export type TraceDeleteScope = z.infer<typeof traceDeleteScopeSchema>;
 
 /**

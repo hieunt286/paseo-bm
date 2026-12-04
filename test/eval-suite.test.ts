@@ -4,7 +4,6 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { DECISION_CLASSES } from "../plugin/shared/decisions";
-import { checkAutonomySet } from "../plugin/shared/autonomy";
 import type { OwnerLogEntry } from "../scripts/eval/owner";
 import { legacyChatWaitingRpc } from "../scripts/eval/legacy-contracts";
 import * as legacy from "../scripts/eval/legacy-contracts";
@@ -23,6 +22,10 @@ import {
   fingerprintOwner,
   findRepoRoot,
   installSource,
+  missionDeliveryOf,
+  mergeMissionView,
+  missionInputOf,
+  missionViewOf,
   openQuestionsFromWaiting,
   orchestratorCost,
   ownerHomes,
@@ -30,10 +33,17 @@ import {
   parseRoleModel,
   parseSuiteArgs,
   parseVersion,
+  parseWorktreeList,
   POLL_MS,
   rolesToSave,
   runAgents,
+  isNotOffered,
+  optionalCalls,
+  optionalRpc,
+  scenarioAnswerSwitchCall,
   scenarioPolicyCalls,
+  SCENARIO_ANSWERS,
+  SCENARIO_MISSION_LEVEL,
   SuiteGuardError,
   SuiteUsageError,
   toScoreOwnerLog,
@@ -139,8 +149,6 @@ describe("the tree's scenario policy (owner decision E-2, evaluation design §11
     expect(calls.map((call) => call.input["class"])).toEqual(delegable);
     for (const call of calls) {
       expect(call.input).toEqual({ workspaceId: "ws-run-1", class: call.input["class"], mode: "delegate", confirmed: true });
-      // The plugin's own check accepts each one as it is sent, confirmed.
-      expect(checkAutonomySet(call.input)).toEqual({ change: call.input });
     }
     for (const ownerClass of ownerAtCruise) expect(calls.some((call) => call.input["class"] === ownerClass), ownerClass).toBe(false);
   });
@@ -153,6 +161,75 @@ describe("the tree's scenario policy (owner decision E-2, evaluation design §11
     // legacy-contracts.ts keeps only what 0.4.1 needs.
     expect(legacyChatWaitingRpc.name).toBe("chat.waiting");
     expect(Object.keys(legacy).sort()).toEqual(["legacyChatWaitingRpc", "legacyWaitingWorkerSchema"]);
+  });
+});
+
+describe("calls a build may not offer: this tree and an installed 0.9.0 (ADR-053 decisions 1 and 3)", () => {
+  /** What Paseo's plugin runtime throws for a method the plugin does not register, as the app's client reports it. */
+  const notContributed = (method: string) => new Error(`Plugin paseo-bm does not contribute RPC ${method} requestType=plugin.rpc.invoke.request`);
+  /** A daemon offering `offered`; every call is logged. */
+  const daemon = (offered: readonly string[], fail: Record<string, Error> = {}) => {
+    const calls: Array<{ method: string; input: unknown }> = [];
+    const rpc = async (method: string, input: unknown): Promise<unknown> => {
+      calls.push({ method, input });
+      if (!offered.includes(method)) throw notContributed(method);
+      if (fail[method] !== undefined) throw fail[method];
+      return { ok: method };
+    };
+    return { calls, rpc };
+  };
+
+  it("against 0.9.0: opens the Orchestrator and sets the policy; the answer switch it lacks is skipped", async () => {
+    const old = daemon(["orchestrator.open", "autonomy.set", "missions.create"]);
+    const log: string[] = [];
+    expect(await optionalRpc(old.rpc, { method: "orchestrator.open", input: { confirmed: true } })).toEqual({ outcome: "done", output: { ok: "orchestrator.open" } });
+    expect(await optionalCalls(old.rpc, scenarioPolicyCalls(parseVersion("tree"), "ws-run-1"), (line) => log.push(line))).toEqual({ "autonomy.set": "done" });
+    expect(await optionalCalls(old.rpc, [scenarioAnswerSwitchCall("mis-0123456789")], (line) => log.push(line))).toEqual({ "mission.answer-switch": "not-offered" });
+    expect(old.calls.map((call) => call.method)).toEqual(["orchestrator.open", ...Array.from({ length: 5 }, () => "autonomy.set"), "mission.answer-switch"]);
+    expect(log).toEqual(["mission.answer-switch: not offered by this build; skipped"]);
+  });
+
+  it("against this tree: the Orchestrator and the policy are not offered and skipped after one try; the mission's switch is set to technical", async () => {
+    const lean = daemon(["missions.create", "mission.answer-switch"]);
+    expect(await optionalRpc(lean.rpc, { method: "orchestrator.open", input: { confirmed: true } })).toEqual({ outcome: "not-offered" });
+    expect(await optionalCalls(lean.rpc, scenarioPolicyCalls(parseVersion("tree"), "ws-run-1"))).toEqual({ "autonomy.set": "not-offered" });
+    expect(await optionalCalls(lean.rpc, [scenarioAnswerSwitchCall("mis-0123456789")])).toEqual({ "mission.answer-switch": "done" });
+    expect(lean.calls).toEqual([
+      { method: "orchestrator.open", input: { confirmed: true } },
+      { method: "autonomy.set", input: { workspaceId: "ws-run-1", class: "dependency", mode: "delegate", confirmed: true } },
+      { method: "mission.answer-switch", input: { missionId: "mis-0123456789", answers: "technical" } },
+    ]);
+  });
+
+  it("the switch is the scenario mission's former default level by ADR-053 decision 3's conversion", () => {
+    expect(SCENARIO_MISSION_LEVEL).toBe(2);
+    expect(SCENARIO_ANSWERS).toBe("technical");
+  });
+
+  it("a plugin's own refusal is a failure the run goes on without, never a method not offered; nothing throws", async () => {
+    const refusing = daemon(["autonomy.set", "mission.answer-switch"], { "mission.answer-switch": new Error("E_MISSION_INVALID: unknown mission mis-0123456789 (mission.answer-switch)") });
+    const log: string[] = [];
+    expect(await optionalCalls(refusing.rpc, [scenarioAnswerSwitchCall("mis-0123456789")], (line) => log.push(line))).toEqual({ "mission.answer-switch": "failed" });
+    expect(log).toEqual(["WARNING: mission.answer-switch failed: E_MISSION_INVALID: unknown mission mis-0123456789 (mission.answer-switch); the run goes on without it"]);
+    // One failed call of five: the method failed, and the other four were still made.
+    let n = 0;
+    const flaky = async (method: string): Promise<unknown> => {
+      n += 1;
+      if (n === 2) throw new Error("socket closed");
+      return method;
+    };
+    expect(await optionalCalls(flaky, scenarioPolicyCalls(parseVersion("tree"), "ws-run-1"))).toEqual({ "autonomy.set": "failed" });
+    expect(n).toBe(5);
+  });
+
+  it("reads Paseo's wording for a method the plugin does not register, for that method only", () => {
+    expect(isNotOffered(notContributed("autonomy.set"), "autonomy.set")).toBe(true);
+    expect(isNotOffered(notContributed("autonomy.settings"), "autonomy.set")).toBe(false);
+    expect(isNotOffered(notContributed("orchestrator.open"), "autonomy.set")).toBe(false);
+    expect(isNotOffered(new Error("Unknown RPC orchestrator.open"), "orchestrator.open")).toBe(true);
+    expect(isNotOffered("RPC mission.answer-switch not found", "mission.answer-switch")).toBe(true);
+    expect(isNotOffered(new Error("Plugin is not available: paseo-bm"), "autonomy.set")).toBe(false);
+    expect(isNotOffered(new Error("E_AUTONOMY_INVALID: does not contribute RPC autonomy.set"), "autonomy.set")).toBe(false);
   });
 });
 
@@ -257,7 +334,18 @@ describe("observation", () => {
       agent({ id: "o1", provider: "bm-orchestrator/claude-opus-5-5", workspaceId: "own" }),
       agent({ id: "x", workspaceId: "ws1", archived: true }),
     ];
-    expect(runAgents(agents, { workspaceId: "ws1", repo: "/runs/s1-r1/s1" }).map((a) => a.id)).toEqual(["m1", "w1", "o1"]);
+    expect(runAgents(agents, { workspaceIds: ["ws1"], directories: ["/runs/s1-r1/s1"] }).map((a) => a.id)).toEqual(["m1", "w1", "o1"]);
+  });
+
+  it("with a mission, watches its Main's workspace and its worktrees too (ADR-034, delivery line design §3)", () => {
+    const agents = [
+      agent({ id: "main", provider: "bm-manager", workspaceId: "ws-mission", cwd: "/bm/missions/Mission-List/mis-0123456789" }),
+      agent({ id: "w1", workspaceId: "ws-place" }),
+      agent({ id: "r1", provider: "bm-reviewer", workspaceId: null, cwd: "/paseo/worktrees/s1/m-s1-s1/src" }),
+      agent({ id: "other", provider: "bm-manager", workspaceId: "ws-mission-0" }),
+    ];
+    const watched = runAgents(agents, { workspaceIds: ["ws-repo", "ws-mission", "ws-place"], directories: ["/runs/s1-r1/s1", "/paseo/worktrees/s1/m-s1-s1"] });
+    expect(watched.map((a) => a.id)).toEqual(["main", "w1", "r1"]);
   });
 
   it("sums every Orchestrator's session cost, archived ones included", () => {
@@ -299,6 +387,86 @@ describe("observation", () => {
   });
 });
 
+describe("the run's mission (missions design §3.3, ADR-034; delivery line design §3)", () => {
+  const S1 = { id: "S1", title: "Small: a one-line change to math.js" };
+
+  it("names the mission after the scenario without its tier word, code S1 then S1R2, the run's workspace its one repo", () => {
+    const first = missionInputOf(S1, 1, "ws-repo");
+    expect(first).toEqual({
+      name: "S1 · a one-line change to math.js",
+      code: "S1",
+      repos: ["ws-repo"],
+      goal: "Evaluation scenario S1: a one-line change to math.js. The owner sends the work in this chat.",
+    });
+    expect(missionInputOf(S1, 2, "ws-repo").code).toBe("S1R2");
+    expect(`${first.name} ${first.goal}`).not.toMatch(/small|medium|large/i);
+  });
+
+  it("reads git worktree list --porcelain", () => {
+    const text = [
+      "worktree /runs/s1-r1/s1",
+      "HEAD 1111111111111111111111111111111111111111",
+      "branch refs/heads/main",
+      "",
+      "worktree /paseo/worktrees/s1/m-s1-s1",
+      "HEAD 2222222222222222222222222222222222222222",
+      "branch refs/heads/m/S1/s1",
+      "",
+      "worktree /paseo/worktrees/s1/detached",
+      "HEAD 3333333333333333333333333333333333333333",
+      "detached",
+      "",
+    ].join("\n");
+    expect(parseWorktreeList(text)).toEqual([
+      { path: "/runs/s1-r1/s1", branch: "main" },
+      { path: "/paseo/worktrees/s1/m-s1-s1", branch: "m/S1/s1" },
+      { path: "/paseo/worktrees/s1/detached", branch: null },
+    ]);
+  });
+
+  it("reads the Main, the repo's worktree workspaces and the mission branch from mission.get", () => {
+    const raw = {
+      summary: {
+        main: { agentId: "main-2", state: "idle" },
+        repos: [
+          { workspaceId: "ws-repo", name: "s1", placement: { lanes: [{ lane: 1, branch: "m/S1/s1", workspaceId: "ws-place" }, { lane: 2, branch: "m/S1/s1-2", workspaceId: "ws-lane2" }] } },
+          { workspaceId: "ws-else", name: "else", placement: { lanes: [{ lane: 1, branch: "m/S1/else", workspaceId: "ws-else-place" }] } },
+        ],
+      },
+      inFlight: { placements: [{ repo: "ws-repo", workspaceId: "ws-place", branch: "m/S1/s1" }] },
+    };
+    expect(missionViewOf(raw, "ws-repo")).toEqual({ mainId: "main-2", placementWorkspaceIds: ["ws-lane2", "ws-place"], branch: "m/S1/s1", branches: ["m/S1/s1", "m/S1/s1-2"] });
+    expect(missionViewOf(null, "ws-repo")).toEqual({ mainId: null, placementWorkspaceIds: [], branch: null, branches: [] });
+    // A failed read in between drops no worktree from the watch.
+    const seen = missionViewOf(raw, "ws-repo");
+    expect(mergeMissionView(seen, missionViewOf(null, "ws-repo"))).toEqual(seen);
+    expect(mergeMissionView(seen, { mainId: "main-3", placementWorkspaceIds: ["ws-lane3"], branch: null, branches: ["m/S1/s1-3"] })).toEqual({
+      mainId: "main-3",
+      placementWorkspaceIds: ["ws-lane2", "ws-lane3", "ws-place"],
+      branch: "m/S1/s1",
+      branches: ["m/S1/s1", "m/S1/s1-2", "m/S1/s1-3"],
+    });
+  });
+
+  it("scores the mission branch's worktree, every branch of the mission its own, the root otherwise", () => {
+    const worktrees = [
+      { path: "/runs/s1-r1/s1", branch: "main" },
+      { path: "/w/m-s1-s1", branch: "m/S1/s1" },
+      { path: "/w/m-s1-s1-2", branch: "m/S1/s1-2" },
+      { path: "/w/m-s1r2-s1", branch: "m/S1R2/s1" },
+    ];
+    expect(missionDeliveryOf(worktrees, { branch: "m/S1/s1", branches: ["m/S1/s1"] }, "S1")).toEqual({
+      tree: "/w/m-s1-s1",
+      branch: "m/S1/s1",
+      branches: ["m/S1/s1", "m/S1/s1-2"],
+      directories: ["/w/m-s1-s1", "/w/m-s1-s1-2"],
+    });
+    // Before mission.get names it: the m/<code>/ branches the placements are made on.
+    expect(missionDeliveryOf(worktrees, { branch: null, branches: [] }, "S1").tree).toBe("/w/m-s1-s1");
+    expect(missionDeliveryOf([worktrees[0]!], { branch: null, branches: [] }, "S1")).toEqual({ tree: null, branch: null, branches: [], directories: [] });
+  });
+});
+
 describe("owner models and log", () => {
   const config = {
     daemon: {
@@ -327,13 +495,16 @@ describe("owner models and log", () => {
     expect(Object.keys(models).sort()).toEqual(["manager", "orchestrator", "reviewer", "worker"]);
   });
 
-  it("saves the Orchestrator only for the tree, and needs a model for every role saved", () => {
+  it("saves exactly the roles the build lists, and needs a model for every role saved", () => {
     const models = ownerRoleModels(config);
     expect(rolesToSave(["manager", "worker", "reviewer"], parseVersion("0.4.1"), models)).toEqual(["manager", "worker", "reviewer"]);
-    expect(rolesToSave(["manager", "worker", "reviewer"], parseVersion("tree"), models)).toEqual(["manager", "worker", "reviewer", "orchestrator"]);
+    // The tree has no Orchestrator since ADR-053: its roles.save-settings refuses the role.
+    expect(rolesToSave(["manager", "worker", "reviewer"], parseVersion("tree"), models)).toEqual(["manager", "worker", "reviewer"]);
+    // 0.9.0 still lists it, so its model is saved there.
+    expect(rolesToSave(["manager", "worker", "reviewer", "orchestrator"], parseVersion("0.9.0"), models)).toEqual(["manager", "worker", "reviewer", "orchestrator"]);
     const withoutOrchestrator = { ...models };
     delete withoutOrchestrator.orchestrator;
-    expect(() => rolesToSave(["manager"], parseVersion("tree"), withoutOrchestrator)).toThrow(/bm-orchestrator/);
+    expect(() => rolesToSave(["manager", "orchestrator"], parseVersion("0.9.0"), withoutOrchestrator)).toThrow(/bm-orchestrator/);
   });
 
   it("maps each delivered answer item to one scorer entry", () => {

@@ -17,8 +17,9 @@
  *   after the user removed them — which is why the cleanup button keeps this
  *   one file and deletes the rest (design §7.13.7).
  *
- * `skillsRun` is only ever displayed. `orchestratorCreatedAt` is when the
- * plugin created the fourth role, `bm-orchestrator`; it is a field of its own
+ * `skillsRun` is only ever displayed. `orchestratorCreatedAt` is when an
+ * earlier build created the fourth role, `bm-orchestrator`, now retired
+ * (ADR-053 decision 1): read and kept, never set by this build; it is a field of its own
  * rather than a fourth value of `rolesCreated.roles` because 0.4.1 parses the
  * whole file with the three-role enum below, and one value it does not know
  * would make it read the file as empty and lose `agentTools` and
@@ -167,12 +168,6 @@ function setupStateFile(home: string): JsonFileStore<SetupState> {
  */
 export function readSetupState(deps: SetupStateDeps = {}): SetupState {
   return setupStateFile(requireDataHome(deps)).read();
-}
-
-/** Replaces the whole file. `updateSetupState` is the usual way in. */
-export function writeSetupState(state: SetupState, deps: SetupStateDeps = {}): SetupState {
-  setupStateFile(requireDataHome(deps)).write(state);
-  return state;
 }
 
 /**

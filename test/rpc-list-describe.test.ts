@@ -72,7 +72,7 @@ describe("agents.list — tree", () => {
     ]);
   });
 
-  it("lists the Orchestrator as a paseo-bm agent, by its label or by its provider (orchestrator design §3.2)", async () => {
+  it("a retired Orchestrator runs no paseo-bm role any more (ADR-053 decision 1): listed by its old label as role unknown, as any foreign label; by its provider alone, not at all", async () => {
     const { paseo } = directory([
       agent({ id: "mgr", createdAt: t(1), provider: "bm-manager", labels: { "bm.role": "manager" } }),
       agent({ id: "orc", createdAt: t(2), provider: "bm-orchestrator", labels: { "bm.role": "orchestrator" } }),
@@ -81,8 +81,7 @@ describe("agents.list — tree", () => {
     const output = await listWorkspaceAgents({ workspaceId: WS }, { paseo });
     expect(agentsListRpc.output.parse(output).agents.map((a) => [a.id, a.role, a.labelled])).toEqual([
       ["mgr", "manager", true],
-      ["orc", "orchestrator", true],
-      ["orc-2", "orchestrator", false],
+      ["orc", "unknown", false],
     ]);
   });
 
@@ -198,7 +197,7 @@ function configured(config: DaemonConfig) {
 }
 
 describe("roles.describe", () => {
-  it("returns the four roles from the Paseo config in effect, in role order, ignoring foreign entries", async () => {
+  it("returns the three roles from the Paseo config in effect, in role order, ignoring foreign entries and an older machine's bm-orchestrator (ADR-053 decision 1)", async () => {
     const fake = configured(daemonConfig());
     const output = await describeRoles({ paseo: fake.paseo });
 
@@ -207,7 +206,6 @@ describe("roles.describe", () => {
         { role: "manager", provider: "codex", model: "gpt-5.6-sol", paseoTools: true, instructionsPath: "roles/manager.md" },
         { role: "worker", provider: "codex", model: "gpt-5.6-sol", paseoTools: true, instructionsPath: "roles/worker.md" },
         { role: "reviewer", provider: "claude", model: "opus", paseoTools: false, instructionsPath: "roles/reviewer.md" },
-        { role: "orchestrator", provider: "claude", model: "sonnet", paseoTools: false, instructionsPath: "roles/orchestrator.md" },
       ],
     });
     expect(fake.reads()).toBe(1);
@@ -228,8 +226,6 @@ describe("roles.describe", () => {
       ["manager", false],
       ["worker", false],
       ["reviewer", false],
-      // No provider entry left, but its profile is still there.
-      ["orchestrator", false],
     ]);
   });
 
@@ -270,19 +266,9 @@ describe("plugin server entry — agents.list and roles.describe", () => {
     expect(contracts.map((c: { name: string }) => c.name).sort()).toEqual([
       "agents.list",
       "agents.stop-all",
-      "autonomy.ledger",
-      "autonomy.policy",
-      "autonomy.reset",
-      "autonomy.set",
-      "autonomy.set-boundary",
-      "autonomy.set-challenger",
-      "autonomy.set-level",
-      "autonomy.set-mission-cell",
-      "autonomy.set-mission-level",
       "beads.action",
       "beads.get",
       "beads.list",
-      "beads.stats",
       "chat.beads",
       "chat.peers",
       "coordination.set",
@@ -299,10 +285,9 @@ describe("plugin server entry — agents.list and roles.describe", () => {
       "inbox.alerts",
       "inbox.digest",
       "inbox.seen",
-      "insights.summary",
-      "links.why",
       "manager.ensure",
       "memory.list",
+      "mission.answer-switch",
       "mission.change",
       "mission.ensure",
       "mission.get",
@@ -310,12 +295,6 @@ describe("plugin server entry — agents.list and roles.describe", () => {
       "mission.integration.revoke",
       "missions.create",
       "missions.list",
-      "orchestrator.open",
-      "orchestrator.open-preview",
-      "orchestrator.state",
-      "precedents.end",
-      "precedents.list",
-      "precedents.save",
       "roles.describe",
       "roles.instructions",
       "roles.options",
@@ -329,9 +308,7 @@ describe("plugin server entry — agents.list and roles.describe", () => {
       "setup.install-tool",
       "setup.status",
       "skills.usage",
-      "traces.agents",
       "traces.delete",
-      "traces.get",
       "traces.list",
       "traces.reassign",
       "traces.workspaces",
@@ -352,7 +329,7 @@ describe("plugin server entry — agents.list and roles.describe", () => {
     const describeHandler = handle.mock.calls.find(([c]) => c === rolesDescribeRpc)![1];
     const fake = configured(daemonConfig());
     const output = await describeHandler({}, { paseo: fake.paseo });
-    expect(rolesDescribeRpc.output.parse(output).roles.map((r) => r.role)).toEqual(["manager", "worker", "reviewer", "orchestrator"]);
+    expect(rolesDescribeRpc.output.parse(output).roles.map((r) => r.role)).toEqual(["manager", "worker", "reviewer"]);
     expect(fake.reads()).toBe(1);
   });
 });

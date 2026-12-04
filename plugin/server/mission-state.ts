@@ -3,19 +3,18 @@
  * REQ-202): `missionStateOf(home, missionId)` composes what the stores hold
  * about one mission into `MissionState` (`shared/mission-state.ts`) — its
  * requests with their real state, open questions with their decider, the
- * Main's open asks, live links, the owner's recent exchange with the Main, the
- * governor's raised families, the journal's newest lines.
+ * Main's open asks, live links, the owner's recent exchange with the Main,
+ * the journal's newest lines.
  *
- * Reads only, and runs no git: each placement's line is the one the
- * governor's 60-second pass last read (`line-watch.ts`, delivery line design
- * §4.9), and a request's `committed` is what its `finished` delivery said
+ * Reads only, and runs no git: each placement's line is the one the stall
+ * pass's line refresh last read, at most once a minute (`line-watch.ts`,
+ * delivery line design §4.9), and a request's `committed` is what its `finished` delivery said
  * (§4.6). Never throws: a store it cannot read leaves its part empty and
  * names it in `unknown`. Text is masked with `redactText`.
  */
 import { createAlertStore } from "./alert-store";
 import { join } from "node:path";
 import { deciderOf, type AuthorityFacts } from "../shared/authority";
-import { figureText } from "../shared/governor-figures";
 import {
   MISSION_STATE_FINISHED_MS,
   MISSION_STATE_JOURNAL,
@@ -35,18 +34,15 @@ import { redactText } from "./collector";
 import { TRACES_DIR_NAME } from "./data-home";
 import { authorityFactsOf } from "./authority-facts";
 import { createDecisionStore } from "./decision-store";
-import { createGovernorStore } from "./governor-store";
 import { createMissionDecisionStore } from "./mission-decisions";
-import { createMissionRoster, reportSummaryOf, requestIndexOf, type RosterEntry } from "./mission-roster";
+import { createMissionRoster, reportSummaryOf, type RosterEntry } from "./mission-roster";
 import { contractStatusOf, createMissionStore, type Mission, type MissionContract } from "./mission-store";
 import { finishedLineFactsOf, verifiedOf } from "./line-state";
-import { integrationCiOf } from "./coordination-store";
 import type { IntegrationCi } from "../shared/coordination";
 import { cachedLineOf, newestPlacementsOf, placementStateOf, reportedLineOf, type ReportedLine } from "./line-watch";
 import { mainPlacesOf } from "./missions-home";
 import { newestReportRecordOf, reportPhaseOf } from "./outbox";
-import { MAX_LIVE_LINKS_PER_REQUEST, actOf, createPeerLinkStore, isLiveLink, type PeerLink } from "./peer-links";
-import { repoKeyOf } from "./placements";
+import { actOf, createPeerLinkStore, isLiveLink, type PeerLink } from "./peer-links";
 import { refIdsOf } from "../shared/bm-tools";
 import { chainPositionOf, createRequestRegistry, isBoundRequest, type RegisteredRequest } from "./request-registry";
 import { readRecords, readWorkspaceMeta } from "./trace-store";
@@ -59,7 +55,7 @@ export interface MissionStateDeps {
   facts?: AuthorityFacts;
   /** A repo's name; the trace store's last known name by default. */
   repoName?: (workspaceId: string) => string | null;
-  /** The owner's `integration.ci` (ADR-036); the Coordination settings' by default. */
+  /** The `integration.ci` reading (ADR-036); off by default, a constant since ADR-053 decision 8. */
   ci?: IntegrationCi;
 }
 
@@ -110,61 +106,6 @@ function contractStatesOf(contracts: readonly MissionContract[], named: (workspa
     .map((contract) => ({ id: contract.id, version: contract.version, status: contractStatusOf(contract), title: text(contract.title, 120), provider: named(contract.providerRepo), consumers: contract.consumerRepos.map(named) }));
 }
 
-/** The most links a request's state shows (delivery line design §9.3): the newest; as many as one request may ask. */
-export const REQUEST_STATE_LINKS = MAX_LIVE_LINKS_PER_REQUEST;
-
-/**
- * What a Worker's `BM-STATE` carries of its links and agreements (delivery
- * line design §9.3): the links its request asked or took — live, or closed
- * within the last day — with each one's latest message, newest last, at most
- * `REQUEST_STATE_LINKS`; and the live contracts of its mission whose provider
- * or consumers include its repo, proposed first. Never throws: a store it
- * cannot read gives nothing.
- */
-export function requestLinksAndContractsOf(
-  home: string,
-  at: { workspaceId: string; requestId: string },
-  deps: Pick<MissionStateDeps, "now" | "env" | "repoName"> = {},
-): { links: MissionStateLink[]; contracts: MissionStateContract[] } {
-  const now = (deps.now ?? (() => new Date()))();
-  const env = deps.env ?? process.env;
-  const text = (value: string, max: number) => cut(redactText(value, env), max);
-  const location = { tracesDir: join(home, TRACES_DIR_NAME) };
-  const named = (workspaceId: string): string => {
-    try {
-      return deps.repoName?.(workspaceId) ?? readWorkspaceMeta(location, workspaceId)?.lastKnownName ?? workspaceId;
-    } catch {
-      return workspaceId;
-    }
-  };
-  const repo = repoKeyOf(home, at.workspaceId);
-  let links: MissionStateLink[] = [];
-  try {
-    links = createPeerLinkStore(home)
-      .list()
-      .filter((link) => isShownLink(link, now))
-      .flatMap((link) => {
-        const out = link.from.workspaceId === at.workspaceId && link.from.requestId === at.requestId;
-        const into = link.to.requestId === at.requestId && repoKeyOf(home, link.to.workspaceId) === repo;
-        if (!out && !into) return [];
-        return [linkStateOf(link, out, named((out ? link.to : link.from).workspaceId), text)];
-      })
-      .slice(-REQUEST_STATE_LINKS);
-  } catch {
-    links = [];
-  }
-  let contracts: MissionStateContract[] = [];
-  try {
-    const missionId = requestIndexOf(home, at.requestId)?.missionId ?? null;
-    const mission = missionId === null ? null : createMissionStore(home).get(missionId);
-    const touching = (mission?.contracts ?? []).filter((contract) => repoKeyOf(home, contract.providerRepo) === repo || contract.consumerRepos.some((consumer) => repoKeyOf(home, consumer) === repo));
-    contracts = contractStatesOf(touching, named, text);
-  } catch {
-    contracts = [];
-  }
-  return { links, contracts };
-}
-
 /** The missions state of `missionId` in the data folder `home`; null for an unknown mission. Never throws. */
 export function missionStateOf(home: string, missionId: string, deps: MissionStateDeps = {}): MissionState | null {
   const now = (deps.now ?? (() => new Date()))();
@@ -184,7 +125,7 @@ export function missionStateOf(home: string, missionId: string, deps: MissionSta
   const mission: Mission | null = quietly("the mission", () => createMissionStore(home).get(missionId), null);
   if (mission === null) return null;
   const facts = deps.facts ?? authorityFactsOf(home, log);
-  const ci = deps.ci ?? integrationCiOf(home);
+  const ci = deps.ci ?? "off";
   const location = { tracesDir: join(home, TRACES_DIR_NAME) };
   const repoName = (workspaceId: string): string | null => {
     const given = deps.repoName?.(workspaceId) ?? null;
@@ -333,10 +274,6 @@ export function missionStateOf(home: string, missionId: string, deps: MissionSta
     return { ...shown, mr: shown.mr === null ? null : { ...shown.mr, url: text(shown.mr.url, 300) } };
   });
 
-  const ladder = quietly("the governor's ladder", () => createGovernorStore(home).ladder(missionId), {});
-  const governor = Object.entries(ladder)
-    .filter(([, state]) => state !== undefined && state.step > 0)
-    .map(([family, state]) => ({ family, step: state!.step, since: state!.since, crossed: state!.figures.filter((figure) => figure.crossed).map(figureText) }));
   const journal = quietly("the journal", () => createMissionStore(home).journal(missionId, MISSION_STATE_JOURNAL), []).map((line) => ({ at: line.at, kind: line.kind, by: line.by, text: text(line.text, 200) }));
 
   return {
@@ -374,7 +311,6 @@ export function missionStateOf(home: string, missionId: string, deps: MissionSta
     }),
     links,
     owner,
-    governor,
     journal,
     unknown,
   };

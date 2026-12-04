@@ -17,6 +17,7 @@ import type { AgentFacts } from "./traces";
 import { withoutRoleMarker } from "./role-title";
 import { knownRequestIdOf } from "./request-registry";
 import { dataHome } from "./rpc-kit";
+import { readWorkspaceMeta, type TraceStoreLocation } from "./trace-store";
 
 /** The SDK slice the Dashboard and these readers use. `PaseoApi` is structurally assignable. */
 export interface DashboardPaseo {
@@ -108,6 +109,24 @@ export function titleIn(listed: readonly ListedWorkspace[] | null, workspaceId: 
   return directory === null ? workspaceId : basename(directory);
 }
 
+/**
+ * What a project is called: its project name as Paseo lists it (`mission-projects.html`: named as in
+ * Paseo's sidebar), else the name the trace store last saw, else its folder, else its id.
+ */
+export function workspaceLabelOf(workspaceId: string, listed: readonly ListedWorkspace[] | null, location: TraceStoreLocation | null): string {
+  const listedName = projectNameIn(listed, workspaceId);
+  if (listedName !== null) return listedName;
+  let name: string | null = null;
+  try {
+    name = location === null ? null : (readWorkspaceMeta(location, workspaceId)?.lastKnownName ?? null);
+  } catch {
+    name = null;
+  }
+  if (name !== null && name !== "") return name;
+  const directory = directoryIn(listed, workspaceId);
+  return directory === null ? workspaceId : basename(directory);
+}
+
 /** Repository path of a workspace, or null when Paseo no longer lists it. */
 export async function workspaceDirectory(paseo: DashboardPaseo, workspaceId: string): Promise<string | null> {
   return directoryIn(await listedWorkspaces(paseo), workspaceId);
@@ -129,10 +148,8 @@ export async function agentFactsOf(
  * (no `bm.role` label) is found too, marked `labelled: false` (delta 20260918g
  * §4.2). The daemon's directory filter has no workspace key.
  *
- * The Orchestrator's assessment agent is left out unless `includeOrchestrator`
- * asks for it: it is a paseo-bm agent the user sees and archives, but no part
- * of a request, so nothing that rebuilds a trace or picks a chat peer may meet
- * it (orchestrator design §3.2).
+ * A retired Orchestrator (`bm-orchestrator`) has no role, so it is never
+ * listed (ADR-053 decision 1).
  *
  * `requestIdLabel` is the agent's `bm.requestId` as far as the plugin trusts
  * it (`knownRequestIdOf`, design §16.4): every reader of these facts — trace
@@ -142,7 +159,7 @@ export async function agentFactsOf(
  */
 export async function bmAgentsOf(
   paseo: DashboardPaseo,
-  options: { includeOrchestrator?: boolean; home?: string | null } = {},
+  options: { home?: string | null } = {},
 ): Promise<Array<{ workspaceId: string | null; facts: AgentFacts }>> {
   let listed: Array<Record<string, unknown>>;
   try {
@@ -167,7 +184,6 @@ export async function bmAgentsOf(
     const fact = roleOfAgent(agent);
     const id = String(agent["id"] ?? "");
     if (fact === null || id === "") continue;
-    if (fact.role === "orchestrator" && options.includeOrchestrator !== true) continue;
     const labels = (agent["labels"] ?? {}) as Record<string, string>;
     const parentAgentId = parentOf(agent);
     const workspaceId = typeof agent["workspaceId"] === "string" ? agent["workspaceId"] : null;

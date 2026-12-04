@@ -1,15 +1,13 @@
 import { createHash } from "node:crypto";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetModelCosts } from "../plugin/server/model-costs";
 import { noticeQueue } from "../plugin/server/notice-queue";
 import { LOOKUP_TIMEOUT_MS, forgetModes } from "../plugin/server/role-mode";
-import { createPrecedentStore } from "../plugin/server/precedent-store";
-import { BASE_INSTRUCTIONS, HAND_PATH_HEADING, OWNER_PRECEDENTS_HEADING, RUNTIME_FACTS_HEADING, currentInstructions } from "../plugin/server/role-instructions";
-import { PRECEDENT_SCOPE_ALL } from "../plugin/shared/precedents";
+import { BASE_INSTRUCTIONS, HAND_PATH_HEADING, RUNTIME_FACTS_HEADING, currentInstructions } from "../plugin/server/role-instructions";
 import {
   canonicalJson,
   handleRolesInstructions,
@@ -20,7 +18,7 @@ import {
   roleSettingsRevision,
   sharedPlanWarning,
 } from "../plugin/server/role-settings-rpc";
-import { DashboardError, rolesOptionsRpc, rolesSettingsRpc } from "../plugin/shared/contracts";
+import { DashboardError, rolesInstructionsRpc, rolesOptionsRpc, rolesSaveSettingsRpc, rolesSettingsRpc } from "../plugin/shared/contracts";
 import { fakePaseo, type FakeApi, type FakePaseo } from "./helpers/fake-paseo";
 
 /**
@@ -259,7 +257,7 @@ describe("roleSettingsRevision", () => {
 });
 
 describe("roles.settings", () => {
-  it("describes the four roles from config.providers and config.agentProfiles, with each capability class", async () => {
+  it("describes the three roles from config.providers and config.agentProfiles, with each capability class, and leaves the retired bm-orchestrator out (ADR-053 decision 1)", async () => {
     const { paseo, patch } = daemonWith();
     const result = await handleRolesSettings(paseo, { log });
     expect(result).toEqual({
@@ -298,19 +296,7 @@ describe("roles.settings", () => {
           featureValues: {},
           capability: "none",
         },
-        {
-          role: "orchestrator",
-          providerId: "bm-orchestrator",
-          baseProvider: "codex",
-          label: "Beads Orchestrator",
-          model: "gpt-5.6-sol",
-          thinkingOptionId: null,
-          modeId: null,
-          featureValues: {},
-          capability: "tiered",
-        },
       ],
-      // The Orchestrator has no fallback chain (orchestrator design §3.1).
       fallback: DEFAULT_FALLBACK,
       warnings: [],
       // No listAvailable on this fake: Paseo cannot say, so nothing to pick.
@@ -329,7 +315,7 @@ describe("roles.settings", () => {
     };
     const { paseo, listModes } = daemonWith({ config });
     const result = await handleRolesSettings(paseo, { log });
-    expect(result.roles.map((role) => role.role)).toEqual(["manager", "worker", "reviewer", "orchestrator"]);
+    expect(result.roles.map((role) => role.role)).toEqual(["manager", "worker", "reviewer"]);
     expect(result.roles[1]).toEqual({
       role: "worker",
       providerId: "bm-worker",
@@ -397,20 +383,19 @@ describe("roles.settings", () => {
     };
     const { paseo, listModes } = daemonWith({ config });
     const result = await handleRolesSettings(paseo, { log });
-    expect(result.roles.map((role) => role.capability)).toEqual(["unknown", "tiered", "tiered", "unknown"]);
+    expect(result.roles.map((role) => role.capability)).toEqual(["unknown", "tiered", "tiered"]);
     expect(listModes.mock.calls.map((call) => call[0]).sort()).toEqual(["claude", "warming"]);
     expect(logged).toHaveLength(1);
     expect(logged[0]).toMatch(/^\[paseo-bm\] could not read the modes of warming \(provider is still starting\)/);
   });
 
-  it("never throws when the configuration cannot be read: four empty roles, a warning and one log line", async () => {
+  it("never throws when the configuration cannot be read: three empty roles, a warning and one log line", async () => {
     const { paseo, listModes } = daemonWith({ configError: new Error("daemon went away") });
     const result = await handleRolesSettings(paseo, { log });
     expect(result.roles.map((role) => [role.role, role.baseProvider, role.model, role.capability])).toEqual([
       ["manager", null, null, "unknown"],
       ["worker", null, null, "unknown"],
       ["reviewer", null, null, "unknown"],
-      ["orchestrator", null, null, "unknown"],
     ]);
     expect(result.fallback).toEqual(DEFAULT_FALLBACK);
     expect(result.warnings).toEqual([
@@ -439,7 +424,7 @@ describe("roles.settings", () => {
   it("never throws on a host without config.get or with a malformed answer", async () => {
     for (const paseo of [undefined, {}, { config: {} }, { config: { get: async () => null } }, { config: { get: async () => ({ config: [] }) } }]) {
       const result = await handleRolesSettings(paseo, { log });
-      expect(result.roles).toHaveLength(4);
+      expect(result.roles).toHaveLength(3);
       expect(result.warnings).toHaveLength(1);
     }
   });
@@ -613,7 +598,7 @@ describe("registration", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     try {
       const settings = (await handlers.get("roles.settings")!({}, { paseo })) as { roles: unknown[]; revision: string };
-      expect(settings.roles).toHaveLength(4);
+      expect(settings.roles).toHaveLength(3);
       expect(settings.revision).toBe(roleSettingsRevision(CONFIG));
       const options = (await handlers.get("roles.options")!({ provider: "claude" }, { paseo })) as { capability: string };
       expect(options.capability).toBe("tiered");
@@ -703,8 +688,7 @@ describe("roles.save-settings (delta 20260921 §4.3.3–§4.3.4, REQ-064 b/c/e/f
     expect(fake.patch).not.toHaveBeenCalled();
   });
 
-  // The Orchestrator is read-only under the Reviewer's rule (orchestrator design §3.1).
-  it.each(["reviewer", "orchestrator"] as const)("never lets the %s be saved in a dangerous or planning mode", async (role) => {
+  it.each(["reviewer"] as const)("never lets the %s be saved in a dangerous or planning mode", async (role) => {
     const fake = stateful();
     for (const modeId of ["bypassPermissions", "plan"]) {
       await expect(
@@ -747,29 +731,12 @@ describe("roles.save-settings (delta 20260921 §4.3.3–§4.3.4, REQ-064 b/c/e/f
     expect(fake.patch).toHaveBeenCalledTimes(3);
   });
 
-  it("saves the Orchestrator like the other roles, with the Reviewer's warnings, and tells no agent (orchestrator design §3.2)", async () => {
-    const fake = stateful();
-    const others = JSON.stringify(fake.state().agentProfiles.filter((entry) => entry.id !== "bm-orchestrator"));
-    const saved = await handleRolesSaveSettings(
-      { revision: roleSettingsRevision(fake.state()), role: "orchestrator", baseProvider: "pi", model: "pi-default", thinkingOptionId: null, modeId: null },
-      fake.paseo,
-      { log },
-    );
-    expect(fake.state().providers["bm-orchestrator"]).toEqual({ extends: "pi", label: "Beads Orchestrator" });
-    expect(fake.state().agentProfiles.find((entry) => entry.id === "bm-orchestrator")).toMatchObject({ model: "pi-default" });
-    expect(JSON.stringify(fake.state().agentProfiles.filter((entry) => entry.id !== "bm-orchestrator"))).toBe(others);
-    expect(saved.role).toMatchObject({ role: "orchestrator", providerId: "bm-orchestrator", baseProvider: "pi", model: "pi-default" });
-    expect(saved.warnings).toContain("Pi does not ask before running tools; the Orchestrator's read-only rule is only in its instructions.");
-    expect(saved.warnings).not.toContain("Pi needs pi-mcp-adapter to give this role Paseo tools.");
-    expect(saved.notified).toBe(0);
-
-    const openCode = await handleRolesSaveSettings(
-      { revision: saved.revision, role: "orchestrator", baseProvider: "opencode", model: "anthropic/claude-sonnet-4-6", thinkingOptionId: null, modeId: null },
-      fake.paseo,
-      { log },
-    );
-    expect(openCode.warnings).toContain("The Orchestrator runs with your OpenCode agent's permissions; paseo-bm never auto-approves for it.");
-    expect(fake.sent).toEqual([]);
+  it("refuses the retired Orchestrator: a save and an instructions read take only the three roles (ADR-053 decision 1)", () => {
+    const save = { revision: roleSettingsRevision(CONFIG), baseProvider: "pi", model: "pi-default", thinkingOptionId: null, modeId: null };
+    expect(rolesSaveSettingsRpc.input.safeParse({ ...save, role: "reviewer" }).success).toBe(true);
+    expect(rolesSaveSettingsRpc.input.safeParse({ ...save, role: "orchestrator" }).success).toBe(false);
+    expect(rolesInstructionsRpc.input.safeParse({ role: "reviewer" }).success).toBe(true);
+    expect(rolesInstructionsRpc.input.safeParse({ role: "orchestrator" }).success).toBe(false);
   });
 
   it("tells every live Manager a changed Worker mode with BM-SETTINGS, and nobody when the line stays the same (§4.3.5)", async () => {
@@ -804,8 +771,8 @@ describe("roles.save-settings (delta 20260921 §4.3.3–§4.3.4, REQ-064 b/c/e/f
     expect(fake.sent).toHaveLength(1);
   });
 
-  // Live check 2026-10-01 F4: the Manager of a project whose action boundary is on is told the Worker's boundary mode.
-  it("tells each live Manager the Worker mode of its own project's boundary", async () => {
+  // ADR-053 decision 4: no action boundary, so every live Manager is told the same Worker mode, whatever its project.
+  it("tells each live Manager the same Worker mode, whatever its project", async () => {
     const fake = stateful();
     fake.agents.push(
       { id: "m-on", provider: "bm-manager", labels: { "bm.role": "manager" }, status: "idle", workspaceId: "wks-on" },
@@ -814,11 +781,11 @@ describe("roles.save-settings (delta 20260921 §4.3.3–§4.3.4, REQ-064 b/c/e/f
     const saved = await handleRolesSaveSettings(
       { revision: roleSettingsRevision(fake.state()), role: "worker", baseProvider: "codex", model: "gpt-5.6-sol", thinkingOptionId: null, modeId: null },
       fake.paseo,
-      { log, boundaryOn: (workspaceId) => workspaceId === "wks-on" },
+      { log },
     );
     expect(saved.notified).toBe(2);
     const line = (id: string) => fake.sent.find((entry) => entry.id === id)?.text.split("\n")[1];
-    expect(line("m-on")).toBe("Worker mode: `auto` — pass it as `settings.modeId` when you create a Worker.");
+    expect(line("m-on")).toBe("Worker mode: `full-access` — pass it as `settings.modeId` when you create a Worker.");
     expect(line("m-off")).toBe("Worker mode: `full-access` — pass it as `settings.modeId` when you create a Worker.");
   });
 
@@ -869,8 +836,8 @@ describe("roles.instructions (design §7.12, base PRD REQ-032 d)", () => {
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-  it("shows each role exactly what the creation paths write (currentInstructions), with the global precedents only", async () => {
-    for (const role of ["manager", "worker", "reviewer", "orchestrator"] as const) {
+  it("shows each role exactly what the creation paths write (currentInstructions)", async () => {
+    for (const role of ["manager", "worker", "reviewer"] as const) {
       const shown = await handleRolesInstructions({ role }, modes, { homedir: () => root });
       expect(shown).toEqual({ role, text: await currentInstructions(role, modes, { homedir: () => root }), workspaceId: null });
       expect(shown.text).toContain(BASE_INSTRUCTIONS[role].trimEnd());
@@ -882,8 +849,8 @@ describe("roles.instructions (design §7.12, base PRD REQ-032 d)", () => {
       ...modes,
       config: { get: async () => ({ config: { providers: Object.fromEntries(Object.entries(bases).map(([alias, base]) => [alias, { extends: base }])), agentProfiles: [] } }) },
     });
-    const onTools = extending({ "bm-manager": "claude", "bm-worker": "codex", "bm-reviewer": "opencode", "bm-orchestrator": "claude" });
-    const offTools = extending({ "bm-manager": "pi", "bm-worker": "copilot", "bm-reviewer": "pi", "bm-orchestrator": "pi" });
+    const onTools = extending({ "bm-manager": "claude", "bm-worker": "codex", "bm-reviewer": "opencode" });
+    const offTools = extending({ "bm-manager": "pi", "bm-worker": "copilot", "bm-reviewer": "pi" });
     for (const role of ["manager", "worker", "reviewer"] as const) {
       const bound = await handleRolesInstructions({ role }, onTools, { homedir: () => root });
       expect(bound.text, role).toBe(await currentInstructions(role, onTools, { homedir: () => root, bound: true }));
@@ -896,30 +863,32 @@ describe("roles.instructions (design §7.12, base PRD REQ-032 d)", () => {
     }
     // The child mode line is the hand path's: shown to an unbound Worker, never to a bound one.
     expect((await handleRolesInstructions({ role: "worker" }, offTools, { homedir: () => root })).text).toMatch(/Reviewer mode: .*when you create a Reviewer/);
-    // The Orchestrator has no hand path: the same text on either provider.
-    expect((await handleRolesInstructions({ role: "orchestrator" }, onTools, { homedir: () => root })).text).toBe(
-      (await handleRolesInstructions({ role: "orchestrator" }, offTools, { homedir: () => root })).text,
-    );
   });
 
-  it("adds a project's own precedents for that project, never another project's", async () => {
-    const store = createPrecedentStore(join(root, ".paseo-bm"));
-    const now = new Date();
-    store.save({ scope: PRECEDENT_SCOPE_ALL, subject: "everywhere", text: "Use pnpm.", sourceDecisionId: null, expiresInDays: 30 }, now);
-    store.save({ scope: "ws-1", subject: "here", text: "Ship on Fridays.", sourceDecisionId: null, expiresInDays: 30 }, now);
-    store.save({ scope: "ws-2", subject: "elsewhere", text: "Never ship.", sourceDecisionId: null, expiresInDays: 30 }, now);
+  it("shows no owner precedents, for a project or not, even with a precedents file an earlier build left (ADR-053 decision 3)", async () => {
+    const dir = join(root, ".paseo-bm", "autonomy");
+    mkdirSync(dir, { recursive: true });
+    const entry = (id: string, scope: string) => ({
+      id: `p:${id}`,
+      scope,
+      subject: id,
+      text: `Answer ${id}.`,
+      sourceDecisionId: null,
+      createdAt: "2026-09-20T10:00:00.000Z",
+      expiresAt: "2099-10-20T10:00:00.000Z",
+      supersededBy: null,
+    });
+    writeFileSync(join(dir, "precedents.json"), JSON.stringify({ version: 1, entries: [entry("everywhere", "*"), entry("here", "ws-1"), entry("elsewhere", "ws-2")] }));
+    /** What follows the role file, which still names the heading itself. */
+    const afterRoleText = (role: "manager" | "reviewer", text: string) => text.slice(BASE_INSTRUCTIONS[role].trimEnd().length);
 
     const global = await handleRolesInstructions({ role: "manager" }, modes, { homedir: () => root });
-    expect(global.text).toContain(OWNER_PRECEDENTS_HEADING);
-    expect(global.text).toContain("`everywhere`");
-    expect(global.text).not.toContain("`here`");
-
+    expect(global.text).toBe(await currentInstructions("manager", modes, { homedir: () => root }));
     const project = await handleRolesInstructions({ role: "manager", workspaceId: "ws-1" }, modes, { homedir: () => root });
     expect(project.workspaceId).toBe("ws-1");
-    expect(project.text).toContain("`everywhere`");
-    expect(project.text).toContain("`here`");
-    expect(project.text).not.toContain("`elsewhere`");
-    // The Reviewer and the Orchestrator never get precedents.
-    expect((await handleRolesInstructions({ role: "reviewer", workspaceId: "ws-1" }, modes, { homedir: () => root })).text).not.toContain(OWNER_PRECEDENTS_HEADING);
+    const reviewer = await handleRolesInstructions({ role: "reviewer", workspaceId: "ws-1" }, modes, { homedir: () => root });
+    for (const [role, text] of [["manager", global.text], ["manager", project.text], ["reviewer", reviewer.text]] as const) {
+      for (const absent of ["## Owner precedents", "`everywhere`", "`here`", "`elsewhere`"]) expect(afterRoleText(role, text), absent).not.toContain(absent);
+    }
   });
 });

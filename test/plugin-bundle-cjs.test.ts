@@ -41,8 +41,6 @@ const entry = join(repoRoot, "plugin", "index.server.ts");
 const managerMd = readFileSync(join(repoRoot, "plugin", "roles", "manager.md"), "utf8");
 const workerMd = readFileSync(join(repoRoot, "plugin", "roles", "worker.md"), "utf8");
 const reviewerMd = readFileSync(join(repoRoot, "plugin", "roles", "reviewer.md"), "utf8");
-/** This fake host lists no workspace, so the hook cannot tell the project: the action boundary is off. */
-const BOUNDARY_UNKNOWN = "Action boundary: off — the project could not be told from the agent's folder";
 
 async function bundleServerEntry(entryPoint: string = entry): Promise<string> {
   const result = await build({
@@ -129,7 +127,7 @@ function fakeServer() {
   return { server, handlers, beforeHooks, onHooks };
 }
 
-/** A machine set up with the four roles; the host lists no providers, so it lists no modes. */
+/** A machine set up with the three roles; the host lists no providers, so it lists no modes. */
 function daemon() {
   const fake = fakePaseo({
     config: {
@@ -138,13 +136,11 @@ function daemon() {
         "bm-manager": { extends: "claude", label: "Beads Manager", paseoTools: rolePaseoToolsPolicy("manager") },
         "bm-worker": { extends: "codex", label: "Beads Worker", paseoTools: rolePaseoToolsPolicy("worker") },
         "bm-reviewer": { extends: "claude", label: "Beads Reviewer", paseoTools: rolePaseoToolsPolicy("reviewer") },
-        "bm-orchestrator": { extends: "claude", label: "Beads Orchestrator", paseoTools: rolePaseoToolsPolicy("orchestrator") },
       },
       agentProfiles: [
         { id: "bm-manager", name: "Beads Manager", provider: "bm-manager", model: "opus" },
         { id: "bm-worker", name: "Beads Worker", provider: "bm-worker", model: "gpt-5.6-sol" },
         { id: "bm-reviewer", name: "Beads Reviewer", provider: "bm-reviewer", model: "sonnet" },
-        { id: "bm-orchestrator", name: "Beads Orchestrator", provider: "bm-orchestrator", model: "sonnet" },
       ],
     },
     created: () => ({ createdAt: "2026-09-15T12:00:00.000Z", status: "initializing", labels: {} }),
@@ -220,19 +216,9 @@ describe.each([
     expect([...handlers.keys()].sort()).toEqual([
       "agents.list",
       "agents.stop-all",
-      "autonomy.ledger",
-      "autonomy.policy",
-      "autonomy.reset",
-      "autonomy.set",
-      "autonomy.set-boundary",
-      "autonomy.set-challenger",
-      "autonomy.set-level",
-      "autonomy.set-mission-cell",
-      "autonomy.set-mission-level",
       "beads.action",
       "beads.get",
       "beads.list",
-      "beads.stats",
       "chat.beads",
       "chat.peers",
       "coordination.set",
@@ -249,10 +235,9 @@ describe.each([
       "inbox.alerts",
       "inbox.digest",
       "inbox.seen",
-      "insights.summary",
-      "links.why",
       "manager.ensure",
       "memory.list",
+      "mission.answer-switch",
       "mission.change",
       "mission.ensure",
       "mission.get",
@@ -260,12 +245,6 @@ describe.each([
       "mission.integration.revoke",
       "missions.create",
       "missions.list",
-      "orchestrator.open",
-      "orchestrator.open-preview",
-      "orchestrator.state",
-      "precedents.end",
-      "precedents.list",
-      "precedents.save",
       "roles.describe",
       "roles.instructions",
       "roles.options",
@@ -279,9 +258,7 @@ describe.each([
       "setup.install-tool",
       "setup.status",
       "skills.usage",
-      "traces.agents",
       "traces.delete",
-      "traces.get",
       "traces.list",
       "traces.reassign",
       "traces.workspaces",
@@ -298,11 +275,13 @@ describe.each([
     // BM-FORMAT check runs on agent.turn_ended; delta 20260921 adds the
     // fallback detection on agent.turn_ended; the outdated-agents pass
     // (autonomy design §A.11) starts on agent.turn_started and clears on
-    // agent.archived; the action boundary (autonomy design §D.2) answers
-    // agent.permission_requested and records agent.permission_resolved, which
-    // the interruption watch (ADR-024) reads too, for the owner's denies; an
-    // archived worktree workspace marks its mission placement archived
-    // (delivery line design §3.6).
+    // agent.archived; the question box (ADR-027, amended) denies an
+    // AskUserQuestion on agent.permission_requested, and the interruption
+    // watch (ADR-024) reads agent.permission_resolved for the owner's denies
+    // (ADR-053 decision 4: no action boundary answers or records any other);
+    // the stall watcher reads both for a Worker waiting on a permission
+    // (ADR-053 decision 2); an archived worktree workspace marks its mission
+    // placement archived (delivery line design §3.6).
     expect([...onHooks.keys()].sort()).toEqual([
       "agent.archived",
       "agent.created",
@@ -312,7 +291,7 @@ describe.each([
       "agent.turn_started",
       "workspace.archived",
     ]);
-    expect(onHooks.get("agent.permission_requested")).toHaveLength(1);
+    expect(onHooks.get("agent.permission_requested")).toHaveLength(2);
     expect(onHooks.get("agent.permission_resolved")).toHaveLength(2);
     expect(onHooks.get("agent.turn_ended")).toHaveLength(4);
     // The collector, the label scan and the outdated-agents pass, plus the off-tool Reviewer's
@@ -335,7 +314,9 @@ describe.each([
     const prompt = created[0]!.options.config["systemPrompt"] as string;
     expect(prompt.startsWith(managerMd.trimEnd())).toBe(true);
     // Missions design §3.5, §3.6: the workspace's Manager is now a one-repo mission's Main, whose facts open with the mission lines.
-    expect(prompt).toMatch(/\n## Runtime facts\n\n(?:Mission[^\n]*\n|Repo levels: [^\n]*\n)*(?:Worker mode: [^\n]*\n)?Worker skills: (all present\.|missing `)/);
+    // ADR-053 decision 3: the mission's switch in one line, where the levels were.
+    expect(prompt).toMatch(/\n## Runtime facts\n\n(?:Mission[^\n]*\n|Workers' questions: [^\n]*\n)*(?:Worker mode: [^\n]*\n)?Worker skills: (all present\.|missing `)/);
+    expect(prompt).not.toMatch(/\nMission level: |\nRepo levels: /);
 
     const described = await handlers.get("roles.describe")!({}, { paseo });
     expect(described).toEqual({
@@ -343,7 +324,6 @@ describe.each([
         { role: "manager", provider: "claude", model: "opus", paseoTools: true, instructionsPath: "roles/manager.md" },
         { role: "worker", provider: "codex", model: "gpt-5.6-sol", paseoTools: true, instructionsPath: "roles/worker.md" },
         { role: "reviewer", provider: "claude", model: "sonnet", paseoTools: false, instructionsPath: "roles/reviewer.md" },
-        { role: "orchestrator", provider: "claude", model: "sonnet", paseoTools: false, instructionsPath: "roles/orchestrator.md" },
       ],
     });
 
@@ -356,10 +336,10 @@ describe.each([
     // the owner's review cap, here its defaults (delivery line design §5.6). Created without a token, it is unbound
     // and gets the hand path after its facts lines (design §16.12).
     expect((await run({ provider: "bm-worker/gpt-5.6-sol", cwd: "/repo" }))?.config.systemPrompt).toBe(
-      `${workerMd.trimEnd()}\n\n## Runtime facts\n\nReviewer mode: \`auto\` — pass it as \`settings.modeId\` when you create a Reviewer.\nReview: up to 3 re-reviews per batch while blocking findings fall; cap per request: Small 3, Medium 6, Large 12 calls.\n${BOUNDARY_UNKNOWN}\n\n${WORKER_HAND_PATH}\n`,
+      `${workerMd.trimEnd()}\n\n## Runtime facts\n\nReviewer mode: \`auto\` — pass it as \`settings.modeId\` when you create a Reviewer.\nReview: up to 3 re-reviews per batch while blocking findings fall; cap per request: Small 3, Medium 6, Large 12 calls.\n\n${WORKER_HAND_PATH}\n`,
     );
     // A Worker's and a Reviewer's own facts say whether they run under the action boundary (autonomy design §D.2).
-    expect((await run({ provider: "bm-reviewer", cwd: "/repo" }))?.config.systemPrompt).toBe(`${reviewerMd.trimEnd()}\n\n## Runtime facts\n\n${BOUNDARY_UNKNOWN}\n\n${REVIEWER_HAND_PATH}\n`);
+    expect((await run({ provider: "bm-reviewer", cwd: "/repo" }))?.config.systemPrompt).toBe(`${reviewerMd.trimEnd()}\n\n## Runtime facts\n\n${REVIEWER_HAND_PATH}\n`);
     // A Manager that already carries its full instructions (base + Runtime facts) is left alone. The prompt is
     // the hook's own for that creation: since missions (design §3.5) a Main's facts depend on where it is
     // created, so the one `manager.ensure` gave a Main in the Missions home is not a repo Manager's.

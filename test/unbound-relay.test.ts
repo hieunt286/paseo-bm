@@ -92,13 +92,30 @@ const reports = (home: string) => createOutbox(home).list(WS).filter((record) =>
 describe("an unbound Worker's blocks reach its parent (ADR-027 decision 9, amended; K7)", () => {
   it("a BM-REPORT written in its reply is stored and delivered to its Manager as a report record", async () => {
     const { home, fake, relay, turn } = setup();
-    const outcome = await relay(turn([`Sized it as Small.\n\n${REPORT_RECEIVED}\n\nStarting now.`]));
+    const outcome = await relay(turn([`Done and tested.\n\n${REPORT_FINISHED}\n\nThat is all.`]));
     expect(outcome).toMatchObject({ status: "done", skipped: 0 });
     const [record] = reports(home);
     expect(outcome.relayed).toEqual([record!.id]);
-    expect(record).toMatchObject({ kind: "report", requestId: REQ, from: WORKER, to: MANAGER, state: "delivered", text: REPORT_RECEIVED });
-    expect(fake.sends).toEqual([{ id: MANAGER, text: `BM-DELIVERY report ${record!.id}\n${REPORT_RECEIVED}` }]);
+    expect(record).toMatchObject({ kind: "report", requestId: REQ, from: WORKER, to: MANAGER, state: "delivered", text: REPORT_FINISHED });
+    expect(fake.sends).toEqual([{ id: MANAGER, text: `BM-DELIVERY report ${record!.id}\n${REPORT_FINISHED}` }]);
     expect(parseDelivery(fake.sends[0]!.text)?.kind).toBe("report");
+  });
+
+  it("ADR-053 decision 7: a received report is stored as a note that starts no Manager turn, and heads the Manager's next delivery", async () => {
+    const { home, fake, relay, turn } = setup();
+    const outcome = await relay(turn([`Sized it as Small.\n\n${REPORT_RECEIVED}\n\nStarting now.`]));
+    const [note] = reports(home);
+    expect(outcome.relayed).toEqual([note!.id]);
+    expect(note).toMatchObject({ kind: "report", requestId: REQ, from: WORKER, to: MANAGER, state: "delivered", reason: "no-turn", text: REPORT_RECEIVED });
+    expect(note!.shownAt).toBeUndefined();
+    expect(fake.sends).toEqual([]);
+    // Its later report wakes the Manager, and the received note heads it, before the report (ADR-045 decision 7): it is never superseded.
+    await relay(turn([REPORT_BLOCKED]));
+    expect(fake.sends).toHaveLength(1);
+    const lines = fake.sends[0]!.text.split("\n");
+    expect(lines[1]).toMatch(new RegExp(`^noted: report ${note!.id} from ${WORKER}: requestId: ${REQ} phase: received`));
+    expect(lines.slice(2)).toEqual(REPORT_BLOCKED.split("\n"));
+    expect(reports(home).find((record) => record.id === note!.id)?.shownAt).toBe(T0.toISOString());
   });
 
   it("end to end: a Worker an unbound Manager made by hand is registered agent-typed, and the report in its reply reaches that Manager", async () => {
@@ -108,10 +125,10 @@ describe("an unbound Worker's blocks reach its parent (ADR-027 decision 9, amend
     expect(store.bindingOfAgent(WORKER)).toBeNull();
     expect(createRequestRegistry(home).get(WS, REQ)).toMatchObject({ source: "agent-typed", managerId: MANAGER, workerIds: [WORKER] });
     // The Worker's turn end: the block in its reply goes to that Manager as a delivery, with no id in any brief.
-    const outcome = await relay(turn([`Sized it as Small.\n\n${REPORT_RECEIVED}`]));
+    const outcome = await relay(turn([`Done.\n\n${REPORT_FINISHED}`]));
     const [record] = reports(home);
     expect(outcome.relayed).toEqual([record!.id]);
-    expect(fake.sends).toEqual([{ id: MANAGER, text: `BM-DELIVERY report ${record!.id}\n${REPORT_RECEIVED}` }]);
+    expect(fake.sends).toEqual([{ id: MANAGER, text: `BM-DELIVERY report ${record!.id}\n${REPORT_FINISHED}` }]);
   });
 
   it("its BM-QUESTIONS opens the questions, asked by the Worker, and goes with the report", async () => {
@@ -149,8 +166,8 @@ describe("an unbound Worker's blocks reach its parent (ADR-027 decision 9, amend
 
   it("relays a block once: the same turn end read again, and a block the turn sent by hand, are skipped", async () => {
     const { home, fake, relay, turn } = setup();
-    await relay(turn([REPORT_RECEIVED]));
-    expect(await relay(turn([REPORT_RECEIVED]))).toMatchObject({ status: "done", relayed: [], skipped: 1 });
+    await relay(turn([REPORT_BLOCKED]));
+    expect(await relay(turn([REPORT_BLOCKED]))).toMatchObject({ status: "done", relayed: [], skipped: 1 });
     // An agent on older instructions that also sent the block with send_agent_prompt: that copy already arrived.
     const handSent = { type: "tool_call", name: "mcp__paseo__send_agent_prompt", detail: { input: { agentId: MANAGER, prompt: REPORT_FINISHED } } };
     expect(await relay(turn([REPORT_FINISHED], [handSent]))).toMatchObject({ relayed: [], skipped: 1 });

@@ -3,7 +3,7 @@ import { ROLE_TITLE_MARKERS, applyRoleTitle, withRoleMarker } from "../plugin/se
 
 describe("role marker in the agent title (owner choice 2026-10-01)", () => {
   it("has one marker per role: a colour dot and the role's initial", () => {
-    expect(ROLE_TITLE_MARKERS).toEqual({ manager: "🟣 M", worker: "🔵 W", reviewer: "🟠 R", orchestrator: "🟢 O" });
+    expect(ROLE_TITLE_MARKERS).toEqual({ manager: "🟣 M", worker: "🔵 W", reviewer: "🟠 R" });
   });
 
   it("puts the marker in front of the title once", () => {
@@ -14,7 +14,6 @@ describe("role marker in the agent title (owner choice 2026-10-01)", () => {
   it("marks every paseo-bm provider, fallback aliases and <id>/<model> included", () => {
     expect(applyRoleTitle({ config: { provider: "bm-worker/gpt-5.6-sol", title: "Fix login" } })?.config.title).toBe("🔵 W · Fix login");
     expect(applyRoleTitle({ config: { provider: "bm-reviewer", title: "Review" } })?.config.title).toBe("🟠 R · Review");
-    expect(applyRoleTitle({ config: { provider: "bm-orchestrator", title: "Beads Orchestrator" } })?.config.title).toBe("🟢 O · Beads Orchestrator");
     expect(applyRoleTitle({ config: { provider: "bm-worker-fallback-1/qwen3-coder", title: "Beads Worker (fallback)" } })?.config.title).toBe(
       "🔵 W · Beads Worker (fallback)",
     );
@@ -22,6 +21,8 @@ describe("role marker in the agent title (owner choice 2026-10-01)", () => {
 
   it("changes nothing for another provider, a missing or blank title, a marked title or a malformed request", () => {
     expect(applyRoleTitle({ config: { provider: "claude/opus", title: "Mine" } })).toBeUndefined();
+    // The retired Orchestrator's alias runs no paseo-bm role any more (ADR-053 decision 1).
+    expect(applyRoleTitle({ config: { provider: "bm-orchestrator", title: "Beads Orchestrator" } })).toBeUndefined();
     expect(applyRoleTitle({ config: { provider: "bm-worker" } })).toBeUndefined();
     expect(applyRoleTitle({ config: { provider: "bm-worker", title: "  " } })).toBeUndefined();
     expect(applyRoleTitle({ config: { provider: "bm-worker", title: "🔵 W · Fix login" } })).toBeUndefined();

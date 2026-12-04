@@ -3,7 +3,7 @@
  * Roles & models section of Settings → Agents (delta 20260921 §4.3.2,
  * REQ-064 a/b; REQ-032 d). All three only read.
  *
- * - `roles.settings` describes the four roles from ONE `config.get()`. The
+ * - `roles.settings` describes the three roles from ONE `config.get()`. The
  *   SDK view is flat (design F12): `config.providers` is `agents.providers`,
  *   `config.agentProfiles` is `daemon.agentProfiles`. It hands the client the
  *   `revision` that `roles.save-settings` must send back.
@@ -23,7 +23,7 @@ import { homedir } from "node:os";
 import { canonicalJson, roleConfigRevision, writeRoleConfig, type ConfigPaseo, type RoleConfigView } from "./config-writer";
 import { fallbackForSettings, handleRolesSaveFallback } from "./fallback-settings";
 import { asRecord, checkRoleChoice, isRoleAlias, modelOptionsOf, nonEmpty, pickableProviders } from "./role-choices";
-import { childFactLines, notifyChildFactChange, type SettingsPaseo } from "./settings-notices";
+import { childFactLine, notifyChildFactChange, type SettingsPaseo } from "./settings-notices";
 import {
   LOOKUP_TIMEOUT_MS,
   TIMED_OUT,
@@ -45,7 +45,7 @@ import {
   rolesSaveSettingsRpc,
   rolesSettingsRpc,
   type RolesSaveSettingsInput,
-  type SetupRoleWithOrchestrator,
+  type BmRole,
   type RoleModeOption,
   type RoleModelOption,
   type RoleSetting,
@@ -90,20 +90,17 @@ export interface RoleSettingsDeps {
   log?: (message: string) => void;
   /** Home directory used as the `cwd` of the features lookup (the daemon requires one). */
   homedir?: () => string;
-  /** Whether a project's action boundary is on, for the `BM-SETTINGS` line of its agents; the owner's policy by default. */
-  boundaryOn?: (workspaceId: string) => boolean;
 }
 
 const defaultLog = (message: string): void => console.warn(message);
 
-const ROLES: readonly SetupRoleWithOrchestrator[] = ["manager", "worker", "reviewer", "orchestrator"];
+const ROLES: readonly BmRole[] = ["manager", "worker", "reviewer"];
 
 const PROVIDER_IDS = {
   manager: "bm-manager",
   worker: "bm-worker",
   reviewer: "bm-reviewer",
-  orchestrator: "bm-orchestrator",
-} as const satisfies Record<SetupRoleWithOrchestrator, RoleSetting["providerId"]>;
+} as const satisfies Record<BmRole, RoleSetting["providerId"]>;
 
 // ---------------------------------------------------------------------------
 // roles.settings
@@ -128,7 +125,7 @@ async function readConfig(paseo: unknown): Promise<ConfigRead> {
 }
 
 /** A role the configuration does not describe: every field `null`. */
-function emptySetting(role: SetupRoleWithOrchestrator): RoleSetting {
+function emptySetting(role: BmRole): RoleSetting {
   return {
     role,
     providerId: PROVIDER_IDS[role],
@@ -148,11 +145,11 @@ export function sharedPlanWarning(provider: string): string {
 }
 
 /**
- * Handler body of `roles.settings`. Always four roles, in the order manager,
- * worker, reviewer, orchestrator; a role the configuration lacks has `null` fields. The
+ * Handler body of `roles.settings`. Always three roles, in the order manager,
+ * worker, reviewer; a role the configuration lacks has `null` fields. The
  * capability is looked up once per distinct base provider.
  *
- * When the configuration cannot be read at all, the four roles come back
+ * When the configuration cannot be read at all, the three roles come back
  * empty with a warning, and `revision` is that of an empty configuration: a
  * save sent with it is then refused (`E_ROLE_SETTINGS_CONFLICT` against a
  * configuration that has roles) rather than written blind.
@@ -274,9 +271,6 @@ export async function handleRolesOptions(
 
 /**
  * The warnings of a saved role (REQ-063 h and the §4.3.3 notes); never blocking.
- * The Orchestrator is read-only the way the Reviewer is — by its instructions
- * and its mode — so the Reviewer's two warnings apply to it too (orchestrator
- * design §3.2).
  */
 function saveWarnings(input: RolesSaveSettingsInput, capability: ProviderCapability, cost: RoleModelOption["cost"]): string[] {
   const warnings: string[] = [];
@@ -284,7 +278,7 @@ function saveWarnings(input: RolesSaveSettingsInput, capability: ProviderCapabil
   if (pi && (input.role === "manager" || input.role === "worker")) {
     warnings.push("Pi needs pi-mcp-adapter to give this role Paseo tools.");
   }
-  const readOnly = input.role === "reviewer" ? "Reviewer" : input.role === "orchestrator" ? "Orchestrator" : null;
+  const readOnly = input.role === "reviewer" ? "Reviewer" : null;
   if (readOnly !== null && (pi || capability === "none")) {
     warnings.push(`Pi does not ask before running tools; the ${readOnly}'s read-only rule is only in its instructions.`);
   }
@@ -315,8 +309,8 @@ export async function handleRolesSaveSettings(
   const { model, capability } = await checkRoleChoice(input.role, input, paseo, log);
 
   const id = PROVIDER_IDS[input.role];
-  // The creator's child lines before the write, to tell live agents a change (§4.3.5), per project boundary (§D.2).
-  const lineBefore = await childFactLines(input.role, paseo);
+  // The creator's child line before the write, to tell live agents a change (§4.3.5).
+  const lineBefore = await childFactLine(input.role, paseo);
   await writeRoleConfig(paseo as ConfigPaseo, {
     expectedRevision: input.revision,
     providers: { [id]: { extends: input.baseProvider } },
@@ -326,11 +320,8 @@ export async function handleRolesSaveSettings(
   const settings = await handleRolesSettings(paseo, deps);
   const role = settings.roles.find((entry) => entry.role === input.role) ?? emptySetting(input.role);
   const shared = settings.warnings.filter((warning) => warning.startsWith("Manager and Worker share"));
-  const lineAfter = await childFactLines(input.role, paseo);
-  const notified = await notifyChildFactChange(input.role, lineBefore, lineAfter, paseo as SettingsPaseo, {
-    log,
-    ...(deps.boundaryOn !== undefined ? { boundaryOn: deps.boundaryOn } : {}),
-  });
+  const lineAfter = await childFactLine(input.role, paseo);
+  const notified = await notifyChildFactChange(input.role, lineBefore, lineAfter, paseo as SettingsPaseo, { log });
   return { revision: settings.revision, role, warnings: [...shared, ...saveWarnings(input, capability, model.cost)], notified };
 }
 
@@ -349,11 +340,11 @@ export async function handleRolesSaveSettings(
  * out, as at a creation.
  */
 export async function handleRolesInstructions(
-  input: { role: SetupRoleWithOrchestrator; workspaceId?: string },
+  input: { role: BmRole; workspaceId?: string },
   paseo: unknown,
   deps: { homedir?: () => string } = {},
 ): Promise<RolesInstructions> {
-  const base = input.role === "orchestrator" ? null : await baseProviderOf(paseo, PROVIDER_IDS[input.role]);
+  const base = await baseProviderOf(paseo, PROVIDER_IDS[input.role]);
   const bound = base !== null && TOOL_PROVIDERS.includes(base);
   const text = await currentInstructions(input.role, paseo, {
     ...(deps.homedir === undefined ? {} : { homedir: deps.homedir }),

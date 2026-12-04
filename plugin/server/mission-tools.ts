@@ -4,10 +4,10 @@
  *
  * | Tool | Does |
  * |---|---|
- * | `bm_mission` | reads the caller's mission (delivery line design §18.3): charter, plan, contracts, roster (each active request's repo, Worker, phase, newest report and open questions; each settled one as one line, the newest `MISSION_SETTLED_SHOWN`, with `settledMore` when there are others), the open `m:` cards, the mission level, the newest `MISSION_JOURNAL_SHOWN` journal lines (input `journal` asks for up to 50); input `requestId` adds that request in full as `request`, settled or not |
+ * | `bm_mission` | reads the caller's mission (delivery line design §18.3): charter, plan, contracts, roster (each active request's repo, Worker, phase, newest report and open questions; each settled one as one line, the newest `MISSION_SETTLED_SHOWN`, with `settledMore` when there are others), the open `m:` cards, the mission's switch (`answers`: who answers its Workers' questions, ADR-053), the newest `MISSION_JOURNAL_SHOWN` journal lines (input `journal` asks for up to 50); input `requestId` adds that request in full as `request`, settled or not |
  * | `bm_mission_start` | an unassigned Main in the Missions home proposes the mission the owner named (`proposed-mission-starts.ts`); `settleMissionStart` records it at the turn's end only when the turn holds the owner's own message (the decision materialiser), then binds, labels and titles the Main |
- * | `bm_mission_update` | writes the free changes at once (plan, contracts, new criteria, a criterion's status open or met, a repo added at a mission level that delegates `scope-repo`), each with a journal line; everything else opens one `m:` decision whose "apply" option carries the change |
- * | `bm_answer_worker` | answers open `q:` questions of the mission's requests whose decider is the Main (mission runtime design §4.1, `deciderOf`): `by: main`, `via: main`, no grant on the decision, handed to `onSettled` (the Worker gets it cited as the Main's); where the Main only recommends (a `shadow` cell) it records `prediction.main`. Refused for a question someone else decides, a settled one, a request of another mission |
+ * | `bm_mission_update` | writes the free changes at once (plan, contracts, new criteria, a criterion's status open or met), each with a journal line; everything else — a repo added included (ADR-053) — opens one `m:` decision whose "apply" option carries the change |
+ * | `bm_answer_worker` | answers open `q:` questions of the mission's requests whose decider is the Main by the mission's switch (ADR-053, `deciderOf`): `by: main`, `via: main`, no grant on the decision, handed to `onSettled` (the Worker gets it cited as the Main's). Refused for a question someone else decides, an option that declares an effect (the Main's answer grants none), a settled one, a request of another mission |
  *
  * **The owner's card.** An `m:<missionId>:<n>` decision lives in the
  * mission's own store (`mission-decisions.ts`), asked by `plugin` with the
@@ -19,7 +19,9 @@
  * (`applyMissionDecision`), which tells the mission's current Main what the
  * owner decided (an outbox `message` in the Main's workspace). No agent tool,
  * policy or precedent reads that store, and `answerDecision` refuses any
- * answerer but the owner on it.
+ * answerer but the owner on it. The card for another mission's work
+ * (`otherMissionCardOf`, ADR-053 decision 5) is answered the same way: its
+ * `send` option carries `mission-ask`, its `add` option a `mission-change`.
  *
  * Common rules (§7.15): a refusal is one line per reason and changes nothing;
  * a pending binding is refused by the shared guard; the caller's mission
@@ -34,6 +36,7 @@ import type { ToolCaller } from "./agent-bindings";
 import { createBindingStore } from "./agent-bindings";
 import { MISSION_TOOL_FACES, schemaIssues, type ToolFace } from "../shared/bm-tools";
 import {
+  MAX_DECISION_TEXT_CHARS,
   UNSETTLED_STATUSES,
   answerDecision,
   decisionClassOf,
@@ -45,20 +48,20 @@ import {
 } from "../shared/decisions";
 import { redactText } from "./collector";
 import type { OnDecisionsSettled } from "./decision-rpc";
-import { isEmptyMissionChange, missionChangeLinesOf, type MissionChange, type MissionChangeAction } from "../shared/mission-change";
+import { isEmptyMissionChange, missionChangeLinesOf, type MissionAskAction, type MissionChange, type MissionChangeAction } from "../shared/mission-change";
 import { createDecisionStore } from "./decision-store";
 import { answerEffect, incidentActionEffect, missionCardEffect, nothingWasSentence, recommendationEffect } from "./effects";
 import { decisionSummaryOf, type ServerToolAnswer, type ServerTools } from "./decision-tools";
-import { MISSION_CLASSES, createMissionAutonomyStore } from "./mission-autonomy-store";
+import { createMissionAutonomyStore, startNewMissionSwitch } from "./mission-autonomy-store";
 import { createMissionDecisionStore, isMainQuestion, missionOfDecisionId } from "./mission-decisions";
 import { busyRequestsOf, createMissionRoster, requestIndexOf, stopActiveRequests, type RosterEntry } from "./mission-roster";
 import { createRequestRegistry } from "./request-registry";
-import { offerMerges, offerTransfer } from "./mission-ownership";
+import { offerTransfer } from "./mission-ownership";
 import { transferRefusalsOf } from "./mission-transfer";
 import { contractStatusOf, createMissionStore, journalQuietly, metAtOf, type ContractStatus, type Mission, type MissionContract } from "./mission-store";
 import { ensureMissionWorkspace, isMissionsHome, markMain, missionsHomeIdOf, syncMainTitle, type MissionsPaseo } from "./missions-home";
 import type { NoticePaseo } from "./notice-queue";
-import { createOutbox, newestReportRecordOf, reportPhaseOf, storeAndDeliver } from "./outbox";
+import { createOutbox, newestReportRecordOf, reportPhaseOf, steerNotesInto, storeAndDeliver } from "./outbox";
 import { setAgentLabel, type PaseoCliDeps } from "./paseo-cli";
 import { directoryIn, listedWorkspaces, type DashboardPaseo, type ListedWorkspace } from "./paseo-directory";
 import { charterKeysOf, inCharter, placementOf, repoKeyOf } from "./placements";
@@ -66,7 +69,7 @@ import { openArchiveCards, retiredPlacements, retitlePlacements } from "./placem
 import { isPluginHomeIn } from "./plugin-homes";
 import { proposeMissionStart, takeProposedMissionStart } from "./proposed-mission-starts";
 import { MAX_HELD, applyLine, cancelHeld, dropLine, heldRequestsOf, holdIdOf, isSettled, liveLineOf, liveLineStepsOf, proposeLine, releaseHeld, type LineStepInput } from "./held-requests";
-import { cutText } from "./request-render";
+import { cutText } from "../shared/text";
 import { MISSION_CODE_LABEL } from "./role-title";
 import { errorText } from "./rpc-kit";
 import { readIncidents } from "./fallback-state";
@@ -303,6 +306,128 @@ export function missionCardOf(mission: Mission, change: MissionChange, input: { 
   };
 }
 
+/** `text` quoted line by line, as the plugin quotes an agent's words in a notice. Pure. */
+const quotedLines = (text: string): string[] =>
+  text
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .split("\n")
+    .map((line) => (line === "" ? ">" : `> ${line}`));
+
+/**
+ * The question of the card for another mission's work: a header naming both
+ * missions and the repo, then the ask quoted in full, never cut — the owner
+ * approves exactly what `send` delivers (ADR-053 decision 5). Pure.
+ */
+export function otherMissionQuestionOf(mission: Pick<Mission, "code" | "name">, target: Pick<Mission, "code" | "name">, repo: string, text: string): string {
+  return [`Mission ${mission.code} (${mission.name}): its Main needs work or an answer from mission ${target.code} (${target.name}), repo ${repo}:`, ...quotedLines(text)].join("\n");
+}
+
+/** True when a card's question shows the ask `text` whole: the ask `send` delivers is the one the owner read. Pure. */
+export function showsWholeAsk(question: string, text: string): boolean {
+  return question.endsWith(`:\n${quotedLines(text).join("\n")}`);
+}
+
+/**
+ * The owner's card for another mission's work (ADR-053 decision 5), which a
+ * Main's `bm_owner_question` `otherMission` opens on its own mission: what the
+ * Main needs from mission `target` about `repo`, and three options paseo-bm
+ * carries out on the owner's tap — `send` delivers the ask to that mission's
+ * Main as the owner's request (`mission-ask`), `add` adds the repo to this
+ * mission (`mission-change`), `not-now` does nothing. The question shows the
+ * ask whole: one longer than `MAX_DECISION_TEXT_CHARS` throws, and the tool
+ * refuses it first. Pure.
+ */
+export function otherMissionCardOf(
+  mission: Pick<Mission, "missionId" | "code" | "name">,
+  target: Pick<Mission, "missionId" | "code" | "name">,
+  repo: string,
+  text: string,
+  input: { id: string; mainId: string; at: string; subject?: string | null },
+): Decision {
+  const ask: MissionAskAction = { kind: "mission-ask", missionId: mission.missionId, to: target.missionId, repo, text };
+  const add: MissionChangeAction = { kind: "mission-change", missionId: mission.missionId, change: { addRepos: [repo] } };
+  const question = otherMissionQuestionOf(mission, target, repo, text);
+  if (question.length > MAX_DECISION_TEXT_CHARS) throw new Error(`the card would cut the ask: ${question.length} characters, at most ${MAX_DECISION_TEXT_CHARS}`);
+  return {
+    id: input.id,
+    workspaceId: mission.missionId,
+    requestId: null,
+    askedBy: { role: "plugin", agentId: input.mainId },
+    askedAt: input.at,
+    round: null,
+    question,
+    subject: input.subject ?? "other-mission",
+    class: "scope",
+    options: [
+      { key: "send", label: cutText(`Send it to mission ${target.code}'s Main as a request`, 200), recommended: false, effects: [], action: ask },
+      { key: "add", label: cutText(`Add ${repo} to mission ${mission.code}`, 200), recommended: false, effects: [], action: add },
+      { key: "not-now", label: "Not now", recommended: false, effects: [] },
+    ],
+    status: "open",
+    settledAt: null,
+    needsConfirmation: null,
+    answer: null,
+    grant: null,
+    delivery: null,
+    supersedes: null,
+    supersededBy: null,
+  };
+}
+
+/** True for the card `otherMissionCardOf` builds: an option sends an ask to another mission. Pure. */
+export function isOtherMissionCard(decision: Pick<Decision, "options">): boolean {
+  return decision.options.some((option) => option.action?.kind === "mission-ask");
+}
+
+/** The ask to another mission the chosen option of an `m:` decision carries, or null. Pure. */
+export function chosenMissionAsk(decision: Decision, optionKey: string | null): MissionAskAction | null {
+  const action = decision.options.find((option) => option.key === optionKey)?.action;
+  return action?.kind === "mission-ask" ? action : null;
+}
+
+/**
+ * Why `ask` cannot be sent now: the card does not show it whole (the owner
+ * approves only what they read), or the mission it goes to is gone, closed,
+ * or has no Main. Never throws.
+ */
+function missionAskRefusalsOf(decision: Decision, ask: MissionAskAction, home: string): string[] {
+  if (!showsWholeAsk(decision.question, ask.text)) return ["this card does not show the whole ask it would send; choose another option, and the Main asks again"];
+  try {
+    const target = createMissionStore(home).get(ask.to);
+    if (target === null) return [`mission ${ask.to} no longer exists; choose another option`];
+    if (target.state !== "open") return [`mission ${target.code} is closed; choose another option`];
+    if (target.mainId === null) return [`mission ${target.code} has no Main right now; try again in a moment`];
+    return [];
+  } catch (error) {
+    return [`the mission cannot be read: ${errorText(error)}`];
+  }
+}
+
+/**
+ * The owner chose to send another mission's ask (ADR-053 decision 5): the
+ * text goes to that mission's current Main as the owner's request — a
+ * `message` from `owner`, naming the asking mission and the card — and both
+ * journals note it; the asking Main is told. Never throws.
+ */
+async function sendMissionAsk(decision: Decision, ask: MissionAskAction, deps: MissionAnswerDeps): Promise<void> {
+  const store = createMissionStore(deps.home, { now: () => deps.now });
+  const from = store.get(ask.missionId);
+  const target = store.get(ask.to);
+  if (from === null || target === null) return deps.log(`[paseo-bm] the ask of ${decision.id} could not be sent: mission ${from === null ? ask.missionId : ask.to} no longer exists.`);
+  const about = ask.repo === null ? "" : `, about ${ask.repo}`;
+  const text = [
+    `The owner sends you a request from mission ${from.code} "${from.name}" (their card ${decision.id}${about}):`,
+    ...quotedLines(ask.text),
+    `It is the owner's request to your mission: give it a Worker, or tell the owner in one line why not. When it is done, tell the owner, naming mission ${from.code}: its Main hears of it from them.`,
+  ].join("\n");
+  await tellMain(target.missionId, target.missionId, text, deps, "owner");
+  const gist = cutText(ask.text.replace(/\s+/g, " ").trim(), 200);
+  journalQuietly(store, target.missionId, { kind: "decision", by: "owner", text: `The owner sent a request from mission ${from.code} (${decision.id}): ${gist}`, ref: decision.id }, deps.log);
+  journalQuietly(store, from.missionId, { kind: "decision", by: "owner", text: `The owner sent the ask ${decision.id} to mission ${target.code}'s Main.`, ref: decision.id }, deps.log);
+  await tellMain(from.missionId, decision.id, `The owner sent your ask on card ${decision.id} to mission ${target.code}'s Main as their request; you hear of the result from the owner.`, deps);
+}
+
 /**
  * `decision` with the Main's recommendation as `prediction.main` (missions
  * design §8): `bm_answer_worker` where the Main only recommends, and
@@ -324,9 +449,13 @@ export function chosenMissionChange(decision: Decision, optionKey: string | null
  * now (checked before the answer is written, so a refusal writes nothing):
  * the mission is gone or closed, the code is taken, a repo to add is no
  * longer a listed project, `close` while a Worker of the mission runs, an
- * unknown criterion. None for an option without a change. Never throws.
+ * unknown criterion; for an ask to another mission (ADR-053 decision 5), that
+ * mission gone, closed or without a Main. None for an option without a
+ * change. Never throws.
  */
 export async function missionAnswerRefusalsOf(decision: Decision, optionKey: string | null, paseo: unknown, home: string): Promise<string[]> {
+  const ask = chosenMissionAsk(decision, optionKey);
+  if (ask !== null) return missionAskRefusalsOf(decision, ask, home);
   const action = chosenMissionChange(decision, optionKey);
   if (action === null) return [];
   return missionChangeRefusalsOf(action.missionId, action.change, paseo, home);
@@ -401,6 +530,24 @@ export async function tellMain(missionId: string, decisionId: string, text: stri
 }
 
 /**
+ * Leaves the mission's current Main a note (ADR-053 decision 7): a `message`
+ * record from `from`, about the mission, stored with no turn of its own
+ * (`noTurn`), so it heads the Main's next delivery, or is steered into the
+ * turn it runs now. A mission with no Main, or no workspace to store in, is
+ * one log line. Never throws.
+ */
+export async function noteMain(missionId: string, text: string, deps: MissionAnswerDeps, from = "owner"): Promise<void> {
+  try {
+    const address = mainAddressOf(missionId, deps);
+    if (address === null) return deps.log(`[paseo-bm] the Main of mission ${missionId} could not be left a note: it has no Main or workspace now.`);
+    createOutbox(deps.home, { now: () => deps.now }).add(address.workspaceId, { kind: "message", requestId: missionId, from, to: address.mainId, text, noTurn: true });
+    await steerNotesInto(deps.home, address.mainId, deps.paseo, { now: () => deps.now, log: deps.log });
+  } catch (error) {
+    deps.log(`[paseo-bm] the Main of mission ${missionId} could not be left a note: ${errorText(error)}`);
+  }
+}
+
+/**
  * The decider is told at once (mission runtime design §4.4, ADR-033 decision
  * 3): for each question just opened, still open, whose decider is the
  * request's Main (`deciderOf`) — or that the Main only recommends on — one
@@ -427,7 +574,7 @@ export async function tellMainOfQuestions(opened: readonly Decision[], deps: Mis
         : decider.recommend
         ? "Recommend an option with bm_answer_worker; the owner decides."
         : "Answer with bm_answer_worker; the owner sees your answer and may override it.";
-      const text = `${qn} of ${decision.requestId} (${decisionClassOf(decision)}${decision.subject === null ? "" : `, ${decision.subject}`}) is yours ${decider.recommend ? "to recommend on" : "to answer within the mission's delegation"}: ${question}; options ${options}. ${what}`;
+      const text = `${qn} of ${decision.requestId} (${decisionClassOf(decision)}${decision.subject === null ? "" : `, ${decision.subject}`}) is yours ${decider.recommend ? "to recommend on" : fallback ? "to resolve" : "to answer by the mission's switch"}: ${question}; options ${options}. ${what}`;
       if (fallback) {
         const address = mainAddressOf(place.missionId, deps);
         if (address !== null && createOutbox(deps.home).list(address.workspaceId).some((record) => record.kind === "message" && record.requestId === decision.requestId && record.from === "plugin" && record.text.startsWith(`${decision.id} of ${decision.requestId} `) && record.state !== "dropped")) continue;
@@ -464,7 +611,9 @@ export function createMainFallbackRecovery(): (deps: MissionAnswerDeps) => Promi
  * change of the option they chose (only the owner's answer applies one),
  * adds the journal line, retitles and relabels the Main after a new name or
  * code, and tells the Main what the owner decided (`tellMain`). Keep as is,
- * or words, only adds the journal line and tells the Main. Never throws.
+ * not now, or words, only adds the journal line and tells the Main. An ask
+ * to another mission the owner chose to send goes to that mission's Main
+ * (`sendMissionAsk`, ADR-053 decision 5). Never throws.
  */
 export async function applyMissionDecision(decision: Decision, deps: MissionAnswerDeps): Promise<void> {
   const missionId = missionOfDecisionId(decision.id);
@@ -480,12 +629,16 @@ export async function applyMissionDecision(decision: Decision, deps: MissionAnsw
       if (deps.quiet !== true) await tellMain(missionId, decision.id, `The owner answered your question ${decision.id}: ${what}.`, deps);
       return;
     }
+    // ADR-053 decision 5: the owner sends the ask to the other mission's Main.
+    const ask = answer.by === "owner" ? chosenMissionAsk(decision, answer.optionKey) : null;
+    if (ask !== null) return await sendMissionAsk(decision, ask, deps);
     const action = answer.by === "owner" ? chosenMissionChange(decision, answer.optionKey) : null;
     if (action === null) {
       // ADR-045 decision 1: only the owner's own answer settles a proposed line, and anything but apply cancels it.
       const proposedLine = decision.options.flatMap((option) => (option.action?.kind === "mission-change" && option.action.change.line !== undefined ? [option.action.change.line.lineId] : []))[0];
       if (proposedLine !== undefined && answer.by === "owner") dropLine(deps.home, missionId, proposedLine, `The owner kept the mission as it is on ${decision.id}.`, deps.now);
-      const how = answer.optionKey === null ? `answered in words: ${answer.words ?? ""}` : "kept the mission as it is";
+      const chosen = decision.options.find((option) => option.key === answer.optionKey)?.label ?? answer.optionKey;
+      const how = answer.optionKey === null ? `answered in words: ${answer.words ?? ""}` : isOtherMissionCard(decision) ? `chose "${chosen}"` : "kept the mission as it is";
       journalQuietly(store, missionId, { kind: "decision", by: "owner", text: `The owner ${how} (${decision.id}).`, ref: decision.id }, deps.log);
       await tellMain(missionId, decision.id, `The owner ${how} on your card ${decision.id}.`, deps);
       return;
@@ -504,7 +657,6 @@ export async function applyMissionDecision(decision: Decision, deps: MissionAnsw
     // Delivery line design §3.6: the owner's archive card for the placements just retired; §3.3: a new code retitles them.
     if (action.change.close === true || (action.change.removeRepos ?? []).length > 0) await openArchiveCards(deps.home, missionId, { log: deps.log, now: () => deps.now });
     if (action.change.code !== undefined) await retitlePlacements(deps.paseo, result.mission, deps.log);
-    if ((action.change.addRepos ?? []).length > 0) offerMerges(deps.home, missionId, { now: deps.now, log: deps.log });
     // Delivery line design §7.3: said from the mission as written.
     const lines = missionChangeLinesOf(action.change).join("; ");
     const applied = missionCardEffect(decision.id, "your card", { ok: true, journal: lines, main: lines });
@@ -574,12 +726,12 @@ export async function settleMissionStart(mainId: string, turnStartedAt: string |
       return null;
     }
     const mission = created.mission;
+    // ADR-053 decision 3: where new missions start, as the owner's earlier repository policy implied.
+    startNewMissionSwitch(deps.home, mission.missionId, undefined, { log, ...(deps.now === undefined ? {} : { now: deps.now }) });
     const text = `Mission ${mission.code} "${mission.name}" started with Main ${mainId}; repos ${mission.charter.repos.join(", ")}.`;
     journalQuietly(store, mission.missionId, { kind: "charter", by: "owner", text, ref: mainId }, log);
     const bound = await markMain(mainId, mission, { bindings: createBindingStore(deps.home, { log }), cli: deps.cli, log });
     if (!bound) log(`[paseo-bm] the binding of Main ${mainId} could not record mission ${mission.code}.`);
-    // Mission runtime design §5.2: an older one-repo mission of its repos is offered for merging.
-    offerMerges(deps.home, mission.missionId, { now: deps.now?.() ?? new Date(), log });
     // ADR-034 decision 4: the mission gets its own workspace now; this Main keeps its conversation in the root until it is replaced.
     if (deps.paseo !== undefined && deps.paseo !== null) await ensureMissionWorkspace(deps.paseo as MissionsPaseo, mission, { home: deps.home, log, ...(deps.now === undefined ? {} : { now: deps.now }) }).catch((error: unknown) => log(`[paseo-bm] the workspace of mission ${mission.code} could not be made: ${errorText(error)}`));
     return mission.missionId;
@@ -695,8 +847,6 @@ export function createMissionTools(deps: MissionToolDeps): ServerTools {
         const open = openOf.get(entry)!;
         return open.length === 0 ? lineOf(entry) : { ...lineOf(entry), openQuestions: open };
       });
-    const autonomy = createMissionAutonomyStore(home).get(mission.missionId);
-    const delegated = MISSION_CLASSES.filter((name) => autonomy.cells[name].mode === "delegate");
     return answered({
       mission: { missionId: mission.missionId, code: mission.code, name: mission.name, state: mission.state, createdAt: mission.createdAt, closedAt: mission.closedAt },
       // Delivery line design §3.4: each repo's placement — folder, branch, target, state.
@@ -725,7 +875,8 @@ export function createMissionTools(deps: MissionToolDeps): ServerTools {
       // ADR-045 decision 1: every step of the live line, started ones too.
       ...(liveLineStepsOf(home, mission.missionId).length === 0 ? {} : { line: liveLineStepsOf(home, mission.missionId) }),
       ownerCards: createMissionDecisionStore(home).list(mission.missionId, UNSETTLED_STATUSES).map(summary),
-      level: { level: autonomy.level, delegated, owner: MISSION_CLASSES.filter((name) => !delegated.includes(name)) },
+      // ADR-053 decision 3: who answers the Workers' questions.
+      answers: createMissionAutonomyStore(home).switchOf(mission.missionId),
       journal: createMissionStore(home).journal(mission.missionId, input.journal ?? MISSION_JOURNAL_SHOWN),
     });
   };
@@ -820,10 +971,8 @@ export function createMissionTools(deps: MissionToolDeps): ServerTools {
       const added = resolveRepos(input.repos.add, listed, home, "input.repos.add");
       reasons.push(...added.reasons);
       const fresh = added.ids.filter((id) => !charter.repos.includes(id));
-      if (fresh.length > 0) {
-        if (createMissionAutonomyStore(home).isDelegated(mission.missionId, "scope-repo")) free.addRepos = fresh;
-        else card.addRepos = fresh;
-      }
+      // ADR-053 decision 3: adding a repository is the owner's card.
+      if (fresh.length > 0) card.addRepos = fresh;
     }
     if (input.repos?.remove !== undefined) {
       // ADR-047: a repo leaves under every id the charter names it by.
@@ -1002,7 +1151,7 @@ export function createMissionTools(deps: MissionToolDeps): ServerTools {
       if (chosen === undefined) return { refusal: `${qn} has no option ${option}; its options are ${decision.options.map((entry) => entry.key).join(", ")}` };
       // Mission runtime design §4.1, §4.5: the one resolver names the decider; no time window. Delivery line design §5.6: no review grant is the Main's.
       const decider = deciderOf(decision, facts);
-      // Delivery line design §7.1: named by the mission's delegation alone, the Main's answer covers no effect.
+      // Delivery line design §7.1: the Main's answer grants nothing, so it covers no effect.
       const held = decider.withoutEffects === true ? heldEffectsOf(chosen) : [];
       if (held.length > 0) return { refusal: `Refused: option ${option} of ${qn} declares ${held.join(", ")}, which only the owner's answer covers here; choose an option without effects or leave it to the owner. ${nothingWasSentence("answered")}` };
       if (decider.decider === "main") return { rule: "answer" };
@@ -1011,7 +1160,8 @@ export function createMissionTools(deps: MissionToolDeps): ServerTools {
         return { rule: "predict" };
       }
       if (decider.rule === "owner-only") return { refusal: ownerOnlyRefusalText(decision.id) };
-      return { refusal: `${qn} is the owner's (${decider.why}): give your recommendation in your reply to the owner` };
+      // The Manager role: recommend on any other question with bm_owner_question `about` it.
+      return { refusal: `${qn} is the owner's (${decider.why}): recommend an option with bm_owner_question, about: { decisionId: "${decision.id}" }` };
     };
 
     const reasons: string[] = [];

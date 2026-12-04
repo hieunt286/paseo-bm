@@ -15,3 +15,23 @@ export function shorten(text: string, max: number): string {
   const line = text.replace(/\s+/g, " ").trim();
   return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`;
 }
+
+/** What marks the place a text was cut (`cutText`; Orchestrator design §5.2, `roles/orchestrator.md`). */
+export const TRUNCATED_MARKER = "...[truncated]";
+
+/** The marker on a line of its own, between the kept start and end. */
+const CUT = `\n${TRUNCATED_MARKER}\n`;
+
+/**
+ * `text` cut to at most `limit` code points (never below the marker's own
+ * length): its start and its end, the marker between them. Shorter text is
+ * returned as it is. Counted in code points, so a cut never splits one.
+ */
+export function cutText(text: string, limit: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= limit) return text;
+  const keep = Math.max(0, limit - Array.from(CUT).length);
+  const head = Math.ceil(keep / 2);
+  const tail = keep - head;
+  return `${chars.slice(0, head).join("")}${CUT}${tail > 0 ? chars.slice(chars.length - tail).join("") : ""}`;
+}

@@ -1,7 +1,9 @@
 /**
- * The four roles the plugin creates, and what it creates them with
- * (Technical Design §6.1, §7.13.2; ADR-012 decision 4; the fourth,
- * `orchestrator`, from orchestrator design §3.1).
+ * The three roles the plugin creates, and what it creates them with
+ * (Technical Design §6.1, §7.13.2; ADR-012 decision 4). The fourth, the
+ * Orchestrator, is retired (ADR-053 decision 1): its `bm-orchestrator` alias
+ * and profile are never created, and a machine that has them keeps them until
+ * the owner removes paseo-bm's settings.
  *
  * Until 0.3.x only the installer wrote these entries, so a user who installed
  * straight from npm got the screens and no roles at all: the Manager
@@ -12,7 +14,7 @@
  *
  * The texts were first written by the retired installer, whose source now
  * lives only at the `v0.4.0` tag (ADR-022 decision 1); this module is their one
- * copy in the repository. The Orchestrator came after the installer retired.
+ * copy in the repository.
  */
 
 import { DashboardError } from "../shared/contracts";
@@ -23,11 +25,11 @@ import { availableProviders, isRoleAlias, nonEmpty } from "./role-choices";
 import { TIMED_OUT, withTimeout } from "./role-mode";
 import { SETUP_ROLE_NAMES, readSetupState, updateSetupState, type SetupRoleName, type SetupState, type SetupStateDeps } from "./setup-state";
 
-/** The four roles, in the order Setup lists them. */
-export const ROLE_NAMES = ["manager", "worker", "reviewer", "orchestrator"] as const;
+/** The three roles, in the order Setup lists them. */
+export const ROLE_NAMES = ["manager", "worker", "reviewer"] as const;
 export type RoleName = (typeof ROLE_NAMES)[number];
 
-/** `bm-manager`, `bm-worker`, `bm-reviewer`, `bm-orchestrator` — the alias and profile id of a role. */
+/** `bm-manager`, `bm-worker`, `bm-reviewer` — the alias and profile id of a role. */
 export const roleId = (role: RoleName): string => `bm-${role}`;
 
 /** Agent names, matching the names used throughout the documentation. */
@@ -35,7 +37,6 @@ export const ROLE_DISPLAY_NAMES: Readonly<Record<RoleName, string>> = {
   manager: "Beads Manager",
   worker: "Beads Worker",
   reviewer: "Beads Reviewer",
-  orchestrator: "Beads Orchestrator",
 };
 
 /** What the profile says about the role in Paseo's own Agents tab. */
@@ -50,20 +51,7 @@ export const ROLE_PROFILE_NOTES: Readonly<Record<RoleName, string>> = {
   reviewer:
     "paseo-bm Reviewer — read-only review of the batch of changes just made. It reports findings " +
     "by severity, does not edit anything, and must never create or stop an agent.",
-  orchestrator:
-    "paseo-bm Orchestrator — one coordinator for every paseo-bm project, opened from the Inbox of Beads Manager. " +
-    "It reads the projects' work and asks you in the Inbox, each option with its next step ready; it tells a Manager what to do itself only " +
-    "where you delegated it or on your word in its chat, and assesses a project's workflow when asked; it edits nothing and never creates or stops an agent.",
 };
-
-/**
- * Whether the role's agents get any of Paseo's agent tools.
- *
- * ADR-006 decision 3: the Manager and the Worker create and message agents, the
- * Reviewer must not, and neither may the Orchestrator (orchestrator design
- * §3.1). What each gets exactly is `rolePaseoToolsPolicy`.
- */
-export const roleGrantsPaseoTools = (role: RoleName): boolean => role === "manager" || role === "worker";
 
 /**
  * The Paseo tools a Manager never gets (autonomy design §A.10, REQ-116): stopping,
@@ -153,10 +141,7 @@ export function roleProfileEntry(role: RoleName, model: string): Record<string, 
  * the plugin has no install hook: `contribute()` has no Paseo handle, so there
  * is no moment at load time when the roles could be created. It is therefore
  * written to do nothing at all — not one patch — on the overwhelmingly common
- * path where the four roles are already there with their Paseo-tools policy.
- * It is also how a machine set up by 0.4.x gets the Orchestrator: of the three
- * roles it has only `paseoTools` changes (autonomy design §A.10) and only the
- * missing fourth is created (orchestrator design §3.1, REQ-077e).
+ * path where the three roles are already there with their Paseo-tools policy.
  */
 export interface EnsureRolesResult {
   /** The role ids created, empty when there was nothing to do. */
@@ -280,7 +265,7 @@ async function independentReviewer(
 }
 
 /**
- * Creates whatever of the four roles is missing, with the installer's
+ * Creates whatever of the three roles is missing, with the installer's
  * defaults, and records that it did.
  *
  * A role counts as missing when EITHER its provider alias or its agent profile
@@ -386,13 +371,10 @@ export async function ensureRoles(paseo: unknown, deps: EnsureRolesDeps = {}): P
   const at = new Date().toISOString();
   // `rolesCreated.roles` keeps to the three roles an older release can parse:
   // 0.4.1 reads the whole file with a three-role enum, and one unknown value
-  // there would make it drop `agentTools` and `cleanedUpAt` with it. The
-  // Orchestrator gets its own field, which an older release ignores
-  // (orchestrator design §3.2, §10).
+  // there would make it drop `agentTools` and `cleanedUpAt` with it.
   const mains = created.filter((role): role is SetupRoleName => (SETUP_ROLE_NAMES as readonly string[]).includes(role));
   const record: Partial<SetupState> = {};
   if (mains.length > 0) record.rolesCreated = { at, roles: mains, baseProvider, model, ...reviewerField };
-  if (created.includes("orchestrator")) record.orchestratorCreatedAt = at;
   try {
     updateSetupState(record, deps);
   } catch (error) {

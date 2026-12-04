@@ -94,12 +94,11 @@ function daemonWith(initial: ManagerAgentSnapshot[] = []) {
   return fakePaseo<ManagerPaseo>({
     agents: initial,
     config: {
-      providers: { "bm-manager": { paseoTools: rolePaseoToolsPolicy("manager") }, "bm-worker": { paseoTools: rolePaseoToolsPolicy("worker") }, "bm-reviewer": { paseoTools: rolePaseoToolsPolicy("reviewer") }, "bm-orchestrator": { paseoTools: rolePaseoToolsPolicy("orchestrator") } },
+      providers: { "bm-manager": { paseoTools: rolePaseoToolsPolicy("manager") }, "bm-worker": { paseoTools: rolePaseoToolsPolicy("worker") }, "bm-reviewer": { paseoTools: rolePaseoToolsPolicy("reviewer") } },
       agentProfiles: [
         { id: "bm-manager", provider: "bm-manager", model: "m" },
         { id: "bm-worker", provider: "bm-worker", model: "m" },
         { id: "bm-reviewer", provider: "bm-reviewer", model: "m" },
-        { id: "bm-orchestrator", provider: "bm-orchestrator", model: "m" },
       ],
     },
     omit: ["providers"],
@@ -230,18 +229,18 @@ describe("client entry registrations", () => {
     expect(fake.sidebarItems).toEqual([
       { id: LAUNCHER_SURFACE_ID, title: "Beads Manager", icon: "Bot", surface: LAUNCHER_SURFACE_ID },
     ]);
-    // Four: "Open Beads Manager" (WP-113), "Open Beads project" (the
-    // workspace's project page in Projects), "Open Beads Inbox" (autonomy design §A.12)
+    // Four: "Open Beads Manager" (WP-113), "Open Beads mission" (the page of the
+    // workspace's mission, ADR-053 decision 8), "Open Beads Inbox" (autonomy design §A.12)
     // and "New mission" (missions design §3.3).
     expect(fake.commandItems).toHaveLength(4);
     expect(fake.commandItems.map((item) => item.id)).toEqual([
       "open-beads-manager",
-      "open-beads-project",
+      "open-beads-mission",
       "open-beads-inbox",
       "new-beads-mission",
     ]);
     expect(fake.commandItems[3]).toMatchObject({ title: "New mission", icon: "Target", context: "global" });
-    expect(fake.commandItems[1]).toMatchObject({ title: "Open Beads project", context: "workspace" });
+    expect(fake.commandItems[1]).toMatchObject({ title: "Open Beads mission", context: "workspace" });
     expect(fake.commandItems[2]).toMatchObject({ title: "Open Beads Inbox", icon: "Inbox", context: "global" });
     expect(fake.settingsScreens.map((screen) => screen.id)).toEqual(["paseo-bm-settings"]);
     expect(fake.commandItems[0]).toMatchObject({
@@ -258,7 +257,7 @@ describe("client entry registrations", () => {
         `surface:${LAUNCHER_SURFACE_ID}`,
         `sidebar:${LAUNCHER_SURFACE_ID}`,
         "command:open-beads-manager",
-        "command:open-beads-project",
+        "command:open-beads-mission",
         "command:open-beads-inbox",
         "command:new-beads-mission",
         "slash:bm-worker-new",
@@ -484,12 +483,11 @@ describe("pending and error states", () => {
     // Pressing again after an error is allowed.
     sdk.paseo.config.get = async () => ({
       config: {
-        providers: { "bm-manager": { paseoTools: rolePaseoToolsPolicy("manager") }, "bm-worker": { paseoTools: rolePaseoToolsPolicy("worker") }, "bm-reviewer": { paseoTools: rolePaseoToolsPolicy("reviewer") }, "bm-orchestrator": { paseoTools: rolePaseoToolsPolicy("orchestrator") } },
+        providers: { "bm-manager": { paseoTools: rolePaseoToolsPolicy("manager") }, "bm-worker": { paseoTools: rolePaseoToolsPolicy("worker") }, "bm-reviewer": { paseoTools: rolePaseoToolsPolicy("reviewer") } },
         agentProfiles: [
           { id: "bm-manager", provider: "bm-manager" },
           { id: "bm-worker", provider: "bm-worker" },
           { id: "bm-reviewer", provider: "bm-reviewer" },
-          { id: "bm-orchestrator", provider: "bm-orchestrator" },
         ],
       },
     });
@@ -717,7 +715,7 @@ describe("launcher: what the machine still needs (0.4.0, design §7.3)", () => {
     const { describeLauncherState } = await import("../plugin/client/launch-manager");
     const modeNotice = "This Manager stays in the mode you chose.";
     const toolsNotice = "This Manager has no Paseo tools.";
-    const setupNotice = "paseo-bm created its roles with defaults (codex · gpt-5.6-sol). Change them in Settings → Agents.";
+    const setupNotice = "paseo-bm created its roles with defaults (codex · gpt-5.6-sol). Change them in Settings → More → Agents.";
 
     const notices = describeLauncherState({
       status: "opened",
@@ -738,7 +736,7 @@ describe("launcher: what the machine still needs (0.4.0, design §7.3)", () => {
     const { describeLauncherState } = await import("../plugin/client/launch-manager");
     const setupNotice =
       "paseo-bm created its roles with defaults (codex · gpt-5.6-sol; the Reviewer on claude · claude-opus-5, another model family). " +
-      "Change them in Settings → Agents.";
+      "Change them in Settings → More → Agents.";
 
     const notices = describeLauncherState({ status: "opened", workspaceId: "ws", agentId: "m", created: true, otherManagerIds: [], modeNotice: null, setupNotice });
 

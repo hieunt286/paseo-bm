@@ -16,9 +16,15 @@
  * | `verdict` | a `BM-REVIEW` |
  * | (the same) | a `BM-DELIVERY report` or `review` of the outbox (design §16.7): the card of the block after its marker line, `received` |
  * | `brief` | another agent's message that names a request (a request brief, a review request) |
- * | `action` | a delivered `BM-COMMAND` (v2, v1 still read) |
  * | (each in order) | a `BM-UPDATES` message (mission runtime design §6.2): the cards of each item's block |
- * | `notice` | every other plugin notice (a `BM-DELIVERY message`, `no-verdict` or peer delivery included), and a Manager's copy of a Worker command: one compact line |
+ * | `text` | an item of a `BM-UPDATES` message that no card draws (an old `BM-COMMAND`): its words as plain text |
+ * | `notice` | every other plugin notice (a `BM-DELIVERY message`, `no-verdict` or peer delivery included): one compact line |
+ *
+ * The retired Orchestrator's blocks (ADR-053 decision 1) — a `BM-COMMAND` and
+ * a batched `BM-EVENTS` message — may still be in old chats. They get no card:
+ * `toChatCards` leaves such a message to Paseo, which shows it as plain text,
+ * and draws such an item of a `BM-UPDATES` batch as a `text` card, so its
+ * words stay beside the other items' cards.
  *
  * There is no other question UI: no reply box, no answered chip, no "Mark as
  * answered", no "Use recommendations", no question rows. One question has one
@@ -31,13 +37,10 @@
  *
  * - `chat-card-parse.ts` (this file): the card schema, and the cards of a chat
  *   item and of the plugin's own messages;
- * - `chat-card-events.ts`: the Orchestrator's batched events;
  * - `chat-card-parties.ts`: who sent a card, who gets it;
  * - `chat-card-frame.ts`: the frame every card is drawn in, its time, and a
  *   notice's compact line;
  * - `chat-card-decision.ts`: the decision card, live from the decision store;
- * - `chat-card-precedent.ts`: Save as precedent, and the precedent a card
- *   suggests;
  * - `chat-card-markdown.ts`: the message in Details.
  *
  * Pure: no React, no React Native, no `server/` import.
@@ -50,7 +53,6 @@ import { BM_FALLBACK_MARKER, FALLBACK_CLASS_LABELS, parseFallbackNotice } from "
 import {
   ANSWER_NOTICE_MARKER,
   DELIVERY_NOTICE_MARKER,
-  EVENTS_NOTICE_MARKER,
   HANDOFF_NOTICE_MARKER,
   REPLACED_NOTICE_MARKER,
   STATE_NOTICE_MARKER,
@@ -60,26 +62,16 @@ import {
   updatesItemsOf,
   type PEER_DELIVERY_KINDS,
 } from "../shared/notices";
-import {
-  COMMAND_FROM,
-  COMMAND_INTENTS,
-  COMMAND_TO,
-  READ_COMMAND_VIA,
-  isReadCommandAuthority,
-  parseCommandBlock,
-  type CommandBlock,
-} from "../shared/orchestrator-command";
-import { ASKER_ROLES, DECISION_ID_PATTERN, effectSchema, questionDecisionId } from "../shared/decisions";
+import { ASKER_ROLES, DECISION_ID_PATTERN, questionDecisionId } from "../shared/decisions";
 import { reportPhaseSchema } from "../shared/contracts";
 import { originOf } from "../shared/message-origin";
-import { eventsNoticeOf } from "./chat-card-events";
 import type { Tone } from "./tone";
 import { shorten } from "../shared/text";
 
 export const CHAT_CARD_KIND = "bm-message";
 export const CHAT_CARD_VERSION = 2;
 
-export const CARD_TYPES = ["decision", "progress", "finished", "verdict", "brief", "action", "notice"] as const;
+export const CARD_TYPES = ["decision", "progress", "finished", "verdict", "brief", "notice", "text"] as const;
 export type CardType = (typeof CARD_TYPES)[number];
 
 /** Most body lines a card shows (experience concept §5.1). */
@@ -122,27 +114,9 @@ export const decisionSeedSchema = z.object({
 });
 export type DecisionSeed = z.infer<typeof decisionSeedSchema>;
 
-/** A `BM-COMMAND` block as its action card keeps it (`parseCommandBlock`'s result). */
-export const commandCardSchema = z.object({
-  version: z.union([z.literal(1), z.literal(2)]),
-  from: z.enum(COMMAND_FROM),
-  via: z.enum(READ_COMMAND_VIA),
-  to: z.enum(COMMAND_TO),
-  copy: z.boolean(),
-  requestId: z.string().nullable(),
-  re: z.string(),
-  intent: z.enum(COMMAND_INTENTS).nullable(),
-  effects: z.array(effectSchema),
-  authority: z.custom<CommandBlock["authority"]>((value) => value === null || isReadCommandAuthority(value)),
-  approved: z.array(effectSchema),
-  limits: z.array(z.string()),
-  body: z.string(),
-  why: z.string().nullable(),
-});
-
 /** What a notice's compact line says. */
 export const noticeFactsSchema = z.object({
-  /** The notice's marker (`BM-FORMAT`, `BM-EVENTS`, …; `STOP` for the Reviewer's stop notice; `BM-COMMAND` for a copy). */
+  /** The notice's marker (`BM-FORMAT`, `BM-DELIVERY`, …; `STOP` for the Reviewer's stop notice). */
   marker: z.string(),
   /** What happened, in plain words. */
   what: z.string(),
@@ -165,7 +139,6 @@ export const chatCardSchema = z.object({
   report: reportFactsSchema.nullable(),
   review: reviewFactsSchema.nullable(),
   decision: decisionSeedSchema.nullable(),
-  command: commandCardSchema.nullable(),
   notice: noticeFactsSchema.nullable(),
 });
 
@@ -217,7 +190,19 @@ function firstLineOf(text: string): string {
 
 /** What every card starts from: no block facts. */
 function base(type: CardType, direction: ChatCard["direction"], text: string, requestId: string | null): ChatCard {
-  return { type, direction, requestId, gist: "", text, formatIssues: [], report: null, review: null, decision: null, command: null, notice: null };
+  return { type, direction, requestId, gist: "", text, formatIssues: [], report: null, review: null, decision: null, notice: null };
+}
+
+/**
+ * The first words of the retired Orchestrator's blocks (ADR-053 decision 1):
+ * a command it or the owner sent through it, and its batched events. Old
+ * chats still hold them; they get no card, so Paseo shows them as plain text.
+ */
+const RETIRED_BLOCK_MARKERS: readonly string[] = ["BM-COMMAND", "BM-EVENTS"];
+
+/** True for a message that is one of the retired Orchestrator's blocks. */
+export function isRetiredBlock(text: string): boolean {
+  return RETIRED_BLOCK_MARKERS.some((marker) => text.startsWith(marker));
 }
 
 /**
@@ -231,13 +216,16 @@ export function toChatCards(item: ChatItem, phase: "streaming" | "complete"): Ch
   const text = item.text;
   let direction: ChatCard["direction"];
   if (item.type === "user_message") {
+    // ADR-053 decision 1: an old Orchestrator block stays plain text, whoever it reads as from.
+    if (isRetiredBlock(text)) return undefined;
     // Who sent it (design §16.2). The plugin's own notice: Paseo stores a
     // `clientMessageId` on it like on the user's words, so it is told apart by
     // its first line, as the plugin writes it, before that test.
     const origin = originOf({ text, clientMessageId: item.clientMessageId });
     if (origin === "plugin-notice") {
-      // The Main's channel (mission runtime design §6.2): each item is drawn as the card it would be alone, in order.
-      const items = updatesItemsOf(text)?.flatMap((item) => noticeCardsOf(item) ?? []) ?? [];
+      // The Main's channel (mission runtime design §6.2): each item is drawn as the card it would be alone, in order;
+      // an item no card draws (an old Orchestrator BM-COMMAND, ADR-053 decision 1) keeps its words as plain text.
+      const items = updatesItemsOf(text)?.flatMap((item) => noticeCardsOf(item) ?? [plainTextCardOf(item)]) ?? [];
       return items.length > 0 ? items : noticeCardsOf(text);
     }
     // A plugin-created agent's first prompt is a request brief: draw it with
@@ -254,6 +242,15 @@ export function toChatCards(item: ChatItem, phase: "streaming" | "complete"): Ch
     return undefined;
   }
   return blockCardsOf(text, direction, false);
+}
+
+/**
+ * An item of a `BM-UPDATES` batch that no card draws — an old Orchestrator
+ * `BM-COMMAND` (ADR-053 decision 1) among them — as a `text` card: its words,
+ * drawn as plain text, as Paseo shows such a message alone.
+ */
+function plainTextCardOf(text: string): ChatCard {
+  return { ...base("text", "received", text, BARE_REQUEST_ID.exec(text)?.[0] ?? null), gist: gistOf(text) };
 }
 
 /** The cards of one plugin notice: an outbox report or review (design §16.7) is the cards of the block after its marker line. */
@@ -348,31 +345,24 @@ function blockCardsOf(text: string, direction: ChatCard["direction"], blocksOnly
 }
 
 /** A paseo-bm role a card can name; which agent it is, is `chat-card-parties.ts`'s to decide. */
-export type ChatRole = "manager" | "worker" | "reviewer" | "orchestrator";
+export type ChatRole = "manager" | "worker" | "reviewer";
 
 /** A role as a card names it. */
-export const ROLE_NAME: Readonly<Record<ChatRole, string>> = { manager: "Manager", worker: "Worker", reviewer: "Reviewer", orchestrator: "Orchestrator" };
+export const ROLE_NAME: Readonly<Record<ChatRole, string>> = { manager: "Manager", worker: "Worker", reviewer: "Reviewer" };
 
 // ---------------------------------------------------------------------------
 // The plugin's own messages.
 // ---------------------------------------------------------------------------
 
 /**
- * The card of a message the plugin wrote, or undefined for anything else: a
- * command is an action card (a Manager's copy a notice line), the owner's
- * answer to a decision and a fallback incident are that decision's card, and
- * every other notice is one compact line. A block that does not parse is
- * still the plugin's: it becomes a notice line, never the user's words.
+ * The card of a message the plugin wrote, or undefined for anything else: the
+ * owner's answer to a decision and a fallback incident are that decision's
+ * card, and every other notice is one compact line. A block that does not
+ * parse is still the plugin's: it becomes a notice line, never the user's
+ * words. A retired Orchestrator block (ADR-053 decision 1) has no card.
  */
 function pluginCardOf(text: string): ChatCard | undefined {
-  const command = parseCommandBlock(text);
-  if (command !== null) {
-    if (command.copy) {
-      const to = command.to === "manager" ? "the Manager" : "the Worker";
-      return noticeCard(text, command.requestId, { marker: "BM-COMMAND", what: `Copy of a command to ${to}: ${command.re}`, tone: "muted", project: null }, "");
-    }
-    return { ...base("action", "received", text, command.requestId), gist: command.re, command };
-  }
+  if (isRetiredBlock(text)) return undefined;
   const marker = noticeMarkerOf(text);
   if (marker === null) return undefined;
   if (marker === DELIVERY_NOTICE_MARKER) {
@@ -483,7 +473,8 @@ function answerNoticeDecisionOf(text: string): ChatCard | null {
   if (!DECISION_ID_PATTERN.test(id)) return null;
   const requestText = LINE_OF("requestId").exec(text)?.[1]?.trim() ?? "none";
   const question = LINE_OF("question").exec(text)?.[1]?.trim() ?? "";
-  const kind = id.startsWith("q:") ? "worker" : id.startsWith("o:") ? "orchestrator" : "plugin";
+  // A retired Orchestrator's decision (`o:`) is drawn read-only from the store, like the plugin's own.
+  const kind = id.startsWith("q:") ? "worker" : "plugin";
   return {
     ...base("decision", "received", text, requestText === "none" || requestText === "" ? null : requestText),
     gist: question,
@@ -534,7 +525,6 @@ const NOTICE_WORDS: Readonly<Record<string, string>> = {
   [REPLACED_NOTICE_MARKER]: "Handed over to another Worker",
   "BM-STOP": "Asked to stop",
   STOP: "Asked to stop",
-  "BM-COMMAND": "A command",
   [UPDATES_NOTICE_MARKER]: "Updates from paseo-bm",
 };
 
@@ -549,7 +539,6 @@ const NOTICE_TONES: Readonly<Record<string, Tone>> = {
 /** A plugin notice as one compact line. */
 function noticeCardOf(text: string, marker: string): ChatCard {
   const [head = "", ...rest] = text.split("\n");
-  if (marker === EVENTS_NOTICE_MARKER) return noticeCard(text, null, { marker, ...eventsNoticeOf(text), project: null }, "");
   const requestId = BARE_REQUEST_ID.exec(head)?.[0] ?? null;
   // The first line is the marker and the request; the gist is what follows.
   const gist = gistOf(marker === "STOP" ? text : [head.slice(marker.length).replace(/\brequestId:\s*\S+/, ""), ...rest].join("\n"));

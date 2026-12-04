@@ -1,15 +1,14 @@
 /**
  * The plugin's own homes are not projects (missions design §3.1; REQ-185 b):
  * the Missions home (`missions-home.ts`) and the Orchestrator home
- * (`orchestrator-agent.ts`) are workspaces Paseo lists, and every project view
+ * (`orchestratorHomeOf`, `data-home.ts`) are workspaces Paseo lists, and every project view
  * leaves them out through `isPluginHome`. `listedWorkspaces` stays raw: the
  * creation hook's `workspaceOfFolder` needs the Missions home to bind a Main
  * created there.
  */
 import { isAbsolute, join, resolve } from "node:path";
-import { TRACES_DIR_NAME } from "./data-home";
+import { TRACES_DIR_NAME, orchestratorHomeOf } from "./data-home";
 import { isMissionsHome } from "./missions-home";
-import { orchestratorHomeOf } from "./orchestrator-agent";
 import { directoryIn, type ListedWorkspace } from "./paseo-directory";
 import { dataHome } from "./rpc-kit";
 import { readWorkspaceMeta } from "./trace-store";

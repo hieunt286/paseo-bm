@@ -79,7 +79,8 @@ describe("roleOfAgent (design §16.3: the provider decides, the label is display
 
   it("takes the role from the provider; labelled is true iff the bm.role label names that role", () => {
     expect(roleOfAgent({ labels: { "bm.role": "reviewer" }, provider: "bm-reviewer" })).toEqual({ role: "reviewer", labelled: true });
-    expect(roleOfAgent({ labels: { "bm.role": "orchestrator" }, provider: "bm-orchestrator" })).toEqual({ role: "orchestrator", labelled: true });
+    // The Orchestrator is retired (ADR-053 decision 1): its old agents run no role.
+    expect(roleOfAgent({ labels: { "bm.role": "orchestrator" }, provider: "bm-orchestrator" })).toBeNull();
     expect(roleOfAgent({ labels: { "bm.role": "worker" }, provider: "bm-worker-fallback-2/qwen" })).toEqual({ role: "worker", labelled: true });
     expect(roleOfAgent({ labels: {}, provider: "bm-manager" })).toEqual({ role: "manager", labelled: false });
     expect(roleOfAgent({ provider: "bm-reviewer/gpt-5.6-sol" })).toEqual({ role: "reviewer", labelled: false });
@@ -146,12 +147,12 @@ describe("fallback aliases (delta 20260921 §4.4.1, REQ-065 f)", () => {
     }
   });
 
-  it("leave the main aliases as they were, the Orchestrator's included", () => {
+  it("leave the main aliases as they were; the retired Orchestrator's alias runs no role (ADR-053 decision 1)", () => {
     expect(roleOfProvider("bm-manager")).toBe("manager");
     expect(roleOfProvider("bm-worker/claude-opus-5")).toBe("worker");
     expect(roleOfProvider("bm-reviewer/gpt-5.6-sol")).toBe("reviewer");
-    expect(roleOfProvider("bm-orchestrator/claude-opus-5")).toBe("orchestrator");
-    // The Orchestrator has no fallback chain (orchestrator design §3.1).
+    expect(roleOfProvider("bm-orchestrator")).toBeNull();
+    expect(roleOfProvider("bm-orchestrator/claude-opus-5")).toBeNull();
     expect(roleOfProvider("bm-orchestrator-fallback-1")).toBeNull();
     expect(roleOfProvider("claude")).toBeNull();
     expect(roleOfProvider(undefined)).toBeNull();
@@ -216,7 +217,7 @@ describe("bmAgentsOf", () => {
     expect(onePage.entries).toHaveLength(200);
   });
 
-  it("lists the Orchestrator's assessment agent only when asked, so no trace rebuild or chat peer meets it (orchestrator design §3.2)", async () => {
+  it("never lists a retired Orchestrator's agent, so no trace rebuild or chat peer meets it (ADR-053 decision 1)", async () => {
     const orchestrators: Agent[] = [
       { id: "o1", workspaceId: WORKSPACE, provider: "bm-orchestrator", status: "running", labels: { "bm.role": "orchestrator" } },
       { id: "o2", workspaceId: WORKSPACE, provider: "bm-orchestrator/claude-opus-5", status: "idle", labels: {} },
@@ -224,13 +225,6 @@ describe("bmAgentsOf", () => {
     const paseo = directory([...refactorDependency(), ...orchestrators]);
     expect((await bmAgentsOf(paseo)).map((entry) => entry.facts.id)).toEqual([MANAGER_ID, WORKER_ID]);
     expect([...(await agentFactsOf(paseo, WORKSPACE)).keys()]).toEqual([MANAGER_ID, WORKER_ID]);
-    const all = await bmAgentsOf(paseo, { includeOrchestrator: true });
-    expect(all.map((entry) => [entry.facts.id, entry.facts.role, entry.facts.labelled, entry.workspaceId])).toEqual([
-      [MANAGER_ID, "manager", false, WORKSPACE],
-      [WORKER_ID, "worker", true, WORKSPACE],
-      ["o1", "orchestrator", true, WORKSPACE],
-      ["o2", "orchestrator", false, WORKSPACE],
-    ]);
   });
 
   it("is empty when the directory cannot be read", async () => {

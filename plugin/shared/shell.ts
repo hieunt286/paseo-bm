@@ -2,7 +2,7 @@
  * Reading the shell commands agents ran. One place, because two modules asked
  * the same question ("did this `br` command act on beads?") with two different
  * rules and could disagree about the same line. `shared/`, so the metrics
- * (`eval-metrics.ts`) read a line as the server's bead readers do (code review
+ * (`scripts/eval/eval-metrics.ts`) read a line as the server's bead readers do (code review
  * 2026-09-30 §3.5): no Node and no React Native imports.
  *
  * All three rules below were found on real agent output (WP-214 acceptance).
@@ -86,19 +86,6 @@ export function normalisedCommand(command: string): string {
 }
 
 /**
- * How a shell call failed, for the Worker watch's `failing`: its non-zero exit
- * code, "failed" when the entry only says so, or null when it did not fail.
- * Paseo's timeline for a Claude Worker carries no `exitCode` — a failed call is
- * `status: "failed"` with no output (coordination run 2026-09-29, F1) — so the
- * status counts as well as a non-zero numeric exit code. Pure.
- */
-export function shellFailureOf(status: string | null, exitCode: unknown): number | "failed" | null {
-  if (typeof exitCode === "number" && exitCode !== 0) return exitCode;
-  if (status === "failed" || status === "error") return "failed";
-  return null;
-}
-
-/**
  * True when a shell call ended well (autonomy design §C.6, corrected from the
  * shapes captured at §C.1): an exit code, when the entry has one, decides — 0
  * is success whatever the status, and anything else is not, since OpenCode
@@ -119,14 +106,16 @@ export function shellSucceeded(status: string | null | undefined, exitCode: numb
  * new line: it ends as its last part does (`npm test | tail -5` succeeds when
  * `tail` does), so its status proves nothing about the others (autonomy design
  * §C.6, change-008 C5). Joins inside quotes are not joins, as in
- * `commandSegments`; a `\`-continued line is one line; `2>&1` and `&>` are
- * redirections, not joins. Null too for an empty segment. Pure.
+ * `commandSegments`; a `\`-continued line is one line; a redirection is not a
+ * join (`2>&1`, `>&2`, `<&3`, `&>`, `&>>`, `>|`): the command keeps its own
+ * exit status (ADR-052 decision 3). Null too for an empty segment. Pure.
  */
 export function andChainOf(line: string): string[] | null {
   const joined = line.replace(/\\\r?\n/g, "  ");
   // Quoted arguments blanked to as many spaces, so positions still index `joined`.
   const bare = joined.replace(/'[^']*'|"[^"]*"/g, (quoted) => " ".repeat(quoted.length));
-  if (/[;\r\n|]/.test(bare) || /(?<![&<>])&(?![&>])/.test(bare)) return null;
+  // `>|` writes a file (noclobber aside); any other `|` is a pipe or `||`.
+  if (/[;\r\n]/.test(bare) || /(?<!>)\|/.test(bare) || /(?<![&<>])&(?![&>])/.test(bare)) return null;
   const segments: string[] = [];
   let start = 0;
   for (let at = bare.indexOf("&&"); at !== -1; at = bare.indexOf("&&", start)) {
@@ -135,6 +124,94 @@ export function andChainOf(line: string): string[] | null {
   }
   segments.push(joined.slice(start).trim());
   return segments.some((segment) => segment === "") ? null : segments;
+}
+
+/**
+ * The words of one command as a report's named check is compared with a run
+ * (`evidence.ts`, ADR-052 decision 3): split at white space outside quotes,
+ * a quoted part kept as written with its runs of white space made one space
+ * (as `normalisedCommand` does), and each redirection left out with its
+ * target — `> f`, `>> f`, `>| f`, `< f`, `<> f`, `n> f`, `&> f`, `&>> f`,
+ * `>& f`, a duplication (`2>&1`, `>&2`, `<&3`, `>&-`) and a here-document's or
+ * here-string's word — since none changes what the command runs or its exit
+ * status. For one segment of `andChainOf`: separators are not read. Pure.
+ */
+export function comparedWordsOf(command: string): string[] {
+  const words: string[] = [];
+  let word = "";
+  /** A word is being read: quotes may make an empty one. */
+  let started = false;
+  /** The word read so far is digits only and unquoted: before `>` or `<` it is a descriptor. */
+  let digitsOnly = true;
+  /** The next word is a redirection's target. */
+  let target = false;
+  const flush = () => {
+    if (started) {
+      if (target) target = false;
+      else words.push(word);
+    }
+    word = "";
+    started = false;
+    digitsOnly = true;
+  };
+  const add = (text: string, plain: boolean) => {
+    word += text;
+    started = true;
+    if (!plain || !/^\d+$/.test(text)) digitsOnly = false;
+  };
+  let index = 0;
+  while (index < command.length) {
+    const char = command[index]!;
+    if (char === "'" || char === '"') {
+      let at = index + 1;
+      while (at < command.length && command[at] !== char) at += char === '"' && command[at] === "\\" ? 2 : 1;
+      add(command.slice(index, at + 1).replace(/\s+/g, " "), false);
+      index = at + 1;
+      continue;
+    }
+    if (char === "\\") {
+      add(command.slice(index, index + 2), false);
+      index += 2;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      flush();
+      index += 1;
+      continue;
+    }
+    if (char === ">" || char === "<" || (char === "&" && command[index + 1] === ">")) {
+      // `2>`: the digits name a descriptor, not a word; `a>f`: `a` is a word.
+      if (started && digitsOnly) {
+        word = "";
+        started = false;
+        digitsOnly = true;
+      } else flush();
+      let at = index;
+      if (char === "&") at += 2; // `&>`
+      else if (char === ">") at += command[index + 1] === ">" || command[index + 1] === "|" ? 2 : 1; // `>`, `>>`, `>|`
+      else if (command.startsWith("<<<", index)) at += 3;
+      else if (command.startsWith("<<-", index)) at += 3;
+      else at += command[index + 1] === "<" || command[index + 1] === ">" ? 2 : 1; // `<`, `<<`, `<>`
+      if (char === "&" && command[at] === ">") at += 1; // `&>>`
+      let duplication = false;
+      if (char !== "&" && command[at] === "&") {
+        // `>&2`, `<&3`, `>&-`: a descriptor, no word; `>&f` writes `f`.
+        at += 1;
+        const digits = /^[\d-]+/.exec(command.slice(at));
+        if (digits !== null) {
+          at += digits[0].length;
+          duplication = true;
+        }
+      }
+      target = !duplication;
+      index = at;
+      continue;
+    }
+    add(char, true);
+    index += 1;
+  }
+  flush();
+  return words;
 }
 
 // ---------------------------------------------------------------------------

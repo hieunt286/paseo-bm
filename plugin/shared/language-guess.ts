@@ -3,7 +3,7 @@
  * English, or `unknown` (Orchestrator design §4.2, "Language guess").
  *
  * The replay compares the user's message with the Manager's reply
- * (`eval-metrics.ts` `supplementary.process.languageMismatch`, once a runtime
+ * (`scripts/eval/eval-metrics.ts` `supplementary.process.languageMismatch`, once a runtime
  * rule), and a false alarm must be rare, so anything unclear is `unknown`:
  * other languages, text that is too short, code only.
  *

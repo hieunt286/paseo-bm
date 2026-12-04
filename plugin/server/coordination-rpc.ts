@@ -5,16 +5,13 @@
  * review 2026-09-30 §3.2).
  *
  * These settings are the owner's: the RPCs are called by Settings, and no
- * agent tool sets them. The Orchestrator can only propose a change, as a
- * decision whose option carries it (§G.4); that change is applied through
- * `set` on the owner's answer, never by the agent.
+ * agent tool sets them. They show and set the owner's three switches only
+ * (ADR-053 decision 8); every other figure is a constant.
  *
  * `coordination.set` checks the change before the data folder is looked at;
  * then no usable data folder → `E_DATA_HOME_UNAVAILABLE`, and a newer or
  * unwritable store → `E_COORDINATION_WRITE_FAILED`. Every refusal writes
- * nothing. The owner turning compaction or handoff on ends its
- * `coordination-off` alert (the A-12 guard's, `coordination-guard.ts`): Settings
- * and an applied prepared change both come through here.
+ * nothing.
  */
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
@@ -23,28 +20,27 @@ import {
   type CoordinationSetOutput,
   type CoordinationSettingsOutput,
 } from "../shared/contracts";
-import { alertKeyOf } from "../shared/alerts";
-import { DEFAULT_COORDINATION_SETTINGS, liveCoordinationChangeSchema, type CoordinationSettings } from "../shared/coordination";
-import { createAlertStore } from "./alert-store";
+import { DEFAULT_COORDINATION_SETTINGS, liveCoordinationChangeSchema, ownerCoordinationOf, type CoordinationSettings } from "../shared/coordination";
 import { createCoordinationStore, invalidCoordinationChange } from "./coordination-store";
-import { coded, errorText, logOf, readOr, requireDataHome, type RpcHomeDeps, type RpcLogDeps } from "./rpc-kit";
+import { coded, readOr, requireDataHome, type RpcHomeDeps, type RpcLogDeps } from "./rpc-kit";
 
 /** Where the data folder is found, where an unreadable store is reported (`console.warn` by default), and the clock. */
 export type CoordinationRpcDeps = RpcHomeDeps & RpcLogDeps & { now?: () => Date };
 
 /**
- * The settings in effect, for the plugin's own readers (the governor's
- * window of the event bus, the review settings). No usable data folder, or a store that
- * cannot be read, reads as the defaults: the unreadable store costs one log
- * line. Never throws.
+ * The settings in effect, for the plugin's own readers (the review cap,
+ * rollover, a Main's compaction): the constants and the owner's switches
+ * (ADR-053 decision 8). No usable data folder, or a store that cannot be
+ * read, reads as the defaults: the unreadable store costs one log line.
+ * Never throws.
  */
 export function readCoordinationSettings(deps: CoordinationRpcDeps = {}): CoordinationSettings {
   return readOr(deps, "the coordination settings", DEFAULT_COORDINATION_SETTINGS, (home) => createCoordinationStore(home).read());
 }
 
-/** `coordination.settings`: reads only. */
+/** `coordination.settings`: reads only; the owner's switches and their defaults (ADR-053 decision 8). */
 export function handleCoordinationSettings(deps: CoordinationRpcDeps = {}): CoordinationSettingsOutput {
-  return { settings: readCoordinationSettings(deps), defaults: DEFAULT_COORDINATION_SETTINGS };
+  return { settings: ownerCoordinationOf(readCoordinationSettings(deps)), defaults: ownerCoordinationOf(DEFAULT_COORDINATION_SETTINGS) };
 }
 
 /**
@@ -52,21 +48,12 @@ export function handleCoordinationSettings(deps: CoordinationRpcDeps = {}): Coor
  * at, so a refusal never depends on the machine; every refusal writes nothing.
  */
 export function handleCoordinationSet(input: unknown, deps: CoordinationRpcDeps = {}): CoordinationSetOutput {
-  // A retired key (delivery line design §5.6) is refused here, as any unknown one: E_COORDINATION_INVALID.
+  // A key that became a constant (ADR-053 decision 8) or a retired one is refused here, as any unknown one: E_COORDINATION_INVALID.
   const change = liveCoordinationChangeSchema.safeParse(input);
   if (!change.success) throw invalidCoordinationChange(input);
   const home = requireDataHome(deps, "save");
-  const store = createCoordinationStore(home, deps.now === undefined ? {} : { now: deps.now });
-  const output = coded("E_COORDINATION_WRITE_FAILED", "save the coordination settings", () => ({ settings: store.set(input) }));
-  if ((change.data.key === "compact.enabled" || change.data.key === "handoff.enabled") && change.data.value) {
-    const mechanism = change.data.key === "compact.enabled" ? "compact" : "handoff";
-    try {
-      createAlertStore(home, deps.now === undefined ? {} : { now: deps.now }).clear(alertKeyOf("coordination-off", null, mechanism));
-    } catch (error) {
-      logOf(deps)(`[paseo-bm] turned ${mechanism} on but could not end its Inbox alert: ${errorText(error)}`);
-    }
-  }
-  return output;
+  const store = createCoordinationStore(home);
+  return coded("E_COORDINATION_WRITE_FAILED", "save the coordination settings", () => ({ settings: ownerCoordinationOf(store.set(input)) }));
 }
 
 export function registerCoordinationRpcs(server: PluginServerContext, deps: CoordinationRpcDeps = {}): void {

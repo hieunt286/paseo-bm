@@ -3,12 +3,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createAutonomyStore, currentPolicy } from "../plugin/server/autonomy-store";
-import { modeOf } from "../plugin/shared/autonomy";
 import { clearJsonFileCache } from "../plugin/server/data-files";
 import { MISSIONS_DIR_NAME, MISSION_INDEX_FILE_NAME, createMissionStore, type Mission, type Placement } from "../plugin/server/mission-store";
 import type { ListedWorkspace } from "../plugin/server/paseo-directory";
-import { effectivePolicy, placementEntryOf, repoKeyOf } from "../plugin/server/placements";
+import { placementEntryOf, repoKeyOf } from "../plugin/server/placements";
 import { missionRepoOf } from "../plugin/server/create-worker";
 import { recordedOriginOf, staleReposOf, withLiveRoots } from "../plugin/server/repo-aliases";
 
@@ -88,24 +86,12 @@ describe("withLiveRoots", () => {
     expect(createMissionStore(home).journal(found.missionId).map((entry) => entry.text).join("\n")).toContain("the same folder, project and mission branch");
   });
 
-  it("makes the new id read as the repo key, so the owner's policy follows, without calling it a placement", async () => {
+  it("makes the new id read as the repo key, without calling it a placement", async () => {
     const directory = repoAt(join(folder, "backend"), [BRANCH]);
     await withLiveRoots(home, mission([placement(directory)]), [root(NEW, directory), laneEntry], deps());
     expect(repoKeyOf(home, NEW)).toBe(OLD);
     expect(placementEntryOf(home, NEW)).toBeNull();
     expect(placementEntryOf(home, LANE)).toMatchObject({ repo: OLD });
-    createAutonomyStore(home).set({ workspaceId: OLD, class: "dependency", mode: "delegate", confirmed: true }, "2026-10-08T06:00:00.000Z");
-    expect(modeOf(effectivePolicy(home), NEW, "dependency")).toBe("delegate");
-    expect(modeOf(currentPolicy(home), NEW, "dependency")).toBe("owner");
-  });
-
-  it("reads an alias exactly as its repo: a grant the new id held of its own never survives", async () => {
-    const directory = repoAt(join(folder, "backend"), [BRANCH]);
-    createAutonomyStore(home).set({ workspaceId: NEW, class: "dependency", mode: "delegate", confirmed: true }, "2026-10-08T06:00:00.000Z");
-    await withLiveRoots(home, mission([placement(directory)]), [root(NEW, directory), laneEntry], deps());
-    expect(modeOf(effectivePolicy(home), OLD, "dependency")).toBe("owner");
-    expect(modeOf(effectivePolicy(home), NEW, "dependency")).toBe("owner");
-    expect(modeOf(currentPolicy(home), NEW, "dependency")).toBe("delegate");
   });
 
   it("keeps aliases out of the index's placements, the map an older reader trusts as placements", async () => {

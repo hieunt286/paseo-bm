@@ -8,9 +8,8 @@ import { z } from "zod";
  * plugin applies it only on the owner's own answer
  * (`server/mission-tools.ts` `answerMissionDecision`), never any agent.
  *
- * Its own module, not `prepared-changes.ts`: the prepared action union
- * (`decisions.ts`) needs the schema while it loads, and
- * `prepared-changes.ts` imports `decisions.ts`.
+ * Its own module: the prepared action union (`decisions.ts`) needs the
+ * schema while it loads.
  *
  * `shared/`: Zod and plain values only.
  */
@@ -106,10 +105,9 @@ export function missionLineDetailsOf(options: ReadonlyArray<{ action?: unknown }
 }
 
 /**
- * A split on the owner's card (missions design §9.6): the governor's
- * `bm_create_main` without the source mission's `split` cell. The plugin
- * creates the new mission and its Main on the owner's tap
- * (`server/governor-tools.ts` `applyGovernorDecision`), never any agent.
+ * A split on the owner's card (missions design §9.6), as the retired governor
+ * stored it. Kept so stored cards still parse; such a card is withdrawn at
+ * startup and never applied (ADR-053 decision 1, `server/retired-orchestrator.ts`).
  */
 export const missionSplitSchema = z.object({
   name: z.string().min(1).max(80),
@@ -179,8 +177,28 @@ export type IntegrationGrantAction = z.infer<typeof integrationGrantActionSchema
 export const integrationLocalMergeActionSchema = z.object({ kind: z.literal("integration.local-merge"), missionId: missionIdSchema, repo: z.string().min(1) });
 export type IntegrationLocalMergeAction = z.infer<typeof integrationLocalMergeActionSchema>;
 
+/** The longest ask a Main sends another mission through the owner (`bm_owner_question` `otherMission`). */
+export const MAX_MISSION_ASK_CHARS = 1_000;
+
+/**
+ * Work for another mission, sent through the owner (ADR-053 decision 5): the
+ * "send" option of the card a Main's `bm_owner_question` `otherMission` opens.
+ * `missionId` is the asking mission (the card's), `to` the mission whose Main
+ * gets `text` as the owner's request, `repo` the repository it is about. The
+ * plugin delivers it on the owner's tap (`server/mission-tools.ts`
+ * `applyMissionDecision`), never any agent.
+ */
+export const missionAskActionSchema = z.object({
+  kind: z.literal("mission-ask"),
+  missionId: missionIdSchema,
+  to: missionIdSchema,
+  repo: z.string().min(1).nullable(),
+  text: z.string().min(1).max(MAX_MISSION_ASK_CHARS),
+});
+export type MissionAskAction = z.infer<typeof missionAskActionSchema>;
+
 /** The prepared actions of `m:` cards: applied by the plugin on the owner's tap only, kept out of `PREPARED_CHANGE_KINDS` so `bm_ask_owner` cannot offer one. */
-export const MISSION_ACTION_KINDS = ["mission-change", "mission-split", "arbitration", "mission-merge", "mission-transfer", "integration.grant", "integration.local-merge"] as const;
+export const MISSION_ACTION_KINDS = ["mission-change", "mission-split", "arbitration", "mission-merge", "mission-transfer", "integration.grant", "integration.local-merge", "mission-ask"] as const;
 
 /** True for the kind of an `m:` card's prepared action. Pure. */
 export function isMissionActionKind(kind: string | undefined): boolean {

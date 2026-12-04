@@ -329,7 +329,7 @@ export function handleRolesSaveFallback(
 
     const home = homeOf(deps);
     if (home === null) {
-      throw new DashboardError("E_ROLE_SETTINGS_WRITE_FAILED", `${unusableDataHomeMessage()}; see Settings → Data`);
+      throw new DashboardError("E_ROLE_SETTINGS_WRITE_FAILED", `${unusableDataHomeMessage()}; see Settings → More → Data`);
     }
     const read = inspectRoleFallback(home, log);
     if (read.refusal !== null) throw read.refusal;

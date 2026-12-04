@@ -19,15 +19,22 @@
  *   request of its chain; an open decision of a request of the chain; a live
  *   (`open` or `taken`) peer link with the agent or a request of the chain at
  *   either end.
- * - **Never:** Mains, Orchestrators, unlabelled agents, archived agents, an
- *   agent whose request cannot be located. Anything that cannot be read keeps
- *   the agent.
+ * - **A retired Orchestrator** (`isRetiredOrchestrator`, ADR-053 decision 1):
+ *   relabelled `bm.orchestrator=retired` by the retirement pass, on whatever
+ *   provider it runs, it has no request; it is archived on the same terms
+ *   otherwise — the switch on, not running or
+ *   initializing, no pending permission, its last touch older than the
+ *   window, no open outbox record to it.
+ * - **Never:** Mains, an Orchestrator not yet retired, unlabelled agents,
+ *   archived agents, an agent whose request cannot be located. Anything that
+ *   cannot be read keeps the agent.
  * - **Archive, never delete:** at most `MAX_ARCHIVES_PER_PASS` a pass, oldest
  *   last touch first, each with `paseo.agents.ref(id).archive()`. A failure is
  *   one log line; the next pass tries again.
  * - **Told:** for each mission and pass, `note` journal entries by `plugin`
  *   naming each archived agent — one when they fit the journal's line limit,
- *   else as few as fit; an agent of a request of no mission gets a log line.
+ *   else as few as fit; an agent of a request of no mission, and a retired
+ *   Orchestrator, gets a log line.
  *   The binding sweep revokes each archived agent's tool binding, as for any
  *   archived agent.
  *
@@ -44,6 +51,7 @@ import { requestIndexOf } from "./mission-roster";
 import { OUTBOX_DIR_NAME, OUTBOX_VERSION, createOutbox, isOpenRecord } from "./outbox";
 import { PEERS_DIR_NAME, PEER_LINKS_FILE_NAME, PEER_LINKS_VERSION, createPeerLinkStore, isLiveLink } from "./peer-links";
 import { createRequestRegistry, knownRequestIdOf, type RequestRegistry } from "./request-registry";
+import { isRetiredOrchestrator } from "./retired-orchestrator";
 import { errorText } from "./rpc-kit";
 import { chainHeadOf, chainOf, locateRequest } from "./waits";
 import { UNSETTLED_STATUSES } from "../shared/decisions";
@@ -56,14 +64,15 @@ export const MAX_ARCHIVES_PER_PASS = 25;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const defaultLog = (message: string): void => console.warn(message);
 
-/** The roles the pass archives. */
-export type CleanupRole = "worker" | "reviewer";
+/** The roles the pass archives: finished Workers and Reviewers, and retired Orchestrators. */
+export type CleanupRole = "worker" | "reviewer" | "orchestrator";
 
-/** A Worker or Reviewer finished for good and left alone for the window. */
+/** A Worker or Reviewer finished for good, or a retired Orchestrator, left alone for the window. */
 export interface FinishedAgent {
   agentId: string;
   role: CleanupRole;
-  requestId: string;
+  /** Its request; null for a retired Orchestrator, which has none. */
+  requestId: string | null;
   /** The mission of its request, or null for a request of no mission. */
   missionId: string | null;
   /** Its last touch, as an ISO time. */
@@ -216,14 +225,18 @@ function finishedAgentOf(raw: unknown, judge: Judge): { agent: FinishedAgent; la
   const agentId = agent["id"];
   if (typeof agentId !== "string" || agentId === "") return null;
   if (agent["archivedAt"] !== undefined && agent["archivedAt"] !== null && agent["archivedAt"] !== "") return null;
-  const fact = roleOfAgent(agent);
-  if (fact === null || !fact.labelled || (fact.role !== "worker" && fact.role !== "reviewer")) return null;
+  const retired = isRetiredOrchestrator(agent);
+  const fact = retired ? null : roleOfAgent(agent);
+  if (!retired && (fact === null || !fact.labelled || (fact.role !== "worker" && fact.role !== "reviewer"))) return null;
   const status = agent["status"];
   if (typeof status !== "string" || status === "running" || status === "initializing") return null;
   if (hasPendingPermission(agent)) return null;
   const lastTouch = lastTouchOf(agent);
   if (lastTouch === null || lastTouch >= judge.touchedBefore) return null;
   if (judge.waiting.agents.has(agentId)) return null;
+  // ADR-053 decision 1: a retired Orchestrator has no request; idle past the window, it is done for good.
+  if (retired) return { agent: { agentId, role: "orchestrator", requestId: null, missionId: null, lastTouchAt: new Date(lastTouch).toISOString() }, lastTouch };
+  if (fact === null || (fact.role !== "worker" && fact.role !== "reviewer")) return null;
 
   const { home, registry } = judge;
   const workspaceId = typeof agent["workspaceId"] === "string" && agent["workspaceId"] !== "" ? agent["workspaceId"] : null;
@@ -300,6 +313,10 @@ export function archivedNotesOf(names: readonly string[], idleDays: number): str
 function tellArchived(home: string, archived: readonly FinishedAgent[], idleDays: number, now: () => Date, log: (message: string) => void): void {
   const byMission = new Map<string, FinishedAgent[]>();
   for (const agent of archived) {
+    if (agent.requestId === null) {
+      log(`[paseo-bm] archived the retired Beads Orchestrator ${agent.agentId}, left alone for ${plural(idleDays, "day")}.`);
+      continue;
+    }
     if (agent.missionId === null) {
       log(`[paseo-bm] archived finished ${agent.role} ${agent.agentId} of request ${agent.requestId} (no mission), left alone for ${plural(idleDays, "day")}.`);
       continue;
@@ -347,7 +364,7 @@ async function runPass(home: string, paseo: unknown, idleDays: number, now: () =
       archived.push(agent);
     } catch (error) {
       failed.push(agent);
-      log(`[paseo-bm] could not archive finished ${agent.role} ${agent.agentId} of request ${agent.requestId}; the next pass tries again: ${errorText(error)}`);
+      log(`[paseo-bm] could not archive ${agent.requestId === null ? `the retired Beads Orchestrator ${agent.agentId}` : `finished ${agent.role} ${agent.agentId} of request ${agent.requestId}`}; the next pass tries again: ${errorText(error)}`);
     }
   }
   tellArchived(home, archived, idleDays, now, log);

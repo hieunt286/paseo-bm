@@ -4,7 +4,7 @@ import { HOST_SCOPE_NOTICE, PRIVACY_NOTICE, createConfirmationGate, describeActi
 import { dashboardStyles } from "../plugin/client/styles";
 import { ROLE_MARK, toneColor } from "../plugin/client/tone";
 import type { Usage } from "../plugin/shared/contracts";
-import { plural, shorten } from "../plugin/shared/text";
+import { TRUNCATED_MARKER, cutText, plural, shorten } from "../plugin/shared/text";
 import { timeOrNull, timeOrZero } from "../plugin/shared/time";
 
 /**
@@ -122,6 +122,14 @@ describe("the shared text and time helpers (code review 2026-09-30 §3.6)", () =
     expect(shorten("abcdefghij", 10)).toBe("abcdefghij");
     expect(shorten("abcdefghijk", 10)).toBe("abcdefghi…");
     expect(shorten("abcd efghijk", 6)).toBe("abcd…");
+  });
+
+  it("cuts a long text around its marker, and never splits a character outside the basic plane", () => {
+    const cut = cutText("😀".repeat(100), 40);
+    expect(Array.from(cut).length).toBe(40);
+    expect(cut).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(cut).toContain(TRUNCATED_MARKER);
+    expect(cutText("short", 40)).toBe("short");
   });
 
   it("reads an ISO time as milliseconds, or null / 0 when it is absent or does not read", () => {
@@ -293,9 +301,9 @@ describe("styles and the privacy notice", () => {
     for (const colour of colours) expect(palette.has(colour.slice(1, -1))).toBe(true);
   });
 
-  it("marks each role with an icon of its own", () => {
-    expect(Object.keys(ROLE_MARK)).toEqual(["request", "worker", "reviewer", "orchestrator"]);
-    expect(new Set(Object.values(ROLE_MARK).map((mark) => mark.icon)).size).toBe(4);
+  it("marks each role with an icon of its own (no Orchestrator, ADR-053 decision 1)", () => {
+    expect(Object.keys(ROLE_MARK)).toEqual(["request", "worker", "reviewer"]);
+    expect(new Set(Object.values(ROLE_MARK).map((mark) => mark.icon)).size).toBe(3);
     expect(ROLE_MARK.request.role).toBe("Manager");
   });
 

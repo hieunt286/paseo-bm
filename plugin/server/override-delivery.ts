@@ -30,13 +30,11 @@
  *     null, `queued` or `held`) is delivered again (`resume`). A `queued` one sent
  *     just before a reload may reach the Worker twice; a corrected answer is
  *     never lost.
- * - **An Orchestrator decision (`o:`):** the Orchestrator's own delivery
- *   (`orchestrator-decisions.ts`), exactly as for an `o:` answer: the chosen
- *   option's prepared command through the one send pipeline
- *   (`command-send.ts`, recorded in the commands store) on the authority
- *   `decision:<override id>` — the owner's choice, counted by the loop guard
- *   and never refused there — or the `BM-ANSWER` naming the override and its
- *   grant.
+ * - **An Orchestrator decision (`o:`):** nothing is delivered — the
+ *   Orchestrator is retired (ADR-053 decision 1). No such override is opened
+ *   or answered any more (`overrideRefusalOf`, `retireOrchestratorData`,
+ *   `retiredOrchestratorDecisionRefusalOf`); one that reaches this hook anyway
+ *   costs a log line.
  * - **A fallback incident (`f:`):** the fallback delivery
  *   (`fallback-decisions.ts`), at once: the chosen action through
  *   `fallback.act`, which runs it only while the incident is still pending;
@@ -163,8 +161,6 @@ export interface OverrideDeliveryDeps {
   queue?: Pick<NoticeQueue, "enqueue" | "pending"> & ChannelQueue;
   /** The request's sole live Worker; `soleWorkerOfRequest` by default. */
   workerOf?: (input: { workspaceId: string; requestId: string; home: string }, paseo: DashboardPaseo) => Promise<string | null>;
-  /** The Orchestrator's delivery (`createOrchestratorDecisionDelivery`): an override of an `o:` decision takes it. */
-  orchestrator?: OnDecisionsSettled;
   /** The fallback delivery (`createFallbackDecisionDelivery`): an override of an `f:` decision takes it. */
   fallback?: OnDecisionsSettled;
 }
@@ -321,7 +317,6 @@ export function createOverrideDelivery(deps: OverrideDeliveryDeps = {}): Overrid
 
   const onSettled: OnDecisionsSettled = async (decisions, context) => {
     const toWorker: Decision[] = [];
-    const toOrchestrator: Decision[] = [];
     const toFallback: Decision[] = [];
     for (const decision of decisions) {
       if (decisionKindOf(decision.id) !== "override" || decision.status !== "answered" || decision.answer === null) continue;
@@ -329,7 +324,7 @@ export function createOverrideDelivery(deps: OverrideDeliveryDeps = {}): Overrid
       if (decision.answer.optionKey === null && decision.answer.words === null) continue;
       const kind = deliveryKindOf(decision);
       if (kind === "question") toWorker.push(decision);
-      else if (kind === "orchestrator") toOrchestrator.push(decision);
+      else if (kind === "orchestrator") log(`[paseo-bm] override ${decision.id} corrects a decision of the retired Beads Orchestrator; nothing was delivered.`);
       else if (kind === "fallback") toFallback.push(decision);
       else log(`[paseo-bm] override ${decision.id} names no decision it corrects; nothing was delivered.`);
     }
@@ -344,15 +339,11 @@ export function createOverrideDelivery(deps: OverrideDeliveryDeps = {}): Overrid
         await resume(context.paseo);
       }
     }
-    for (const [group, deliver] of [
-      [toOrchestrator, deps.orchestrator],
-      [toFallback, deps.fallback],
-    ] as const) {
-      if (group.length === 0 || deliver === undefined) continue;
+    if (toFallback.length > 0 && deps.fallback !== undefined) {
       try {
-        await deliver(group, context);
+        await deps.fallback(toFallback, context);
       } catch (error) {
-        log(`[paseo-bm] delivering ${group.map((decision) => decision.id).join(", ")} failed: ${errorText(error)}`);
+        log(`[paseo-bm] delivering ${toFallback.map((decision) => decision.id).join(", ")} failed: ${errorText(error)}`);
       }
     }
   };

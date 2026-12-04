@@ -5,7 +5,7 @@
  *   `createdAt` first), then closed (newest `closedAt` first).
  * - `mission.get { missionId }` → one mission's page: its summary (each repo
  *   with a worktree carrying its `placement`, delivery line design §4.9),
- *   charter, every governor family, one row per roster request, its
+ *   charter, one row per roster request, its
  *   contracts, the newest `MISSION_PAGE_JOURNAL` journal lines (newest first),
  *   its plan, and In flight's Waiting part (delivery line design §19.8).
  * - `mission.change { missionId, name?, code?, addRepos?, close? }` → the
@@ -13,6 +13,10 @@
  *   (`mission-tools.ts`): the card's checks (`missionChangeRefusalsOf`),
  *   `applyMissionChange`, a `charter` journal line by `owner`, the Main told
  *   (`tellMain`), retitled and relabelled (`syncMainAfterChange`).
+ * - `mission.answer-switch { missionId, answers, confirmed? }` → the owner
+ *   sets who answers the mission's Workers' questions (ADR-053 decision 3):
+ *   `owner`, `technical` or `effects` (confirmed), written only when it
+ *   changes (`mission-autonomy-store.ts` `setSwitch`), with a journal line.
  * - `mission.integration.revoke { missionId, repo, what? }` → the owner's
  *   revoke of the mission's integration grant for a repo (delivery line design
  *   §4.3, `integration-grant.ts`), or of its local merge with `what:
@@ -23,16 +27,14 @@
  *   newest first, at most `MEMORY_LIST_LIMIT`.
  *
  * What a summary reads: the mission (`mission-store.ts`), its roster
- * (`mission-roster.ts`), its level (`mission-autonomy-store.ts`), its Main's
+ * (`mission-roster.ts`), its switch and stored level (`mission-autonomy-store.ts`), its Main's
  * Paseo status and its live Workers (one `agents.list` walk), the open `q:`
  * decisions of its requests (the Inbox's own listing: unsettled, in each
- * request's repo) and its open `m:` cards, and — for an open mission — the
- * governor's figures now (`governor-figures.ts`) with each family's ladder
- * state (`governor-store.ts`). The governor watches open missions only: a
- * closed mission's families read as quiet. Repositories are named as the
- * Orchestrator names projects (`workspaceLabelOf`).
+ * request's repo) and its open `m:` cards. The governor's figures and ladder
+ * are retired with it (ADR-053 decision 1). Repositories are named by
+ * `workspaceLabelOf`.
  *
- * Every handler only reads, except `mission.change`,
+ * Every handler only reads, except `mission.change`, `mission.answer-switch`,
  * `mission.integration.revoke` and `mission.integration.ask`, and none creates or messages an agent but
  * through `tellMain` and the revoke's `BM-SETTINGS`. A refusal, and an unknown
  * mission, is `E_MISSION_INVALID` with its reasons; any other failure is a
@@ -44,12 +46,15 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   DashboardError,
   memoryListRpc,
+  missionAnswerSwitchRpc,
   missionChangeRpc,
   missionGetRpc,
   missionIntegrationAskRpc,
   missionIntegrationRevokeRpc,
   missionsListRpc,
   type MemoryListOutput,
+  type MissionAnswerSwitchInput,
+  type MissionAnswerSwitchOutput,
   type MissionChangeInput,
   type MissionChangeOutput,
   type MissionGetOutput,
@@ -59,7 +64,6 @@ import {
   type MissionIntegrationRevokeOutput,
   type MissionPlacement,
   type MissionRow,
-  type MissionSignal,
   type MissionSummary,
   type MissionsListOutput,
 } from "../shared/contracts";
@@ -71,29 +75,24 @@ import { readCoordinationSettings } from "./coordination-rpc";
 import { askIntegrationAgain, askLocalMergeAgain, isIntegrationCard, isLocalMergeCard, localMergeHolds, revokeIntegration, revokeLocalMerge } from "./integration-grant";
 import { TRACES_DIR_NAME } from "./data-home";
 import { createDecisionStore } from "./decision-store";
-import { GOVERNOR_FAMILIES, governorFiguresOf, liveWorkersOf, readGovernorSnapshot, type GovernorFigure, type ListedAgent } from "./governor-figures";
-import { createGovernorStore, type MissionLadder } from "./governor-store";
 import { createMemoryStore } from "./memory-store";
-import { createPrecedentStore } from "./precedent-store";
-import { PRECEDENT_SCOPE_ALL } from "../shared/precedents";
 import { MISSION_CLASSES, createMissionAutonomyStore } from "./mission-autonomy-store";
 import { createMissionDecisionStore } from "./mission-decisions";
 import { createMissionRoster, stopActiveRequests, type RosterEntry } from "./mission-roster";
-import { offerMerges } from "./mission-ownership";
 import { MISSION_CODE_PATTERN, createMissionStore, journalQuietly, type Mission, type Placement } from "./mission-store";
 import { missionStateOf } from "./mission-state";
 import type { MissionState } from "../shared/mission-state";
 import { MAX_LANES, openArchiveCards, retitlePlacements } from "./placement-create";
 import { laneViewsOf, lineOf, overlapsOf, waitingOf } from "./mission-page-lanes";
-import { applyMissionChange, missionChangeRefusalsOf, syncMainAfterChange, tellMain } from "./mission-tools";
+import { applyMissionChange, missionChangeRefusalsOf, noteMain, syncMainAfterChange, tellMain } from "./mission-tools";
 import { missionInvalid } from "./missions-home";
-import { workspaceLabelOf } from "./orchestrator-state";
 import { newestReportRecordOf, reportPhaseOf } from "./outbox";
 import type { PaseoCliDeps } from "./paseo-cli";
-import { bmAgentsOf, listedWorkspaces, type DashboardPaseo, type ListedWorkspace } from "./paseo-directory";
+import { bmAgentsOf, listedWorkspaces, workspaceLabelOf, type DashboardPaseo, type ListedWorkspace } from "./paseo-directory";
 import { createPeerLinkStore, isLiveLink } from "./peer-links";
 import { laneOf, repoKeyOf } from "./placements";
 import { isPluginHomeIn } from "./plugin-homes";
+import { createRequestRegistry } from "./request-registry";
 import { firstLine } from "./request-trace";
 import { READ_FAILED, coded, dataHome, errorText, logOf, requireDataHome, type RpcHomeDeps } from "./rpc-kit";
 import type { TraceStoreLocation } from "./trace-store";
@@ -144,7 +143,6 @@ interface ReadContext {
   listed: ListedWorkspace[] | null;
   agents: Array<{ workspaceId: string | null; facts: AgentFacts }>;
   settings: CoordinationSettings;
-  ladders: Record<string, MissionLadder>;
 }
 
 async function readContextOf(paseo: unknown, home: string, deps: MissionsRpcDeps): Promise<ReadContext> {
@@ -161,7 +159,6 @@ async function readContextOf(paseo: unknown, home: string, deps: MissionsRpcDeps
     listed,
     agents,
     settings: readCoordinationSettings({ home }),
-    ladders: createGovernorStore(home).list(),
   };
 }
 
@@ -207,28 +204,15 @@ function ownerQuestionsOf(context: ReadContext, roster: readonly RosterEntry[]):
   return byRequest;
 }
 
-/**
- * Every governor family of the mission, in `GOVERNOR_FAMILIES` order: its
- * ladder step (quiet for a closed mission), its figures crossed now, its last
- * action, and when a re-plan comes due (step 2: the nudge's time plus
- * `governor.windowMinutes`). Pure.
- */
-function governorOf(mission: Mission, figures: readonly GovernorFigure[], ladder: MissionLadder, settings: CoordinationSettings): MissionSignal[] {
-  return GOVERNOR_FAMILIES.map((family) => {
-    const state = mission.state === "open" ? ladder[family] : undefined;
-    const step = state?.step ?? 0;
-    const last = state?.lastAction ?? null;
-    const nudgedAt = step === 2 && last?.kind === "nudge" ? timeOrZero(last.at) : 0;
-    return {
-      family,
-      step,
-      crossed: figures
-        .filter((entry) => entry.family === family && entry.crossed)
-        .map(({ id, value, threshold, op, crossed, detail }) => ({ id, value, threshold, op, crossed, detail })),
-      lastAction: last === null ? null : { kind: last.kind, at: last.at },
-      replanDueAt: nudgedAt === 0 ? null : new Date(nudgedAt + settings.governor.windowMinutes * 60_000).toISOString(),
-    };
-  });
+/** The mission's Workers among `agents` that are live: not archived, not closed, not replaced. Pure. */
+export function liveWorkersOf(
+  agents: ReadonlyArray<{ facts: Pick<AgentFacts, "id" | "status" | "archived" | "replacedBy"> }>,
+  roster: ReadonlyArray<Pick<RosterEntry, "workspaceId" | "workerIds">>,
+): Array<{ agentId: string; workspaceId: string }> {
+  const repoOf = new Map(roster.flatMap((entry) => entry.workerIds.map((workerId) => [workerId, entry.workspaceId] as const)));
+  return agents
+    .filter(({ facts }) => repoOf.has(facts.id) && !facts.archived && facts.status !== "closed" && (facts.replacedBy ?? null) === null)
+    .map(({ facts }) => ({ agentId: facts.id, workspaceId: repoOf.get(facts.id)! }));
 }
 
 /** One mission as the screen reads it: its summary and what its page builds on. */
@@ -237,20 +221,15 @@ interface MissionView {
   roster: RosterEntry[];
   liveWorkerIds: Set<string>;
   questions: Map<string, string[]>;
-  governor: MissionSignal[];
 }
 
 function missionViewOf(context: ReadContext, mission: Mission): MissionView {
   const roster = createMissionRoster(context.home).list(mission.missionId);
-  // The governor's figures only for an open mission (it watches no other); its live Workers either way.
-  const snapshot =
-    mission.state === "open" ? readGovernorSnapshot(context.home, mission, { now: context.now, agents: context.agents as ListedAgent[], settings: context.settings, log: context.log }) : null;
-  const live = snapshot?.liveWorkers ?? liveWorkersOf(context.agents as ListedAgent[], roster);
-  const figures = snapshot === null ? [] : governorFiguresOf(snapshot, context.settings.governor);
+  const live = liveWorkersOf(context.agents, roster);
   const questions = ownerQuestionsOf(context, roster);
   const cards = createMissionDecisionStore(context.home).list(mission.missionId, UNSETTLED_STATUSES);
-  const governor = governorOf(mission, figures, context.ladders[mission.missionId] ?? {}, context.settings);
-  const autonomy = createMissionAutonomyStore(context.home).get(mission.missionId);
+  const switches = createMissionAutonomyStore(context.home);
+  const autonomy = switches.get(mission.missionId);
   const counted = mission.charter.doneCriteria.filter((criterion) => criterion.status !== "dropped");
   return {
     summary: {
@@ -263,17 +242,16 @@ function missionViewOf(context: ReadContext, mission: Mission): MissionView {
       main: { agentId: mission.mainId, state: mainStateOf(context, mission.mainId) },
       level: autonomy.level,
       delegated: MISSION_CLASSES.filter((name) => autonomy.cells[name].mode === "delegate"),
+      answers: switches.switchOf(mission.missionId),
       repos: mission.charter.repos.map((workspaceId) => repoOf(context, workspaceId)),
       liveWorkers: live.length,
       requests: roster.length,
       criteria: { met: counted.filter((criterion) => criterion.status === "met").length, total: counted.length },
       questions: [...questions.values()].reduce((sum, ids) => sum + ids.length, 0) + cards.length,
-      signals: governor.filter((signal) => signal.step >= 1),
     },
     roster,
     liveWorkerIds: new Set(live.map((worker) => worker.agentId)),
     questions,
-    governor,
   };
 }
 
@@ -302,6 +280,8 @@ function rowsOf(context: ReadContext, view: MissionView): MissionRow[] {
   } catch {
     // An unreadable alert store contributes no delivery state.
   }
+  // ADR-053 decision 8: each request's tier, as its newest report sized it (one cached file read per workspace).
+  const registry = createRequestRegistry(context.home, { log: () => {} });
   let links: ReturnType<ReturnType<typeof createPeerLinkStore>["list"]> = [];
   try {
     links = createPeerLinkStore(context.home).list().filter(isLiveLink);
@@ -330,6 +310,7 @@ function rowsOf(context: ReadContext, view: MissionView): MissionRow[] {
       requestId: entry.requestId,
       topic: firstLine(entry.topic, process.env),
       workerId,
+      tier: registry.get(entry.workspaceId, entry.requestId)?.tier ?? null,
       phase,
       ownerQuestions,
       links: [...partners].map(([workspaceId, messages]) => ({ repo: repoOf(context, workspaceId), messages })),
@@ -353,15 +334,17 @@ export async function handleMissionsList(paseo: unknown, deps: MissionsRpcDeps =
   if (home === null) return { missions: [] };
   return guarded("read the missions", async () => {
     const store = createMissionStore(home);
+    // ADR-053 decision 3: where the New mission form's switch starts; read only.
+    const newMissionAnswers = createMissionAutonomyStore(home).newMissionSwitch().answers;
     const missions = store
       .list()
       .map((entry) => store.get(entry.missionId))
       .filter((mission): mission is Mission => mission !== null);
-    if (missions.length === 0) return { missions: [] };
+    if (missions.length === 0) return { missions: [], newMissionAnswers };
     const when = (mission: Mission) => timeOrZero(mission.state === "open" ? mission.createdAt : (mission.closedAt ?? mission.createdAt));
     missions.sort((a, b) => (a.state === b.state ? when(b) - when(a) : a.state === "open" ? -1 : 1));
     const context = await readContextOf(paseo, home, deps);
-    return { missions: missions.map((mission) => missionViewOf(context, mission).summary) };
+    return { missions: missions.map((mission) => missionViewOf(context, mission).summary), newMissionAnswers };
   });
 }
 
@@ -385,7 +368,6 @@ export async function handleMissionGet(input: { missionId: string }, paseo: unkn
         criteria: charter.doneCriteria.map((criterion) => ({ id: criterion.id, text: criterion.text, status: criterion.status, at: criterion.at })),
         budget: charter.budget,
       },
-      governor: view.governor,
       rows: rowsOf(context, view),
       contracts: mission.contracts.map((contract) => ({
         id: contract.id,
@@ -530,7 +512,6 @@ export async function handleMissionChange(input: MissionChangeInput, paseo: unkn
   const result = coded("E_MISSION_WRITE_FAILED", "write the mission", () => store.update(mission.missionId, (current) => applyMissionChange(current, change, at)));
   if (!result.ok) throw missionInvalid(result.reasons);
   if (change.close === true) stopActiveRequests(home, mission.missionId, log);
-  if ((change.addRepos ?? []).length > 0) offerMerges(home, mission.missionId, { now, log });
   // Delivery line design §3.6: the owner's removal or close retires placements and offers their archive card now; a new code retitles them.
   if (change.close === true || (change.removeRepos ?? []).length > 0) await openArchiveCards(home, mission.missionId, { log, now: () => now }).catch(() => null);
   if (change.code !== undefined) await retitlePlacements(paseo, result.mission, log).catch(() => undefined);
@@ -549,6 +530,45 @@ export async function handleMissionChange(input: MissionChangeInput, paseo: unkn
   return { summary };
 }
 
+/** What each position of the switch means, in the journal's words. */
+const ANSWERS_JOURNAL: Readonly<Record<MissionAnswerSwitchInput["answers"], string>> = {
+  owner: "the owner answers all Workers' questions",
+  technical: "the Main answers Workers' technical questions",
+  effects: "the Main answers Workers' technical and effect questions",
+};
+
+/**
+ * `mission.answer-switch` (ADR-053 decision 3): the owner sets who answers
+ * the mission's Workers' questions. `effects` needs `confirmed: true`; an
+ * unknown or closed mission is refused. Written only when it changes, with a
+ * `decision` journal line by `owner`, which `bm_mission` shows the Main, and a
+ * note to the Main (`noteMain`, no turn of its own): the switch line of its
+ * Runtime facts was written when it started.
+ */
+export async function handleMissionAnswerSwitch(input: MissionAnswerSwitchInput, paseo: unknown, deps: MissionsRpcDeps = {}): Promise<MissionAnswerSwitchOutput> {
+  const home = requireDataHome(deps, "set who answers the mission's questions");
+  const now = deps.now?.() ?? new Date();
+  const store = createMissionStore(home, { now: () => now });
+  const mission = coded(READ_FAILED, "read the mission", () => store.get(input.missionId));
+  if (mission === null) throw missionInvalid([`unknown mission ${input.missionId}`]);
+  if (mission.state !== "open") throw missionInvalid([`mission ${mission.code} is closed`]);
+  if (input.answers === "effects" && input.confirmed !== true) throw missionInvalid(["the Main answering questions with effects needs your confirmation; nothing was saved"]);
+  const written = coded("E_MISSION_WRITE_FAILED", "save who answers the mission's questions", () =>
+    createMissionAutonomyStore(home, { now: () => now }).setSwitch(mission.missionId, input.answers),
+  );
+  if (written.changed) {
+    journalQuietly(store, mission.missionId, { kind: "decision", by: "owner", text: `The owner set who answers: ${ANSWERS_JOURNAL[input.answers]}.` }, logOf(deps));
+    await noteMain(
+      mission.missionId,
+      `The owner moved mission ${mission.code}'s switch to ${input.answers}: ${ANSWERS_JOURNAL[input.answers]}. This replaces the switch line of your Runtime facts.`,
+      { home, now, log: logOf(deps), paseo },
+    );
+  }
+  const summary = await guarded("read the mission", () => summaryNow(paseo, home, mission.missionId, deps));
+  if (summary === null) throw missionInvalid([`unknown mission ${input.missionId}`]);
+  return { summary };
+}
+
 /** `memory.list` (§10.4). Reads only; no usable data folder reads as none. */
 export async function handleMemoryList(input: { workspaceId: string }, paseo: unknown, deps: MissionsRpcDeps = {}): Promise<MemoryListOutput> {
   const home = dataHome(deps);
@@ -559,18 +579,8 @@ export async function handleMemoryList(input: { workspaceId: string }, paseo: un
     const stored = createMemoryStore(home)
       .active(input.workspaceId)
       .map((entry) => ({ id: entry.id, kind: entry.kind, text: entry.text, source: entry.source, by: { role: entry.by.role, agentId: entry.by.agentId }, at: entry.at }));
-    // The owner's active precedents for this repo and for all projects, as bm_memory read shows them (artboard F).
-    const precedents = createPrecedentStore(home)
-      .active(deps.now?.() ?? new Date(), input.workspaceId)
-      .map((precedent) => ({
-        id: precedent.id,
-        kind: "precedent" as const,
-        text: precedent.text,
-        source: precedent.scope === PRECEDENT_SCOPE_ALL ? "all projects" : (precedent.sourceDecisionId ?? "the owner's Settings"),
-        by: { role: "owner" as const, agentId: null },
-        at: precedent.createdAt,
-      }));
-    const all = [...stored, ...precedents];
+    // The owner's precedents are retired (ADR-053 decision 3): the repo's own entries only.
+    const all = stored;
     const newest = all
       .map((entry, index) => ({ entry, index }))
       .sort((a, b) => timeOrZero(b.entry.at) - timeOrZero(a.entry.at) || b.index - a.index)
@@ -613,11 +623,12 @@ export async function handleMissionIntegrationAsk(input: MissionIntegrationAskIn
   return { decisionId: asked.decisionId };
 }
 
-/** Registers `missions.list`, `mission.get`, `mission.change`, `mission.integration.revoke`, `mission.integration.ask` and `memory.list`. */
+/** Registers `missions.list`, `mission.get`, `mission.change`, `mission.answer-switch`, `mission.integration.revoke`, `mission.integration.ask` and `memory.list`. */
 export function registerMissionsRpcs(server: Pick<PluginServerContext, "handle">, deps: MissionsRpcDeps = {}): void {
   server.handle(missionsListRpc, (_input, context) => handleMissionsList(context?.paseo, deps));
   server.handle(missionGetRpc, (input, context) => handleMissionGet(input, context?.paseo, deps));
   server.handle(missionChangeRpc, (input, context) => handleMissionChange(input, context?.paseo, deps));
+  server.handle(missionAnswerSwitchRpc, (input, context) => handleMissionAnswerSwitch(input, context?.paseo, deps));
   server.handle(missionIntegrationRevokeRpc, (input, context) => handleMissionIntegrationRevoke(input, context?.paseo, deps));
   server.handle(missionIntegrationAskRpc, (input, context) => handleMissionIntegrationAsk(input, context?.paseo, deps));
   server.handle(memoryListRpc, (input, context) => handleMemoryList(input, context?.paseo, deps));

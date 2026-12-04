@@ -426,8 +426,7 @@ export async function recordIncident(
     const agentProvider = event.agent.provider;
     const role = roleOfProvider(agentProvider);
     const workspaceId = event.agent.workspaceId ?? null;
-    // The Orchestrator has no fallback chain (orchestrator design §3.1).
-    if (role === null || role === "orchestrator" || workspaceId === null) return null;
+    if (role === null || workspaceId === null) return null;
     const hasOpen = (incidents: readonly FallbackIncident[]) =>
       incidents.some((incident) => incident.agentId === agentId && DEDUPE_STATUSES.has(incident.status));
 
@@ -586,8 +585,6 @@ export function registerFallbackDetection(host: FallbackHost, options: RegisterF
       if (role === null) return;
       paseo = (context as { paseo?: unknown } | undefined)?.paseo;
       if (paseo !== undefined) options.onPaseo?.(paseo);
-      // The Orchestrator has no fallback chain: nothing to read for its turn (orchestrator design §3.1).
-      if (role === "orchestrator") return;
       classified = await detect(event, paseo);
     } catch (error) {
       // A failed classification is not known to be a provider failure.

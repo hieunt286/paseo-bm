@@ -6,8 +6,8 @@
  * linked both ways (`continuationOf` / `chainRootId` on the new one,
  * `continuedBy` / `rollover` on the old), with a new Worker — always a new
  * one (§2.4 item 3). `openContinuation` is the one way to open it, through the
- * creation path every request takes (`createRequestWorker`); the mission's
- * staffing rule holds unchanged. A refused creation keeps the new id
+ * creation path every request takes (`createRequestWorker`), in the mission's
+ * repo as before. A refused creation keeps the new id
  * registered with no Worker, and the old request is not marked continued.
  *
  * The new Worker's brief carries a block after its Manager's line (§2.5),
@@ -22,11 +22,24 @@
  * reaches the continuation's Worker (`noteReviewResult`, `verdictTargetOf`;
  * ADR-046).
  *
+ * **The progress guard** (ADR-053 decision 6): rollover is the one way a
+ * Worker's session stays small, so a step that does not fit one session would
+ * roll over without end — each new Worker reads in, hears `BM-ROLLOVER now`
+ * and finishes with `remaining` having done nothing. `emptySizeRolloversOf`
+ * counts the size continuations in a row that made no progress; at
+ * `EMPTY_SIZE_ROLLOVERS_MAX` the next one does not open (`deliver-tools.ts`):
+ * the request's Main is told what happened and its options
+ * (`rolloverStoppedLineOf`), and the owner gets a `rollover-stopped` alert,
+ * cleared once a continuation of the request opens here, or by the in-turn
+ * check's minute pass when the request was stopped or its mission closed
+ * (`rollover.ts` `clearSettledRolloverStops`).
+ *
  * Nothing here throws: a failure is one refusal line.
  */
 import { join } from "node:path";
-import type { ParsedReport } from "../shared/contracts";
+import type { ParsedReport, TraceRecord } from "../shared/contracts";
 import { NO_BINDER, type AgentBinder } from "./agent-bindings";
+import { createAlertStore } from "./alert-store";
 import { readBeads } from "./beads-store";
 import { redactText } from "./collector";
 import {
@@ -36,11 +49,11 @@ import {
   missionBriefLines,
   missionRepoOf,
   peerLinesFor,
-  staffingReasons,
   takeLinkQuietly,
   workerProfileOf,
   type ContextFact,
 } from "./create-worker";
+import { TRACES_DIR_NAME } from "./data-home";
 import { createDecisionStore } from "./decision-store";
 import type { ServerToolAnswer } from "./decision-tools";
 import { firstUserMessage, workerHandoverFacts } from "./fallback-handover";
@@ -56,13 +69,98 @@ import { NO_VERDICT_RESULT, createRequestRegistry, isBoundRequest, newestCallOf,
 import { isPassVerdict } from "./review-tools";
 import { reasonOf } from "./role-choices";
 import { refused } from "./tool-kit";
+import { createOutbox } from "./outbox";
+import { readRecords } from "./trace-store";
 import { chainOf, locateRequest, type LocatedRequest } from "./waits";
+import { parseReports } from "../shared/bm-report";
 import { decisionKindOf, isAnswerable } from "../shared/decisions";
 import { BRIEF_PROMPT_MARKER } from "../shared/notices";
 import { shorten } from "../shared/text";
 import { timeOrZero } from "../shared/time";
 
 export type ContinuationReason = NonNullable<RegisteredRequest["rollover"]>["reason"];
+
+/**
+ * The size continuations in a row with no progress after which the next one
+ * does not open (ADR-053 decision 6): two Workers in a row read in, heard
+ * `BM-ROLLOVER` and finished having closed no bead, changed no file and made
+ * no new commit.
+ */
+export const EMPTY_SIZE_ROLLOVERS_MAX = 2;
+
+/** How far back the guard walks a chain, at most. */
+const MAX_GUARD_STEPS = 50;
+
+/** What a report says of a request's progress (the guard's reading): the beads it closed, the files it changed, its commit. */
+export type ProgressReport = Pick<ParsedReport, "beadsClosed" | "filesChanged"> & { integration?: { commit?: string | undefined } | undefined };
+
+/** Whether `own` reports made progress after `before`: a bead closed, a file changed, or a commit `before` never named. Pure. */
+export function madeProgress(own: readonly ProgressReport[], before: readonly ProgressReport[]): boolean {
+  if (own.some((report) => report.beadsClosed.length > 0 || report.filesChanged.length > 0)) return true;
+  const earlier = new Set(before.flatMap((report) => (report.integration?.commit === undefined ? [] : [report.integration.commit])));
+  return own.some((report) => report.integration?.commit !== undefined && !earlier.has(report.integration.commit));
+}
+
+/**
+ * The size continuations in a row, back from `located` (itself first), that
+ * made no progress (`madeProgress`): each one its predecessor rolled over for
+ * size (`rollover.reason` `size`), whose reports — the `report` records its
+ * Worker's `bm_report` stored, those the trace store recorded, and `current`,
+ * the report being stored, for `located` — closed no bead, changed
+ * no file and named no commit its predecessor's reports had not. The count
+ * stops at a request that made progress, at one a follow-up opened, and at
+ * the chain's root, so progress resets it. Never throws: what cannot be read
+ * counts as progress, so the guard never stops a chain on a read error.
+ */
+export function emptySizeRolloversOf(home: string, located: LocatedRequest, current: ProgressReport | null, deps: { log?: (message: string) => void } = {}): number {
+  try {
+    const registry = createRequestRegistry(home, { log: deps.log ?? (() => {}) });
+    const records = new Map<string, TraceRecord[]>();
+    const recordsOf = (workspaceId: string): TraceRecord[] => {
+      let found = records.get(workspaceId);
+      if (found === undefined) {
+        found = readRecords({ tracesDir: join(home, TRACES_DIR_NAME) }, workspaceId).records;
+        records.set(workspaceId, found);
+      }
+      return found;
+    };
+    const outbox = createOutbox(home);
+    const reportsOf = (place: LocatedRequest): ParsedReport[] => {
+      const id = place.request.requestId;
+      // A bound Worker's reports are its outbox records at once; the trace store has them from its recorded turn on.
+      const stored = outbox.list(place.workspaceId).filter((record) => record.kind === "report" && record.requestId === id).flatMap((record) => parseReports(record.text, { agentId: record.from, at: record.createdAt }));
+      const recorded = recordsOf(place.workspaceId).flatMap((record) => record.reports.filter((report) => (report.requestId ?? record.requestId) === id));
+      return [...stored, ...recorded];
+    };
+    let count = 0;
+    let cursor = located;
+    let extra: ProgressReport[] = current === null ? [] : [current];
+    for (let step = 0; step < MAX_GUARD_STEPS && cursor.request.continuationOf !== undefined; step += 1) {
+      const before = locateRequest(home, cursor.request.continuationOf, cursor.workspaceId, registry);
+      if (before === null || before.request.rollover?.reason !== "size" || before.request.continuedBy !== cursor.request.requestId) break;
+      if (madeProgress([...reportsOf(cursor), ...extra], reportsOf(before))) break;
+      count += 1;
+      cursor = before;
+      extra = [];
+    }
+    return count;
+  } catch (error) {
+    deps.log?.(`[paseo-bm] could not read the progress of the chain of ${located.request.requestId}: ${reasonOf(error)}`);
+    return 0;
+  }
+}
+
+/**
+ * What the Main is told when the guard stops a chain (ADR-053 decision 6):
+ * what happened, that the step does not fit one Worker session, and its two
+ * options. One paragraph after the report.
+ */
+export function rolloverStoppedLineOf(requestId: string, empty: number): string {
+  return [
+    `rollover stopped: the last ${empty} size continuations of ${requestId} closed no bead, changed no file and made no commit, so paseo-bm opened no further one.`,
+    "This step does not fit one Worker session. Either split it into smaller requests (bm_create_worker, one part each), or continue it once more (bm_tell_worker on this request, saying what to do first).",
+  ].join("\n");
+}
 
 /**
  * How a bound request ended (delivery line design §2.3): `finished` by its
@@ -243,8 +341,8 @@ export interface ContinuationDeps {
  * Opens the continuation of `prev` (delivery line design §2.4): a new request
  * in `prev`'s placement with a new Worker briefed from the stores, linked
  * both ways once the Worker exists. Refused, creating nothing, as
- * `bm_create_worker` refuses (no Paseo tools, no profile, the mission's repo
- * or staffing rule, a link it cannot take). Never throws.
+ * `bm_create_worker` refuses (no Paseo tools, no profile, the mission's repo,
+ * a link it cannot take). Never throws.
  */
 export async function openContinuation(
   home: string,
@@ -270,8 +368,7 @@ export async function openContinuation(
     } else {
       const listed = await listedWorkspaces(paseo as DashboardPaseo);
       const repo = missionRepoOf(home, mission, workspaceId, listed, { continuing: true });
-      const reasons = Array.isArray(repo) ? repo : await staffingReasons(home, paseo as DashboardPaseo, mission, workspaceId, listed);
-      if (reasons.length > 0 || Array.isArray(repo)) return refused([...reasons, "Nothing was created."].join("\n"));
+      if (Array.isArray(repo)) return refused([...repo, "Nothing was created."].join("\n"));
       cwd = repo.directory;
       missionLines = missionBriefLines({ mission, workspaceId: repoKeyOf(home, workspaceId), memory: createMemoryStore(home).live(workspaceId), request: init.text, titleOf: (id) => titleIn(listed, id) });
     }
@@ -311,6 +408,12 @@ export async function openContinuation(
       createRequestRegistry(home, { log }).noteContinuedBy(workspaceId, request.requestId, made.requestId, { reason: init.reason, figure: init.figure, at });
     } catch (error) {
       log(`[paseo-bm] could not note that request ${made.requestId} continues ${request.requestId}: ${reasonOf(error)}`);
+    }
+    // ADR-053 decision 6: a chain the progress guard stopped goes on: its owner's alert has nothing left to say.
+    try {
+      createAlertStore(home, deps.now === undefined ? {} : { now: deps.now }).clearWhere((alert) => alert.kind === "rollover-stopped" && alert.subject === request.requestId);
+    } catch (error) {
+      log(`[paseo-bm] could not clear the rollover-stopped alert of ${request.requestId}: ${reasonOf(error)}`);
     }
     if (init.peerLink === undefined) return made;
     const taken = takeLinkQuietly(home, init.peerLink, { workspaceId, requestId: made.requestId, workerId: made.workerId, managerId: init.managerId }, log);

@@ -16,7 +16,6 @@ import { answerWithServerTools } from "../plugin/server/agent-tools";
 import { clearDecisionStoreCache, createDecisionStore } from "../plugin/server/decision-store";
 import { THREADS_DIR_NAME, createDecisionThreadStore } from "../plugin/server/decision-thread-store";
 import { createNoticeQueue } from "../plugin/server/notice-queue";
-import { createOrchestratorTools } from "../plugin/server/orchestrator-tools";
 import { DashboardError, decisionsAskRpc, decisionsThreadRpc } from "../plugin/shared/contracts";
 import { MAX_THREAD_ENTRIES, MAX_THREAD_TEXT_CHARS, askableKindOf, hasOpenAsk, replyLineOf } from "../plugin/shared/decision-threads";
 import { answerDecision, type Decision } from "../plugin/shared/decisions";
@@ -24,10 +23,11 @@ import { ASK_NOTICE_MARKER, isPluginNotice, noticeMarkerOf } from "../plugin/sha
 import { msg, turn } from "./fixtures/orchestrator-traces";
 
 /**
- * Ask back (change-014 outcome 3): the owner asks the asker of an open `q:` or
- * `o:` decision; the question is kept in a thread beside the decision and
+ * Ask back (change-014 outcome 3): the owner asks the asker of an open `q:`
+ * decision; the question is kept in a thread beside the decision and
  * delivered as `BM-ASK` through the notice queue; the asker replies with
  * `bm_reply` (or `BM-REPLY` in its chat). The decision stays open throughout.
+ * A retired Orchestrator's `o:` decision is never askable (ADR-053 decision 1).
  * Temporary data folder, a private queue and a fake Paseo only.
  */
 
@@ -108,7 +108,6 @@ function deps(queue: DecisionAskDeps["queue"], overrides: Partial<DecisionAskDep
     redactEnv: { PASEO_PASSWORD: "hunter2-secret" },
     queue,
     workerOf: async () => WORKER,
-    orchestratorOf: async () => ORCHESTRATOR,
     ...overrides,
   };
 }
@@ -226,46 +225,47 @@ describe("decisions.ask (change-014 outcome 3)", () => {
     expect(threadOf(Q1).entries.map((entry) => entry.text)).toEqual(["First?", "Second?"]);
   });
 
-  it("finds the request's live Worker when the asker is not recorded, and the open Orchestrator for its own decision", async () => {
+  it("finds the request's live Worker when the asker is not recorded; an open Orchestrator decision an earlier build stored is refused, never sent (ADR-053 decision 1)", async () => {
     open(decision(Q1, { askedBy: { role: "worker", agentId: null } }), decision(O1));
     const { paseo, sends, queue } = world({ "wrk-2": "idle", "orch-9": "idle" });
     const asked: string[] = [];
-    const custom = deps(queue, {
-      workerOf: async (input) => (asked.push(input.requestId), "wrk-2"),
-      orchestratorOf: async () => "orch-9",
-    });
+    const custom = deps(queue, { workerOf: async (input) => (asked.push(input.requestId), "wrk-2") });
     expect((await handleDecisionsAsk({ id: Q1, text: "Q?" }, paseo, custom)).thread.entries[0]!.agentId).toBe("wrk-2");
     expect(asked).toEqual([REQUEST]);
-    expect((await handleDecisionsAsk({ id: O1, text: "O?" }, paseo, custom)).delivery).toBe("sent");
-    expect(sends.map((send) => send.id)).toEqual(["wrk-2", "orch-9"]);
-    expect(sends[1]!.text.split("\n")[1]).toBe(`decisionId: ${O1}`);
+    await expect(handleDecisionsAsk({ id: O1, text: "O?" }, paseo, custom)).rejects.toMatchObject({ code: "E_DECISION_NOT_ASKABLE" });
+    await expect(handleDecisionsAsk({ id: O1, text: "O?" }, paseo, custom)).rejects.toThrow(
+      `${O1}: the Beads Orchestrator is retired and its decisions are withdrawn; the mission's Main coordinates`,
+    );
+    expect(sends.map((send) => send.id)).toEqual(["wrk-2"]);
+    expect(threadOf(O1).entries).toEqual([]);
   });
 
   it("keeps the question when no asker can be found or the asker is gone, and says the delivery failed", async () => {
-    open(decision(Q1, { askedBy: { role: "worker", agentId: null } }), decision(O1));
+    const Q2 = `q:${REQUEST}:Q2`;
+    open(decision(Q1, { askedBy: { role: "worker", agentId: null } }), decision(Q2));
     const { paseo, sends, queue } = world({});
     const none = await handleDecisionsAsk({ id: Q1, text: "Anyone?" }, paseo, deps(queue, { workerOf: async () => null }));
     expect(none).toMatchObject({ delivery: "failed", thread: { entries: [{ by: "owner", text: "Anyone?" }] } });
     expect(none.thread.entries[0]).not.toHaveProperty("agentId");
-    // The Orchestrator was closed: the queue drops the notice, the question stays.
-    expect((await handleDecisionsAsk({ id: O1, text: "Still there?" }, paseo, deps(queue))).delivery).toBe("failed");
-    expect(threadOf(O1).entries).toHaveLength(1);
+    // The Worker that asked was closed: the queue drops the notice, the question stays.
+    expect((await handleDecisionsAsk({ id: Q2, text: "Still there?" }, paseo, deps(queue))).delivery).toBe("failed");
+    expect(threadOf(Q2).entries).toHaveLength(1);
     expect(sends).toEqual([]);
-    expect(store().get(O1)!.status).toBe("open");
+    expect(store().get(Q2)!.status).toBe("open");
   });
 
-  it("refuses a held request, a fallback incident, an override, a settled decision, an unknown id and a blank text, writing and sending nothing", async () => {
+  it("refuses a held request, a fallback incident, an override, an Orchestrator decision open or settled, a settled decision, an unknown id and a blank text, writing and sending nothing", async () => {
     const held = "h:wrk-1:perm-123";
     const fallback = "f:incident-1";
     const override = "r:9a8b7c6d";
+    const expiredOrchestrator = "o:7f1c2d3e-aaaa-bbbb-cccc-000000000002";
     const answered = answerDecision(decision(`q:${REQUEST}:Q2`), { via: "inbox", optionKey: "a", words: null, at: "2026-10-01T07:50:00.000Z" });
     if (!answered.ok) throw new Error("not answered");
-    open(decision(held), decision(fallback), decision(override), answered.decision, decision(O1, { status: "expired", settledAt: "2026-10-01T07:55:00.000Z" }));
+    open(decision(held), decision(fallback), decision(override), answered.decision, decision(O1), decision(expiredOrchestrator, { status: "expired", settledAt: "2026-10-01T07:55:00.000Z" }));
     const { paseo, sends, queue } = world();
     const ask = (id: string, text = "Why?") => rejectionCode(handleDecisionsAsk({ id, text }, paseo, deps(queue)));
-    for (const id of [held, fallback, override]) expect(await ask(id), id).toBe("E_DECISION_NOT_ASKABLE");
+    for (const id of [held, fallback, override, O1, expiredOrchestrator]) expect(await ask(id), id).toBe("E_DECISION_NOT_ASKABLE");
     expect(await ask(`q:${REQUEST}:Q2`)).toBe("E_DECISION_SETTLED");
-    expect(await ask(O1)).toBe("E_DECISION_SETTLED");
     expect(await ask(`q:${REQUEST}:Q9`)).toBe("E_DECISION_NOT_FOUND");
     open(decision(Q1));
     expect(await ask(Q1, "  \n ")).toBe("E_DECISION_ASK_INVALID");
@@ -319,11 +319,10 @@ describe("bm_reply (change-014 outcome 3)", () => {
     expect(existsSync(join(home, "decisions", THREADS_DIR_NAME))).toBe(false);
   });
 
-  it("is served at the Worker's endpoint beside its block tool, and the Orchestrator replies about its own o: decision", async () => {
+  it("is served at the Worker's endpoint beside its block tool; nobody replies about a retired Orchestrator's o: decision", async () => {
     open(decision(Q1), decision(O1));
     const { paseo, queue } = world();
     await handleDecisionsAsk({ id: Q1, text: "Q?" }, paseo, deps(queue));
-    await handleDecisionsAsk({ id: O1, text: "O?" }, paseo, deps(queue));
     const call = (name: string, args: unknown) => ({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
     const viaEndpoint = await answerWithServerTools("worker", call("bm_reply", { decisionId: Q1, text: "Because." }), workerTools());
     expect(viaEndpoint).toMatchObject({ result: { content: [{ type: "text" }] } });
@@ -332,11 +331,9 @@ describe("bm_reply (change-014 outcome 3)", () => {
     const report = await answerWithServerTools("worker", call("bm_report", { requestId: REQUEST, phase: "received", tier: { level: "Small" }, buildAndTests: "not run" }), workerTools());
     expect((report as { result: { content: Array<{ text: string }> } }).result.content[0]!.text).toContain("BM-REPORT");
 
-    const orchestrator = createOrchestratorTools({ env: { PASEO_BM_HOME: home }, homedir: () => root, redactEnv: {}, now: () => NOW });
-    orchestrator.usePaseo({ agents: { list: async () => ({ entries: [] }) }, workspaces: { list: async () => ({ entries: [] }) } });
-    expect((await orchestrator.call("bm_reply", { decisionId: Q1, text: "Not mine." })).ok).toBe(false);
-    expect(await orchestrator.call("bm_reply", { decisionId: O1, text: "Because the loop guard is close." })).toMatchObject({ ok: true });
-    expect(threadOf(O1).entries.map((entry) => entry.by)).toEqual(["owner", "asker"]);
+    // AskableKind is `question` only: an o: id is refused whoever replies, and its thread stays empty.
+    expect(replyToDecision({ decisionId: O1, text: "Because the loop guard is close." }, { home, kind: "question" })).toMatchObject({ ok: false });
+    expect(threadOf(O1).entries).toEqual([]);
     expect(threadOf(Q1).entries.map((entry) => entry.by)).toEqual(["owner", "asker"]);
   });
 });
@@ -350,7 +347,8 @@ describe("BM-REPLY in the Worker's own chat (an agent created before bm_reply)",
     expect(replyLineOf(`BM-REPLY ${Q1}`)).toBeNull();
     expect(replyLineOf("BM-REPLY h:a:b because")).toBeNull();
     expect(replyLineOf(`Thinking.\nBM-REPLY ${Q1}\nx`)).toBeNull();
-    expect(askableKindOf(O1)).toBe("orchestrator");
+    expect(askableKindOf(O1)).toBeNull();
+    expect(replyLineOf(`BM-REPLY ${O1}\nBecause.`)).toBeNull();
 
     open(decision(Q1));
     const { paseo, queue } = world();

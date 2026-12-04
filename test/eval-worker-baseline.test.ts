@@ -19,12 +19,11 @@ const tokensOf = (characters: number) => Math.ceil(characters / 3.6);
 
 const WORKER_MD = readFileSync(fileURLToPath(new URL("../plugin/roles/worker.md", import.meta.url)), "utf8");
 
-/** A typical mission Worker: bound, in a placement, under the action boundary, with no precedent. */
+/** A typical mission Worker: bound, in a placement, with no precedent (ADR-053 decision 4: no action boundary line). */
 const RUNTIME_FACTS = runtimeFactsText("worker", {
   bound: true,
   reviewCap: { maxRereviews: 3, callsPerBatch: 3 },
   integration: { branch: "m/SHOP/back", target: "develop", push: false },
-  actionBoundary: { on: true, modeId: "default" },
 });
 
 const REQUEST = "Add an export button to the invoices page that downloads the listed invoices as a CSV file. Keep the existing filters applied to what is exported, and show an empty state when nothing is listed.";
@@ -48,10 +47,10 @@ const TOOL_FACES = JSON.stringify(boundToolFacesFor("worker"));
 
 const parts = { "plugin/roles/worker.md": WORKER_MD, "Runtime facts": RUNTIME_FACTS, "brief at the full memory budget": BRIEF, "the bm_ tool faces": TOOL_FACES } as const;
 
-/** The ratchet (ADR-045 decision 11): each part and the total, in characters, at the figures after the trim; a higher figure is a decision, not a drift. */
+/** The ratchet (ADR-045 decision 11): each part and the total, in characters, at the figures after the trim; a higher figure is a decision, not a drift. ADR-052 lowered the role's; ADR-053 decision 4 removed the `Action boundary` line and its scratch-folder clause. */
 const CEILINGS: Readonly<Record<keyof typeof parts, number>> = {
-  "plugin/roles/worker.md": 16_800,
-  "Runtime facts": 230,
+  "plugin/roles/worker.md": 12_300,
+  "Runtime facts": 310,
   "brief at the full memory budget": 6_650,
   "the bm_ tool faces": 20_300,
 };

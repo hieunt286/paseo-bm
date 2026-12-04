@@ -1,27 +1,33 @@
 import { z } from "zod";
-import type { TokenCoverage } from "./eval-metrics/tokens";
 
 /**
- * Settings → Coordination (autonomy design §G.7, ADR-021): how the
- * Orchestrator coordinates a project's agents. Phase 2 has one setting, how
- * often it advises (`advice.everyFinished`); Phase 3 adds the compaction and
- * handoff fields to the same file (bead `7gxw.9`, change-008 C2), and the
- * review settings (delivery line design §5.6: `review.maxRereviews` and
- * `review.callsPerBatch`, which replaced the review budget per tier), each
- * with its own member in `coordinationChangeSchema`; Missions Phase 2 adds
- * the governor's thresholds, `governor.*` (missions design §9.2, §9.3).
+ * Settings → Coordination (autonomy design §G.7, ADR-021; ADR-053 decision 8):
+ * the owner's switches over how the plugin coordinates a mission's agents —
+ * the supervised line (`line.supervised`), archiving finished agents
+ * (`cleanup.archive`) and the rollover size (`rollover.contextTokens`). Each
+ * has its own member in `liveCoordinationChangeSchema`.
+ *
+ * Every other figure is a constant at the value it had as a setting's default
+ * (`CONSTANT_COORDINATION_KEYS`, ADR-053 decision 8): a Main's compaction
+ * (`main.*`), the review cap (`review.*`), the other rollover figures, the
+ * maintenance ceiling, CI (off) and the days before archiving. The plugin's
+ * own readers still read one `CoordinationSettings` (`DEFAULT_COORDINATION_SETTINGS`
+ * with the owner's three switches in it); the owner's RPCs show only the
+ * switches (`OwnerCoordinationSettings`).
  *
  * Kept in `<data folder>/coordination/settings.json`
  * (`server/coordination-store.ts`) and read and set by the owner's RPCs
  * `coordination.settings` and `coordination.set` (`server/coordination-rpc.ts`).
- * No agent tool writes them:
- * the Orchestrator can only propose a change, as a decision whose option
- * carries the change (§G.4; PRD REQ-128, REQ-136 c). The one write that is not
- * the owner's is the A-12 guard's (`server/coordination-guard.ts`, §G.3): it
- * can only switch compaction or handoff **off**, never on and never a figure.
+ * No agent tool writes them, and the owner's `set` is the one write.
  *
- * Also here, pure: the crossing rule the threshold event reads
- * (`compactCrossingOf`, `handoffCrossingOf`; change-008 C1, C2).
+ * A rollback to 0.9.0 reads what the owner had (simplification plan §4 item 7):
+ * a write carries every stored section it does not own through unchanged —
+ * the constants' stored values among them, and the `advice`, `governor` and
+ * `guard` sections only 0.9.0 reads — writes `compact.enabled` and
+ * `handoff.enabled` false, and writes the rollover section in full at this
+ * build's defaults (`coordinationBodyWith`).
+ *
+ * Also here, pure: a Main's crossing rule (`mainContextCrossingOf`).
  *
  * This module is `shared/`, so it stays free of Node and React Native imports.
  */
@@ -37,346 +43,310 @@ export interface CoordinationBounds {
   readonly whole: boolean;
 }
 
-/**
- * `advice.everyFinished`: after this many of a project's requests had
- * finished since its last advice, the Orchestrator reviewed that project's
- * figures and advised (§G.4). 0 turned advice off. Retired (ADR-029 decision
- * 9; the governor's `mission.review` is the periodic review): still stored,
- * read and accepted by `coordination.set` with these bounds, so no file or
- * caller breaks, but nothing reads it and Settings no longer shows it.
- */
-export const ADVICE_EVERY_FINISHED = { min: 0, max: 50, default: 5 } as const;
-
-// ── Phase 3: compaction and handoff (§G.5–§G.7) ────────────────────────────
-// The defaults were derived at the Phase 3 start (bead `7gxw.1`, baseline
-// report §6): each role's p75 of tokens read per turn and the request p80,
-// rounded to two significant figures. The bounds are bounds, not advice: the
-// lowest is about two model calls of a Claude turn, the highest far above
-// anything the field has seen.
-
-/** `compact.managerTokensPerTurn`: a Manager's Claude turn that reads this many tokens is a compaction candidate. */
-export const COMPACT_MANAGER_TOKENS_PER_TURN: CoordinationBounds = { min: 50_000, max: 100_000_000, default: 390_000, whole: true };
-/** `compact.workerTokensPerTurn`: the same for a Worker's Claude turn. */
-export const COMPACT_WORKER_TOKENS_PER_TURN: CoordinationBounds = { min: 50_000, max: 100_000_000, default: 5_700_000, whole: true };
-/** `compact.contextShare`: a turn whose context fills this share of its window is a candidate, where the provider reports it. */
-export const COMPACT_CONTEXT_SHARE: CoordinationBounds = { min: 0.1, max: 0.9, default: 0.5, whole: false };
-/** `compact.maxPerAgent`: compactions of one agent, at most. */
-export const COMPACT_MAX_PER_AGENT: CoordinationBounds = { min: 1, max: 5, default: 2, whole: true };
-/** `handoff.requestTokens`: a request whose tokens read, since it started or its last handoff, reach this is a handoff candidate. */
-export const HANDOFF_REQUEST_TOKENS: CoordinationBounds = { min: 10_000_000, max: 1_000_000_000, default: 150_000_000, whole: true };
-/** `handoff.maxPerRequest`: handoffs of one request, at most. */
-export const HANDOFF_MAX_PER_REQUEST: CoordinationBounds = { min: 1, max: 5, default: 2, whole: true };
+// ── A Main's compaction (mission runtime design §3.2), constant ─────────────
 /**
  * A Main's context (mission runtime design §3.2): compacted in place when its
- * real context — the turn's `contextUsed` — fills `main.contextShare` of its
- * window or reaches `main.contextTokens`, whichever comes first (delivery line
+ * real context — the turn's `contextUsed` — fills `MAIN_CONTEXT_SHARE` of its
+ * window or reaches `MAIN_CONTEXT_TOKENS`, whichever comes first (delivery line
  * design §18.4); a new Main only when it stays at the hard figure after a
- * compaction (§3.5).
+ * compaction (§3.5). Constants since ADR-053 decision 8 (`main.*`).
  */
-export const MAIN_CONTEXT_SHARE: CoordinationBounds = { min: 0.3, max: 0.9, default: 0.6, whole: false };
-export const MAIN_CONTEXT_TOKENS: CoordinationBounds = { min: 50_000, max: 2_000_000, default: 150_000, whole: true };
-export const MAIN_HARD_SHARE: CoordinationBounds = { min: 0.35, max: 0.95, default: 0.85, whole: false };
+export const MAIN_CONTEXT_SHARE = 0.6;
+export const MAIN_CONTEXT_TOKENS = 150_000;
+export const MAIN_HARD_SHARE = 0.85;
 
-// ── The review settings (delivery line design §5.2, §5.3, §5.6) ────────────
-// Two figures replace the review budget per tier: how many re-reviews a batch
-// may have while it converges, and what each milestone batch adds to the
-// request's cap (`reviewCapOf`, `shared/orchestrator-rules.ts`). The old
-// `review.smallBudget`, `review.mediumBudget` and `review.largeBudget` are
-// ignored on read, dropped by the next write and refused by
-// `coordination.set` (`RETIRED_COORDINATION_KEYS`); `version` stays 1.
-
+// ── The review cap (delivery line design §5.2, §5.3), constant ─────────────
 /**
- * `review.maxRereviews`: the re-reviews one batch may have while its blocking
- * findings fall (delivery line design §5.2). At the field rates K = 3 leaves
- * 2.6 % of batches unconverged by chance.
+ * The re-reviews one batch may have while its blocking findings fall
+ * (delivery line design §5.2), and the review calls one milestone batch is
+ * paid for in the request's cap (§5.3: `reviewCapOf`). Constants since ADR-053
+ * decision 8 (`review.*`): review of Medium and Large work is always on.
  */
-export const REVIEW_MAX_REREVIEWS: CoordinationBounds = { min: 1, max: 6, default: 3, whole: true };
-/**
- * `review.callsPerBatch`: the review calls one milestone batch is paid for in
- * the request's cap (delivery line design §5.3: `reviewCapOf`). The default is
- * the p92 calls of one batch at the field rates.
- */
-export const REVIEW_CALLS_PER_BATCH: CoordinationBounds = { min: 2, max: 6, default: 3, whole: true };
+export const REVIEW_MAX_REREVIEWS = 3;
+export const REVIEW_CALLS_PER_BATCH = 3;
 
 // ── Size rollover (delivery line design §2.6) ───────────────────────────────
-// A request rolls over to a continuation at these figures; the defaults come
-// from the field's first `finished` (2026-10-15 → 20). `rollover.enabled` is
-// the owner's switch; at `ceilingFactor` × a figure the notice is `now`.
+// A request rolls over to a continuation at these figures; at
+// `ROLLOVER_CEILING_FACTOR` × a figure the notice is `now`. Only the context
+// figure is the owner's (ADR-053 decision 8); rollover is always on.
 
-/** `rollover.beads`: beads closed in the request. */
-export const ROLLOVER_BEADS: CoordinationBounds = { min: 3, max: 100, default: 15, whole: true };
-/** `rollover.turns`: the request's recorded Worker turns. */
-export const ROLLOVER_TURNS: CoordinationBounds = { min: 10, max: 500, default: 40, whole: true };
-/** `rollover.tokens`: the request's tokens read. */
-export const ROLLOVER_TOKENS: CoordinationBounds = { min: 10_000_000, max: 1_000_000_000, default: 50_000_000, whole: true };
+/** Beads closed in the request (constant, was `rollover.beads`). */
+export const ROLLOVER_BEADS = 15;
+/** The request's recorded Worker turns (constant, was `rollover.turns`). */
+export const ROLLOVER_TURNS = 40;
+/** The request's tokens read (constant, was `rollover.tokens`). */
+export const ROLLOVER_TOKENS = 50_000_000;
 /**
  * `rollover.contextTokens` (ADR-036, delivery line design §17.3): the Worker's
- * real context at a recorded turn's end — that turn's own `contextUsed`, never
- * a sum over turns.
+ * real context — at a recorded turn's end that turn's own `contextUsed`, never
+ * a sum over turns; during a running turn the context Paseo shows for it
+ * (ADR-053 decision 6). 120,000 since ADR-053 (180,000 before).
  */
-export const ROLLOVER_CONTEXT_TOKENS: CoordinationBounds = { min: 100_000, max: 900_000, default: 180_000, whole: true };
-/** `rollover.ceilingFactor`: where the soft rollover becomes `now`. */
-export const ROLLOVER_CEILING_FACTOR: CoordinationBounds = { min: 1.5, max: 5, default: 2, whole: false };
+export const ROLLOVER_CONTEXT_TOKENS: CoordinationBounds = { min: 100_000, max: 900_000, default: 120_000, whole: true };
+/** Where the soft rollover becomes `now`: 1.5, so `now` comes at 180,000 of context (ADR-053 decision 6; constant, was `rollover.ceilingFactor`). */
+export const ROLLOVER_CEILING_FACTOR = 1.5;
+/**
+ * `rollover.defaultsVersion`: the rollover defaults a file was written under,
+ * always this build's when it writes; absent in a file an older build wrote,
+ * which reads as 1. Not a setting: it only tells the owner's figures from the
+ * plugin's.
+ */
+export const ROLLOVER_DEFAULTS_VERSION = 2;
+/**
+ * The defaults of `rollover.defaultsVersion` 1. The owner never changed the
+ * coordination settings (simplification plan §2), so in a file written under
+ * them a value equal to its old default was written by the plugin, not chosen:
+ * it reads as this build's default. Any other stored value is kept.
+ */
+export const ROLLOVER_FIRST_DEFAULTS = { contextTokens: 180_000, ceilingFactor: 2 } as const;
 
-// ── The maintenance ceiling (delivery line design §6.6) ─────────────────────
+// ── The maintenance ceiling (delivery line design §6.6), constant ──────────
 
 /**
- * `maintenance.ceilingFactor`: a pending compaction or handoff whose figure
- * reaches this × its threshold runs at the next turn end without the
- * safe-point and quiet-queue checks (`atMaintenanceCeiling`).
+ * A Main's pending compaction whose figure reaches this × its threshold runs
+ * at the next turn end without the quiet-queue check (`atMaintenanceCeiling`).
+ * Constant since ADR-053 decision 8 (was `maintenance.ceilingFactor`).
  */
-export const MAINTENANCE_CEILING_FACTOR: CoordinationBounds = { min: 1.5, max: 5, default: 2, whole: false };
+export const MAINTENANCE_CEILING_FACTOR = 2;
+
+const MINUTE_MS = 60_000;
+
+/**
+ * The check window of each intervention kind (autonomy design §G.3), keyed as
+ * `INTERVENTION_KINDS` of `interventions.ts`. `correct` waits for the next
+ * report, at most an hour; `compact` for three turns, at most an hour from
+ * its `/compact` (or from the entry, while that has not gone out). A pending
+ * compaction waits for a safe point as long as its window
+ * (`SAFE_POINT_WAIT_MS`).
+ */
+export const INTERVENTION_WINDOW_MS: Readonly<Record<"answer" | "unblock" | "correct" | "stop" | "compact" | "handoff" | "advice" | "govern", number>> = {
+  answer: 10 * MINUTE_MS,
+  unblock: 15 * MINUTE_MS,
+  correct: 60 * MINUTE_MS,
+  stop: 2 * MINUTE_MS,
+  compact: 60 * MINUTE_MS,
+  handoff: 60 * MINUTE_MS,
+  advice: 7 * 24 * 60 * MINUTE_MS,
+  // The governor's default window (`governor.windowMinutes`): it checks again then (missions design §9.3).
+  govern: 30 * MINUTE_MS,
+};
+
+/**
+ * Delivery line design §6.6: a pending compaction or handoff that has waited
+ * this long — half its window, 30 minutes — runs at its target's next turn
+ * end without the safe-point and quiet-queue checks. A `BM-ROLLOVER soft`
+ * that has waited `rollover` (30 minutes) without the request rolling over
+ * becomes `BM-ROLLOVER now` (§2.6, ADR-051 decision 2).
+ */
+export const MAINTENANCE_WAIT_MS: Readonly<Record<"compact" | "handoff" | "rollover", number>> = {
+  compact: INTERVENTION_WINDOW_MS.compact / 2,
+  handoff: INTERVENTION_WINDOW_MS.handoff / 2,
+  rollover: 30 * MINUTE_MS,
+};
 
 // ── Archiving finished agents (ADR-049, delivery line design §20.1) ─────────
 
 /**
- * `cleanup.idleDays`: the days a finished Worker or Reviewer must have been
- * left alone — neither its activity nor the owner's last message to it newer —
- * before paseo-bm archives it (`server/agent-cleanup.ts`).
+ * The days a finished Worker or Reviewer must have been left alone — neither
+ * its activity nor the owner's last message to it newer — before paseo-bm
+ * archives it (`server/agent-cleanup.ts`). Constant since ADR-053 decision 8
+ * (was `cleanup.idleDays`); `cleanup.archive` stays the owner's switch.
  */
-export const CLEANUP_IDLE_DAYS: CoordinationBounds = { min: 1, max: 30, default: 3, whole: true };
+export const CLEANUP_IDLE_DAYS = 3;
 
-// ── CI (ADR-036, delivery line design §17.1) ────────────────────────────────
+// ── CI (ADR-036, delivery line design §17.1), constant off ─────────────────
 
 /**
- * `integration.ci`: `off` (the default) — a pipeline is never evidence nor
- * shown, the report's `ci` is ignored, the governor has no `ciRed`, and
- * verified is a check paseo-bm detected; `on` — ADR-035 decision 3's reading
- * of CI (delivery line design §4.5, §4.6).
+ * `integration.ci`, off since ADR-053 decision 8: a pipeline is never
+ * evidence nor shown, the report's `ci` is ignored, and verified is a check
+ * paseo-bm detected. The `on` reading of ADR-035 decision 3 is still typed
+ * for a stored mission state and for the modules that take the mode.
  */
 export const INTEGRATION_CI_MODES = ["off", "on"] as const;
 export type IntegrationCi = (typeof INTEGRATION_CI_MODES)[number];
 
-/** Whether the owner's settings read CI (`integration.ci` on); off for settings without it. */
-export function ciUsed(settings: { integration?: { ci: IntegrationCi } } | null | undefined): boolean {
-  return settings?.integration?.ci === "on";
-}
-
-// ── Missions Phase 2: the governor's thresholds (missions design §9.2, §9.3) ──
-// The defaults are the design's table. Each figure crosses at its threshold
-// as `governorFiguresOf` (`server/governor-figures.ts`) compares it: "2
-// Workers on one file" and "1 dropped delivery" are reached (≥), "> 3" and
-// "> 15" are passed (>). The bounds are bounds, not advice.
-
-/**
- * The governor's settings, `governor.<name>`: each figure's threshold, the
- * age of a card that counts as stuck, the budget share that crosses, and the
- * window after a nudge before a re-plan is due (30 minutes and 5 more Main
- * turns).
- */
-export const GOVERNOR_BOUNDS = {
-  /** mess: live Workers of one mission writing one file in 24 hours, reached. */
-  writersPerFile: { min: 2, max: 10, default: 2, whole: true },
-  /** mess: live Workers of one mission in one repo, passed (or above `charter.budget.workers`). */
-  workersPerRepo: { min: 1, max: 20, default: 3, whole: true },
-  /** mess: re-asks of one question subject in a request, reached. */
-  reAsks: { min: 1, max: 10, default: 2, whole: true },
-  /** mess: dropped deliveries of the mission in 24 hours, reached. */
-  dropped: { min: 1, max: 50, default: 1, whole: true },
-  /** overengineering: process documents written per done criterion, passed. */
-  processDocsPerCriterion: { min: 1, max: 50, default: 3, whole: true },
-  /** overengineering: beads created per finished request, passed. */
-  beadsPerRequest: { min: 1, max: 200, default: 15, whole: true },
-  /** overengineering: requests whose tier was raised after `received`, reached. */
-  tierRaised: { min: 1, max: 50, default: 2, whole: true },
-  /** overengineering: requests with their review budget exhausted, reached. */
-  reviewExhausted: { min: 1, max: 50, default: 2, whole: true },
-  /** overengineering: open owner approvals of the mission, passed. */
-  openApprovals: { min: 1, max: 100, default: 8, whole: true },
-  /** drift: the Main's turns since a done criterion last changed state, passed. */
-  mainTurnsSinceCriterion: { min: 5, max: 1_000, default: 40, whole: true },
-  /** drift: finished requests since a done criterion last changed state, passed. */
-  finishedSinceCriterion: { min: 1, max: 100, default: 6, whole: true },
-  /** drift: requests or links in repos outside the charter, reached. */
-  outsideCharter: { min: 1, max: 50, default: 1, whole: true },
-  /** stuck: an open card older than this many hours counts. */
-  cardAgeHours: { min: 1, max: 168, default: 24, whole: true },
-  // The line's figures (delivery line design §4.9).
-  /** mess: hours a mission's worktree stayed dirty with no live Worker after its last finished request, reached. */
-  uncommittedHours: { min: 1, max: 168, default: 4, whole: true },
-  /** stuck: hours a mission branch stayed ahead of its integration branch with no merge request, reached. */
-  unpushedHours: { min: 1, max: 720, default: 24, whole: true },
-  /** stuck: minutes a merge request's CI stayed red, reached. */
-  ciRedMinutes: { min: 5, max: 1_440, default: 30, whole: true },
-  /** drift: commits a mission branch is behind its integration branch, reached. */
-  behindCommits: { min: 5, max: 1_000, default: 50, whole: true },
-  /** budget: the share of a `charter.budget` field used, in percent, reached. */
-  budgetPercent: { min: 50, max: 200, default: 100, whole: true },
-  /** The ladder (§9.3): minutes after a nudge before a re-plan is due … */
-  windowMinutes: { min: 5, max: 1_440, default: 30, whole: true },
-  /** … and the Main's turns after it, both. */
-  windowTurns: { min: 1, max: 100, default: 5, whole: true },
-  // The command pools, per mission in 24 hours (delivery line design §8.1): no kind spends another's.
-  /** Code nudges (the ladder's step 2). */
-  quotaCodeNudge: { min: 1, max: 50, default: 6, whole: true },
-  /** Re-plans (`bm_govern` step `replan`). */
-  quotaReplan: { min: 1, max: 20, default: 3, whole: true },
-  /** Arbitrations, charged to each mission told. */
-  quotaArbitrate: { min: 1, max: 20, default: 4, whole: true },
-  /** Every other governor command (model nudges, and entries stored before the pools). */
-  quotaOther: { min: 1, max: 20, default: 4, whole: true },
-} as const satisfies Record<string, CoordinationBounds>;
-export type GovernorSetting = keyof typeof GOVERNOR_BOUNDS;
-/** Every governor setting, in the order of the design's table. */
-export const GOVERNOR_SETTINGS = Object.keys(GOVERNOR_BOUNDS) as GovernorSetting[];
-export type GovernorKey = `governor.${GovernorSetting}`;
-export type GovernorSettings = Readonly<Record<GovernorSetting, number>>;
-
 /**
  * The providers the compaction spike passed (§G.5 Verified, bead `7gxw.8`):
  * Claude with a focus, Codex and OpenCode with a bare `/compact`. None needs
- * the fallback. `compact.enabled` switches compaction for these; any other
- * provider never compacts.
+ * the fallback. A Main on one of these is compacted; any other provider never
+ * compacts.
  */
 export const COMPACTION_PROVIDERS = ["claude", "codex", "opencode"] as const;
-
-/** The two mechanisms the Orchestrator may start on its own initiative, each switched on its own (ADR-021). */
-export const COORDINATION_MECHANISMS = ["compact", "handoff"] as const;
-export type CoordinationMechanism = (typeof COORDINATION_MECHANISMS)[number];
 
 function boundedSchema(bounds: CoordinationBounds) {
   const number = z.number().min(bounds.min).max(bounds.max);
   return bounds.whole ? number.int() : number;
 }
 
-export const adviceEveryFinishedSchema = z
-  .number()
-  .int()
-  .min(ADVICE_EVERY_FINISHED.min)
-  .max(ADVICE_EVERY_FINISHED.max);
-
-const compactSchema = z.object({
-  enabled: z.boolean(),
-  managerTokensPerTurn: boundedSchema(COMPACT_MANAGER_TOKENS_PER_TURN),
-  workerTokensPerTurn: boundedSchema(COMPACT_WORKER_TOKENS_PER_TURN),
-  contextShare: boundedSchema(COMPACT_CONTEXT_SHARE),
-  maxPerAgent: boundedSchema(COMPACT_MAX_PER_AGENT),
-});
-
-const handoffSchema = z.object({
-  enabled: z.boolean(),
-  requestTokens: boundedSchema(HANDOFF_REQUEST_TOKENS),
-  maxPerRequest: boundedSchema(HANDOFF_MAX_PER_REQUEST),
-});
-
-const mainSchema = z.object({
-  compact: z.boolean(),
-  contextShare: boundedSchema(MAIN_CONTEXT_SHARE),
-  contextTokens: boundedSchema(MAIN_CONTEXT_TOKENS),
-  hardShare: boundedSchema(MAIN_HARD_SHARE),
-});
-
-const reviewSchema = z.object({
-  maxRereviews: boundedSchema(REVIEW_MAX_REREVIEWS),
-  callsPerBatch: boundedSchema(REVIEW_CALLS_PER_BATCH),
-});
-
-const rolloverSchema = z.object({
-  enabled: z.boolean(),
-  beads: boundedSchema(ROLLOVER_BEADS),
-  turns: boundedSchema(ROLLOVER_TURNS),
-  tokens: boundedSchema(ROLLOVER_TOKENS),
-  contextTokens: boundedSchema(ROLLOVER_CONTEXT_TOKENS),
-  ceilingFactor: boundedSchema(ROLLOVER_CEILING_FACTOR),
-});
-
-const maintenanceSchema = z.object({
-  ceilingFactor: boundedSchema(MAINTENANCE_CEILING_FACTOR),
-});
-
-const integrationSchema = z.object({ ci: z.enum(INTEGRATION_CI_MODES) });
+/**
+ * `compact` and `handoff` as this build reads and writes them: their switch
+ * alone, always false (ADR-053 decision 6). Kept in the file so a rollback to
+ * 0.9.0 reads them off rather than at its defaults, which were on.
+ */
+const RETIRED_MECHANISM = { enabled: false } as const;
 
 /**
- * `line.supervised` (ADR-045, The switch; mission line plan §5.12): on by
- * default. Off, for every mission: held entries start on `finished` alone, the
- * sequential slot refuses nothing and reports are delivered normally. The gate
- * is still recorded, and a local merge still needs its grant and a passed gate.
+ * The settings in effect, as the plugin's own readers read them: the
+ * constants of ADR-053 decision 8 and the owner's three switches
+ * (`line.supervised`, `cleanup.archive`, `rollover.contextTokens`). Only
+ * `coordinationSettingsOf` builds one.
  */
-const lineSchema = z.object({ supervised: z.boolean() });
+export interface CoordinationSettings {
+  readonly compact: { readonly enabled: false };
+  readonly handoff: { readonly enabled: false };
+  readonly main: { readonly compact: true; readonly contextShare: number; readonly contextTokens: number; readonly hardShare: number };
+  readonly review: { readonly maxRereviews: number; readonly callsPerBatch: number };
+  readonly rollover: {
+    readonly enabled: true;
+    readonly beads: number;
+    readonly turns: number;
+    readonly tokens: number;
+    readonly contextTokens: number;
+    readonly ceilingFactor: number;
+    readonly defaultsVersion: number;
+  };
+  readonly maintenance: { readonly ceilingFactor: number };
+  readonly integration: { readonly ci: "off" };
+  readonly line: { readonly supervised: boolean };
+  readonly cleanup: { readonly archive: boolean; readonly idleDays: number };
+}
 
-/**
- * `cleanup.archive` (ADR-049, delivery line design §20.1): on by default. On,
- * at most once an hour, paseo-bm archives the Workers and Reviewers finished
- * for good and left alone for `cleanup.idleDays`; off, it archives nothing.
- * Nothing is ever deleted.
- */
-const cleanupSchema = z.object({ archive: z.boolean(), idleDays: boundedSchema(CLEANUP_IDLE_DAYS) });
-
-/**
- * What the plugin keeps beside a mechanism's switch for the A-12 guard
- * (§G.3): `countsFrom` — A-12 counts only the entries recorded from this time,
- * when the owner last turned the mechanism on (null: every entry); and
- * `switchedOff` — when the guard switched it off and on what figures (met of
- * the last `checked` entries), null while the owner's own switch holds. The
- * owner never sets these: turning the mechanism on or off sets them.
- */
-export const switchGuardSchema = z.object({
-  countsFrom: z.string().nullable(),
-  switchedOff: z
-    .object({ at: z.string(), met: z.number().int().nonnegative(), checked: z.number().int().positive() })
-    .nullable(),
-});
-export type SwitchGuard = z.infer<typeof switchGuardSchema>;
-
-const governorSchema = z.object(
-  Object.fromEntries(GOVERNOR_SETTINGS.map((name) => [name, boundedSchema(GOVERNOR_BOUNDS[name])])) as Record<GovernorSetting, z.ZodNumber>,
-);
-
-/** Every setting, each in its bounds. */
-export const coordinationSettingsSchema = z.object({
-  advice: z.object({ everyFinished: adviceEveryFinishedSchema }),
-  compact: compactSchema,
-  handoff: handoffSchema,
-  main: mainSchema,
-  review: reviewSchema,
-  rollover: rolloverSchema,
-  maintenance: maintenanceSchema,
-  integration: integrationSchema,
-  line: lineSchema,
-  cleanup: cleanupSchema,
-  governor: governorSchema,
-  guard: z.object({ compact: switchGuardSchema, handoff: switchGuardSchema }),
-});
-export type CoordinationSettings = z.infer<typeof coordinationSettingsSchema>;
-
-const NO_GUARD: SwitchGuard = { countsFrom: null, switchedOff: null };
-
-/** What a missing file, a missing setting or one out of its bounds reads as. */
+/** What a missing file, or a missing or out-of-bounds switch, reads as: every constant, and each switch at its default. */
 export const DEFAULT_COORDINATION_SETTINGS: CoordinationSettings = {
-  advice: { everyFinished: ADVICE_EVERY_FINISHED.default },
-  compact: {
+  compact: RETIRED_MECHANISM,
+  handoff: RETIRED_MECHANISM,
+  main: { compact: true, contextShare: MAIN_CONTEXT_SHARE, contextTokens: MAIN_CONTEXT_TOKENS, hardShare: MAIN_HARD_SHARE },
+  review: { maxRereviews: REVIEW_MAX_REREVIEWS, callsPerBatch: REVIEW_CALLS_PER_BATCH },
+  rollover: {
     enabled: true,
-    managerTokensPerTurn: COMPACT_MANAGER_TOKENS_PER_TURN.default,
-    workerTokensPerTurn: COMPACT_WORKER_TOKENS_PER_TURN.default,
-    contextShare: COMPACT_CONTEXT_SHARE.default,
-    maxPerAgent: COMPACT_MAX_PER_AGENT.default,
+    beads: ROLLOVER_BEADS,
+    turns: ROLLOVER_TURNS,
+    tokens: ROLLOVER_TOKENS,
+    contextTokens: ROLLOVER_CONTEXT_TOKENS.default,
+    ceilingFactor: ROLLOVER_CEILING_FACTOR,
+    defaultsVersion: ROLLOVER_DEFAULTS_VERSION,
   },
-  handoff: {
-    enabled: true,
-    requestTokens: HANDOFF_REQUEST_TOKENS.default,
-    maxPerRequest: HANDOFF_MAX_PER_REQUEST.default,
-  },
-  main: { compact: true, contextShare: MAIN_CONTEXT_SHARE.default, contextTokens: MAIN_CONTEXT_TOKENS.default, hardShare: MAIN_HARD_SHARE.default },
-  review: {
-    maxRereviews: REVIEW_MAX_REREVIEWS.default,
-    callsPerBatch: REVIEW_CALLS_PER_BATCH.default,
-  },
-  rollover: { enabled: true, beads: ROLLOVER_BEADS.default, turns: ROLLOVER_TURNS.default, tokens: ROLLOVER_TOKENS.default, contextTokens: ROLLOVER_CONTEXT_TOKENS.default, ceilingFactor: ROLLOVER_CEILING_FACTOR.default },
-  maintenance: { ceilingFactor: MAINTENANCE_CEILING_FACTOR.default },
+  maintenance: { ceilingFactor: MAINTENANCE_CEILING_FACTOR },
   integration: { ci: "off" },
   line: { supervised: true },
-  cleanup: { archive: true, idleDays: CLEANUP_IDLE_DAYS.default },
-  governor: Object.fromEntries(GOVERNOR_SETTINGS.map((name) => [name, GOVERNOR_BOUNDS[name].default])) as Record<GovernorSetting, number>,
-  guard: { compact: NO_GUARD, handoff: NO_GUARD },
+  cleanup: { archive: true, idleDays: CLEANUP_IDLE_DAYS },
 };
 
 /**
- * The settings this build no longer has (delivery line design §5.6): a stored
- * file's values for them are ignored and dropped by the next write,
- * `coordination.set` refuses them, and a stored prepared change on one applies
- * nothing ("this setting no longer exists").
+ * The owner's settings (ADR-053 decision 8), as `coordination.settings` and
+ * `coordination.set` show them:
+ *
+ * - `line.supervised` (ADR-045, The switch; mission line plan §5.12): on by
+ *   default. Off, for every mission: held entries start on `finished` alone,
+ *   the sequential slot refuses nothing and reports are delivered normally.
+ *   The gate is still recorded, and a local merge still needs its grant and a
+ *   passed gate.
+ * - `cleanup.archive` (ADR-049, delivery line design §20.1): on by default.
+ *   On, at most once an hour, paseo-bm archives the Workers and Reviewers
+ *   finished for good and left alone for `CLEANUP_IDLE_DAYS`; off, it
+ *   archives nothing. Nothing is ever deleted.
+ * - `rollover.contextTokens`: the rollover size, in `ROLLOVER_CONTEXT_TOKENS`.
  */
-export const RETIRED_COORDINATION_KEYS = ["review.smallBudget", "review.mediumBudget", "review.largeBudget"] as const;
+export const ownerCoordinationSettingsSchema = z.object({
+  line: z.object({ supervised: z.boolean() }),
+  cleanup: z.object({ archive: z.boolean() }),
+  rollover: z.object({ contextTokens: boundedSchema(ROLLOVER_CONTEXT_TOKENS) }),
+});
+export type OwnerCoordinationSettings = z.infer<typeof ownerCoordinationSettingsSchema>;
+
+/** The owner's switches of the settings in effect. Pure. */
+export function ownerCoordinationOf(settings: CoordinationSettings): OwnerCoordinationSettings {
+  return {
+    line: { supervised: settings.line.supervised },
+    cleanup: { archive: settings.cleanup.archive },
+    rollover: { contextTokens: settings.rollover.contextTokens },
+  };
+}
+
+/**
+ * The keys that became constants (ADR-053 decision 8), each at the value its
+ * default had. A stored file's values for them are not read; a write carries
+ * them through unchanged, so a rollback to 0.9.0 reads what it had (plan §4
+ * item 7); `coordination.set` refuses them, naming the constant, and a stored
+ * prepared change on one still parses and applies nothing.
+ */
+export const CONSTANT_COORDINATION_VALUES = {
+  "main.compact": true,
+  "main.contextShare": MAIN_CONTEXT_SHARE,
+  "main.contextTokens": MAIN_CONTEXT_TOKENS,
+  "main.hardShare": MAIN_HARD_SHARE,
+  "review.maxRereviews": REVIEW_MAX_REREVIEWS,
+  "review.callsPerBatch": REVIEW_CALLS_PER_BATCH,
+  "rollover.enabled": true,
+  "rollover.beads": ROLLOVER_BEADS,
+  "rollover.turns": ROLLOVER_TURNS,
+  "rollover.tokens": ROLLOVER_TOKENS,
+  "rollover.ceilingFactor": ROLLOVER_CEILING_FACTOR,
+  "maintenance.ceilingFactor": MAINTENANCE_CEILING_FACTOR,
+  "integration.ci": "off",
+  "cleanup.idleDays": CLEANUP_IDLE_DAYS,
+} as const satisfies Readonly<Record<string, number | boolean | IntegrationCi>>;
+export type ConstantCoordinationKey = keyof typeof CONSTANT_COORDINATION_VALUES;
+export const CONSTANT_COORDINATION_KEYS = Object.keys(CONSTANT_COORDINATION_VALUES) as readonly ConstantCoordinationKey[];
+
+/** True when `key` names a setting that became a constant (ADR-053 decision 8). */
+export function isConstantCoordinationKey(key: unknown): key is ConstantCoordinationKey {
+  return typeof key === "string" && Object.prototype.hasOwnProperty.call(CONSTANT_COORDINATION_VALUES, key);
+}
+
+/**
+ * The governor's settings this build no longer has (ADR-053 decision 1):
+ * each figure's threshold, the age of a card that counted as stuck, the
+ * budget share, the ladder's window and the command pools.
+ */
+export const RETIRED_GOVERNOR_KEYS = [
+  "governor.writersPerFile",
+  "governor.workersPerRepo",
+  "governor.reAsks",
+  "governor.dropped",
+  "governor.processDocsPerCriterion",
+  "governor.beadsPerRequest",
+  "governor.tierRaised",
+  "governor.reviewExhausted",
+  "governor.openApprovals",
+  "governor.mainTurnsSinceCriterion",
+  "governor.finishedSinceCriterion",
+  "governor.outsideCharter",
+  "governor.cardAgeHours",
+  "governor.uncommittedHours",
+  "governor.unpushedHours",
+  "governor.ciRedMinutes",
+  "governor.behindCommits",
+  "governor.budgetPercent",
+  "governor.windowMinutes",
+  "governor.windowTurns",
+  "governor.quotaCodeNudge",
+  "governor.quotaReplan",
+  "governor.quotaArbitrate",
+  "governor.quotaOther",
+] as const;
+
+/**
+ * The settings retired before ADR-053 decision 8: the review budgets per tier
+ * (delivery line design §5.6), the thresholds of Worker compaction and
+ * handoff (ADR-053 decision 6), the Orchestrator's advice cadence and the
+ * governor's settings (ADR-053 decision 1). A stored file's values for them
+ * are ignored and carried through by a write; `coordination.set` refuses
+ * them, and a stored prepared change on one still parses and applies nothing.
+ */
+export const RETIRED_COORDINATION_KEYS = [
+  "review.smallBudget",
+  "review.mediumBudget",
+  "review.largeBudget",
+  "compact.managerTokensPerTurn",
+  "compact.workerTokensPerTurn",
+  "compact.contextShare",
+  "compact.maxPerAgent",
+  "handoff.requestTokens",
+  "handoff.maxPerRequest",
+  "advice.everyFinished",
+  ...RETIRED_GOVERNOR_KEYS,
+] as const;
 export type RetiredCoordinationKey = (typeof RETIRED_COORDINATION_KEYS)[number];
 
 /** True when `key` names a setting this build no longer has. */
@@ -384,156 +354,83 @@ export function isRetiredCoordinationKey(key: unknown): key is RetiredCoordinati
   return typeof key === "string" && (RETIRED_COORDINATION_KEYS as readonly string[]).includes(key);
 }
 
-const liveChangeMembers = [
-  z.object({ key: z.literal("advice.everyFinished"), value: adviceEveryFinishedSchema }),
-  z.object({ key: z.literal("compact.enabled"), value: z.boolean() }),
-  z.object({ key: z.literal("compact.managerTokensPerTurn"), value: compactSchema.shape.managerTokensPerTurn }),
-  z.object({ key: z.literal("compact.workerTokensPerTurn"), value: compactSchema.shape.workerTokensPerTurn }),
-  z.object({ key: z.literal("compact.contextShare"), value: compactSchema.shape.contextShare }),
-  z.object({ key: z.literal("compact.maxPerAgent"), value: compactSchema.shape.maxPerAgent }),
-  z.object({ key: z.literal("handoff.enabled"), value: z.boolean() }),
-  z.object({ key: z.literal("handoff.requestTokens"), value: handoffSchema.shape.requestTokens }),
-  z.object({ key: z.literal("handoff.maxPerRequest"), value: handoffSchema.shape.maxPerRequest }),
-  z.object({ key: z.literal("main.compact"), value: z.boolean() }),
-  z.object({ key: z.literal("main.contextShare"), value: mainSchema.shape.contextShare }),
-  z.object({ key: z.literal("main.contextTokens"), value: mainSchema.shape.contextTokens }),
-  z.object({ key: z.literal("main.hardShare"), value: mainSchema.shape.hardShare }),
-  z.object({ key: z.literal("review.maxRereviews"), value: reviewSchema.shape.maxRereviews }),
-  z.object({ key: z.literal("review.callsPerBatch"), value: reviewSchema.shape.callsPerBatch }),
-  z.object({ key: z.literal("rollover.enabled"), value: z.boolean() }),
-  z.object({ key: z.literal("rollover.beads"), value: rolloverSchema.shape.beads }),
-  z.object({ key: z.literal("rollover.turns"), value: rolloverSchema.shape.turns }),
-  z.object({ key: z.literal("rollover.tokens"), value: rolloverSchema.shape.tokens }),
-  z.object({ key: z.literal("rollover.contextTokens"), value: rolloverSchema.shape.contextTokens }),
-  z.object({ key: z.literal("rollover.ceilingFactor"), value: rolloverSchema.shape.ceilingFactor }),
-  z.object({ key: z.literal("maintenance.ceilingFactor"), value: maintenanceSchema.shape.ceilingFactor }),
-  z.object({ key: z.literal("integration.ci"), value: integrationSchema.shape.ci }),
-  z.object({ key: z.literal("line.supervised"), value: lineSchema.shape.supervised }),
-  z.object({ key: z.literal("cleanup.archive"), value: cleanupSchema.shape.archive }),
-  z.object({ key: z.literal("cleanup.idleDays"), value: cleanupSchema.shape.idleDays }),
-  ...GOVERNOR_SETTINGS.map((name) => z.object({ key: z.literal(`governor.${name}` as GovernorKey), value: boundedSchema(GOVERNOR_BOUNDS[name]) as z.ZodNumber })),
+/**
+ * The retired switches (ADR-053 decision 6): they stay in the file, always
+ * false. `coordination.set` takes them with false only, which changes nothing;
+ * a stored prepared change that turns one on applies nothing.
+ */
+export const RETIRED_SWITCH_KEYS = ["compact.enabled", "handoff.enabled"] as const;
+export type RetiredSwitchKey = (typeof RETIRED_SWITCH_KEYS)[number];
+
+/** True when `key` is a retired switch (`RETIRED_SWITCH_KEYS`). */
+export function isRetiredSwitchKey(key: unknown): key is RetiredSwitchKey {
+  return typeof key === "string" && (RETIRED_SWITCH_KEYS as readonly string[]).includes(key);
+}
+
+/** The owner's settings, whose members differ between a live change and a stored one only for the retired switches. */
+const settingChangeMembers = [
+  z.object({ key: z.literal("line.supervised"), value: z.boolean() }),
+  z.object({ key: z.literal("cleanup.archive"), value: z.boolean() }),
+  z.object({ key: z.literal("rollover.contextTokens"), value: boundedSchema(ROLLOVER_CONTEXT_TOKENS) }),
 ] as const;
 
 /**
- * One change of a setting this build has: its key and its new value, in
- * bounds. This is what `coordination.set` takes, what `applyCoordinationChange`
- * applies and what `bm_ask_owner` may prepare.
+ * One change of a setting the owner has: its key and its new value, in
+ * bounds. This is what `coordination.set` applies. A retired switch takes
+ * false only, which changes nothing.
  */
-export const liveCoordinationChangeSchema = z.discriminatedUnion("key", [...liveChangeMembers]);
+export const liveCoordinationChangeSchema = z.discriminatedUnion("key", [
+  ...settingChangeMembers,
+  // Typed as a switch, so a caller may still compare its value; only false parses.
+  ...RETIRED_SWITCH_KEYS.map((key) => z.object({ key: z.literal(key), value: z.boolean().refine((value) => !value, { message: `${key} is retired and stays false` }) })),
+]);
 export type CoordinationChange = z.infer<typeof liveCoordinationChangeSchema>;
 export type CoordinationKey = CoordinationChange["key"];
 
 /**
  * A change as a decision's prepared change is stored (`shared/decisions.ts`)
- * and as the `coordination.set` RPC is called: a live change, or one on a
- * retired key with any number, so that a decision stored before the key was
- * retired still parses (delivery line design §5.6). Only the live ones are
- * ever applied: `coordination.set` refuses a retired key with
- * `E_COORDINATION_INVALID`, and its prepared change applies nothing.
+ * and as the `coordination.set` RPC is called: a live change, a retired
+ * switch with either value, one on a key that became a constant with the
+ * value it could take, or one on a retired key with any number, so that a
+ * decision stored before the key left still parses (delivery line design
+ * §5.6, ADR-053 decisions 6 and 8). Only the live ones are ever applied:
+ * `coordination.set` refuses the others, or a retired switch turned on, with
+ * `E_COORDINATION_INVALID`, and such a prepared change applies nothing.
  */
 export const coordinationChangeSchema = z.discriminatedUnion("key", [
-  ...liveChangeMembers,
+  ...settingChangeMembers,
+  ...RETIRED_SWITCH_KEYS.map((key) => z.object({ key: z.literal(key), value: z.boolean() })),
+  ...CONSTANT_COORDINATION_KEYS.map((key) => z.object({ key: z.literal(key), value: z.union([z.boolean(), z.number(), z.enum(INTEGRATION_CI_MODES)]) })),
   ...RETIRED_COORDINATION_KEYS.map((key) => z.object({ key: z.literal(key), value: z.number() })),
 ]);
-export type StoredCoordinationChange = z.infer<typeof coordinationChangeSchema>;
 
-/** Every setting's key, in the order Settings shows them. */
-export const COORDINATION_KEYS: readonly CoordinationKey[] = [
-  "advice.everyFinished",
-  "compact.enabled",
-  "compact.managerTokensPerTurn",
-  "compact.workerTokensPerTurn",
-  "compact.contextShare",
-  "compact.maxPerAgent",
-  "handoff.enabled",
-  "handoff.requestTokens",
-  "handoff.maxPerRequest",
-  "main.compact",
-  "main.contextShare",
-  "main.contextTokens",
-  "main.hardShare",
-  "review.maxRereviews",
-  "review.callsPerBatch",
-  // Delivery line design §2.6: size rollover.
-  "rollover.enabled",
-  "rollover.beads",
-  "rollover.turns",
-  "rollover.tokens",
-  "rollover.contextTokens",
-  "rollover.ceilingFactor",
-  // Delivery line design §6.6: the maintenance ceiling.
-  "maintenance.ceilingFactor",
-  // ADR-036, delivery line design §17.1: CI, off by default.
-  "integration.ci",
-  // ADR-045, The switch: the supervised line, on by default.
-  "line.supervised",
-  // ADR-049: archiving finished Workers and Reviewers, on by default, and the days they are left alone first.
-  "cleanup.archive",
-  "cleanup.idleDays",
-  // Missions Phase 2: the governor's thresholds come last (missions design §9.2).
-  ...GOVERNOR_SETTINGS.map((name): GovernorKey => `governor.${name}`),
-];
-
-/** The setting a `governor.<name>` key names. */
-export function governorSettingOf(key: GovernorKey): GovernorSetting {
-  return key.slice("governor.".length) as GovernorSetting;
-}
-
-/** The keys whose value is true (on) or false (off). */
-type SwitchKey = "compact.enabled" | "handoff.enabled" | "main.compact" | "rollover.enabled" | "line.supervised" | "cleanup.archive";
-const isSwitchKey = (key: CoordinationKey): key is SwitchKey =>
-  key === "compact.enabled" || key === "handoff.enabled" || key === "main.compact" || key === "rollover.enabled" || key === "line.supervised" || key === "cleanup.archive";
-
-/** The keys whose value is one of a few words. */
-type ChoiceKey = "integration.ci";
+/** The owner's settings' keys (ADR-053 decision 8); the retired switches are none. The server relies on no order: Settings orders its own rows. */
+export const COORDINATION_KEYS = ["line.supervised", "cleanup.archive", "rollover.contextTokens"] as const satisfies readonly CoordinationKey[];
+export type OwnerCoordinationKey = (typeof COORDINATION_KEYS)[number];
 
 /** The keys whose value is a number, with their bounds. */
-export const COORDINATION_BOUNDS: Readonly<Record<Exclude<CoordinationKey, SwitchKey | ChoiceKey>, CoordinationBounds>> = {
-  "advice.everyFinished": { ...ADVICE_EVERY_FINISHED, whole: true },
-  "compact.managerTokensPerTurn": COMPACT_MANAGER_TOKENS_PER_TURN,
-  "compact.workerTokensPerTurn": COMPACT_WORKER_TOKENS_PER_TURN,
-  "compact.contextShare": COMPACT_CONTEXT_SHARE,
-  "compact.maxPerAgent": COMPACT_MAX_PER_AGENT,
-  "handoff.requestTokens": HANDOFF_REQUEST_TOKENS,
-  "handoff.maxPerRequest": HANDOFF_MAX_PER_REQUEST,
-  "main.contextShare": MAIN_CONTEXT_SHARE,
-  "main.contextTokens": MAIN_CONTEXT_TOKENS,
-  "main.hardShare": MAIN_HARD_SHARE,
-  "review.maxRereviews": REVIEW_MAX_REREVIEWS,
-  "review.callsPerBatch": REVIEW_CALLS_PER_BATCH,
-  "rollover.beads": ROLLOVER_BEADS,
-  "rollover.turns": ROLLOVER_TURNS,
-  "rollover.tokens": ROLLOVER_TOKENS,
+export const COORDINATION_BOUNDS: Readonly<Record<"rollover.contextTokens", CoordinationBounds>> = {
   "rollover.contextTokens": ROLLOVER_CONTEXT_TOKENS,
-  "rollover.ceilingFactor": ROLLOVER_CEILING_FACTOR,
-  "maintenance.ceilingFactor": MAINTENANCE_CEILING_FACTOR,
-  "cleanup.idleDays": CLEANUP_IDLE_DAYS,
-  ...(Object.fromEntries(GOVERNOR_SETTINGS.map((name) => [`governor.${name}`, GOVERNOR_BOUNDS[name]])) as Record<GovernorKey, CoordinationBounds>),
 };
 
-function isCoordinationKey(key: unknown): key is CoordinationKey {
+function isOwnerCoordinationKey(key: unknown): key is OwnerCoordinationKey {
   return typeof key === "string" && (COORDINATION_KEYS as readonly string[]).includes(key);
 }
 
 /**
  * What a key's value must be, as one sentence without a full stop:
- * `advice.everyFinished must be a whole number from 0 (off) to 50`. Null for
- * a key that is not a setting. The refusals of `coordination.set` and of a
- * prepared change say it.
+ * `rollover.contextTokens must be a whole number from 100000 to 900000`. Null
+ * for a key that is not a setting — a constant or a retired key among them.
+ * The refusals of `coordination.set` say it.
  */
 export function coordinationRuleOf(key: unknown): string | null {
-  if (!isCoordinationKey(key)) return null;
-  if (isSwitchKey(key)) return `${key} must be true (on) or false (off)`;
-  if (key === "integration.ci") return `${key} must be "off" or "on"`;
+  // ADR-053 decision 6: rollover is the one way a Worker's session stays small.
+  if (isRetiredSwitchKey(key)) return `${key} is retired and stays false (off): a Worker's session is kept small by rollover`;
+  if (!isOwnerCoordinationKey(key)) return null;
+  if (key !== "rollover.contextTokens") return `${key} must be true (on) or false (off)`;
   const bounds = COORDINATION_BOUNDS[key];
   const kind = bounds.whole ? "a whole number" : "a number";
-  return `${key} must be ${kind} from ${bounds.min}${key === "advice.everyFinished" ? " (off)" : ""} to ${bounds.max}`;
-}
-
-/** The current value of one setting. */
-export function coordinationValueOf(settings: CoordinationSettings, key: CoordinationKey): number | boolean | IntegrationCi {
-  const [group, field] = key.split(".") as [keyof Omit<CoordinationSettings, "guard">, string];
-  return (settings[group] as Record<string, number | boolean | IntegrationCi>)[field]!;
+  return `${key} must be ${kind} from ${bounds.min} to ${bounds.max}`;
 }
 
 function objectOf(value: unknown): Record<string, unknown> | null {
@@ -545,184 +442,99 @@ function valueOr<T>(schema: z.ZodType<T>, value: unknown, fallback: T): T {
   return parsed.success ? parsed.data : fallback;
 }
 
-/** A guard as stored: a `countsFrom` that is not a time reads as null; a `switchedOff` holds only while the mechanism is off. */
-function switchGuardOf(raw: unknown, enabled: boolean): SwitchGuard {
-  const body = objectOf(raw);
-  const countsFrom = body?.["countsFrom"];
-  const switchedOff = switchGuardSchema.shape.switchedOff.safeParse(body?.["switchedOff"]);
+/** Each stored rollover figure as 0.9.0 bounded it, so a write keeps only what 0.9.0 can read. */
+const STORED_ROLLOVER_FIELDS = {
+  enabled: z.boolean(),
+  beads: z.number().int().min(3).max(100),
+  turns: z.number().int().min(10).max(500),
+  tokens: z.number().int().min(10_000_000).max(1_000_000_000),
+  contextTokens: boundedSchema(ROLLOVER_CONTEXT_TOKENS),
+  ceilingFactor: z.number().min(1.5).max(5),
+} as const;
+type StoredRollover = { [K in keyof typeof STORED_ROLLOVER_FIELDS]: z.infer<(typeof STORED_ROLLOVER_FIELDS)[K]> } & { defaultsVersion: number };
+
+/**
+ * The rollover section a file holds, as a write keeps it (delivery line design
+ * §2.6, simplification plan §4 item 7): each figure in its old bounds kept,
+ * else at this build's value. In a file written under the first rollover
+ * defaults (`defaultsVersion` absent or 1), a value equal to its old default
+ * reads as this build's (ADR-053 decision 6), so 0.9.0 reads 120,000 and 1.5
+ * after a rollback, not its own 180,000 and 2; every other value is the
+ * owner's and is kept. `defaultsVersion` is always this build's. Pure.
+ */
+export function storedRolloverOf(stored: Readonly<Record<string, unknown>> | null): StoredRollover {
+  const defaults = DEFAULT_COORDINATION_SETTINGS.rollover;
+  const read = Object.fromEntries(
+    (Object.keys(STORED_ROLLOVER_FIELDS) as Array<keyof typeof STORED_ROLLOVER_FIELDS>).map((name) => [name, valueOr(STORED_ROLLOVER_FIELDS[name] as z.ZodType<unknown>, stored?.[name], defaults[name])]),
+  ) as Omit<StoredRollover, "defaultsVersion">;
+  const version = stored?.["defaultsVersion"];
+  const firstDefaults = !(typeof version === "number" && version >= ROLLOVER_DEFAULTS_VERSION);
   return {
-    countsFrom: typeof countsFrom === "string" && Number.isFinite(Date.parse(countsFrom)) ? countsFrom : null,
-    switchedOff: !enabled && switchedOff.success ? switchedOff.data : null,
+    ...read,
+    ...(firstDefaults && read.contextTokens === ROLLOVER_FIRST_DEFAULTS.contextTokens ? { contextTokens: defaults.contextTokens } : {}),
+    ...(firstDefaults && read.ceilingFactor === ROLLOVER_FIRST_DEFAULTS.ceilingFactor ? { ceilingFactor: defaults.ceilingFactor } : {}),
+    defaultsVersion: ROLLOVER_DEFAULTS_VERSION,
   };
 }
 
 /**
- * The settings a parsed file body holds. Each setting is read on its own: one
- * that is missing or out of its bounds reads as its default and costs no
- * other; unknown keys are ignored. The `version` is the caller's to check.
+ * The settings in effect for a parsed file body (ADR-053 decision 8): every
+ * constant, and the owner's three switches, each read on its own — one that
+ * is missing or out of its bounds reads as its default and costs no other.
+ * Every other stored value, of a constant or a retired key, is not read. The
+ * `version` is the caller's to check. Pure.
  */
 export function coordinationSettingsOf(body: unknown): CoordinationSettings {
   const root = objectOf(body);
   const defaults = DEFAULT_COORDINATION_SETTINGS;
-  const advice = objectOf(root?.["advice"]);
-  const compact = objectOf(root?.["compact"]);
-  const handoff = objectOf(root?.["handoff"]);
-  const main = objectOf(root?.["main"]);
-  const review = objectOf(root?.["review"]);
-  const rollover = objectOf(root?.["rollover"]);
-  const maintenance = objectOf(root?.["maintenance"]);
-  const integration = objectOf(root?.["integration"]);
   const line = objectOf(root?.["line"]);
   const cleanup = objectOf(root?.["cleanup"]);
-  const governor = objectOf(root?.["governor"]);
-  const guard = objectOf(root?.["guard"]);
-  const shape = { compact: compactSchema.shape, handoff: handoffSchema.shape, review: reviewSchema.shape };
-  const compactEnabled = valueOr(shape.compact.enabled, compact?.["enabled"], defaults.compact.enabled);
-  const handoffEnabled = valueOr(shape.handoff.enabled, handoff?.["enabled"], defaults.handoff.enabled);
   return {
-    advice: { everyFinished: valueOr(adviceEveryFinishedSchema, advice?.["everyFinished"], defaults.advice.everyFinished) },
-    compact: {
-      enabled: compactEnabled,
-      managerTokensPerTurn: valueOr(shape.compact.managerTokensPerTurn, compact?.["managerTokensPerTurn"], defaults.compact.managerTokensPerTurn),
-      workerTokensPerTurn: valueOr(shape.compact.workerTokensPerTurn, compact?.["workerTokensPerTurn"], defaults.compact.workerTokensPerTurn),
-      contextShare: valueOr(shape.compact.contextShare, compact?.["contextShare"], defaults.compact.contextShare),
-      maxPerAgent: valueOr(shape.compact.maxPerAgent, compact?.["maxPerAgent"], defaults.compact.maxPerAgent),
-    },
-    handoff: {
-      enabled: handoffEnabled,
-      requestTokens: valueOr(shape.handoff.requestTokens, handoff?.["requestTokens"], defaults.handoff.requestTokens),
-      maxPerRequest: valueOr(shape.handoff.maxPerRequest, handoff?.["maxPerRequest"], defaults.handoff.maxPerRequest),
-    },
-    main: {
-      compact: valueOr(mainSchema.shape.compact, main?.["compact"], defaults.main.compact),
-      contextShare: valueOr(mainSchema.shape.contextShare, main?.["contextShare"], defaults.main.contextShare),
-      contextTokens: valueOr(mainSchema.shape.contextTokens, main?.["contextTokens"], defaults.main.contextTokens),
-      hardShare: valueOr(mainSchema.shape.hardShare, main?.["hardShare"], defaults.main.hardShare),
-    },
-    // The retired `smallBudget`, `mediumBudget` and `largeBudget` are not read (delivery line design §5.6).
-    review: {
-      maxRereviews: valueOr(shape.review.maxRereviews, review?.["maxRereviews"], defaults.review.maxRereviews),
-      callsPerBatch: valueOr(shape.review.callsPerBatch, review?.["callsPerBatch"], defaults.review.callsPerBatch),
-    },
-    // Delivery line design §2.6: absent from a file an older build wrote, so at its defaults.
-    rollover: Object.fromEntries(
-      (Object.keys(rolloverSchema.shape) as Array<keyof CoordinationSettings["rollover"]>).map((name) => [name, valueOr(rolloverSchema.shape[name] as z.ZodType<unknown>, rollover?.[name], defaults.rollover[name])]),
-    ) as CoordinationSettings["rollover"],
-    // Delivery line design §6.6: absent from a file an older build wrote, so at its default.
-    maintenance: { ceilingFactor: valueOr(maintenanceSchema.shape.ceilingFactor, maintenance?.["ceilingFactor"], defaults.maintenance.ceilingFactor) },
-    // ADR-036: absent from a file an older build wrote, so off.
-    integration: { ci: valueOr(integrationSchema.shape.ci, integration?.["ci"], defaults.integration.ci) },
+    ...defaults,
+    // Delivery line design §2.6: absent from a file an older build wrote, so at its default; ADR-053: the old default follows the new.
+    rollover: { ...defaults.rollover, contextTokens: storedRolloverOf(objectOf(root?.["rollover"])).contextTokens },
     // ADR-045, The switch: absent from a file an older build wrote, so on.
-    line: { supervised: valueOr(lineSchema.shape.supervised, line?.["supervised"], defaults.line.supervised) },
-    // ADR-049: absent from a file an older build wrote, so on, after 3 days.
-    cleanup: {
-      archive: valueOr(cleanupSchema.shape.archive, cleanup?.["archive"], defaults.cleanup.archive),
-      idleDays: valueOr(cleanupSchema.shape.idleDays, cleanup?.["idleDays"], defaults.cleanup.idleDays),
-    },
-    governor: Object.fromEntries(
-      GOVERNOR_SETTINGS.map((name) => [name, valueOr(governorSchema.shape[name], governor?.[name], defaults.governor[name])]),
-    ) as Record<GovernorSetting, number>,
-    guard: { compact: switchGuardOf(guard?.["compact"], compactEnabled), handoff: switchGuardOf(guard?.["handoff"], handoffEnabled) },
+    line: { supervised: valueOr(z.boolean(), line?.["supervised"], defaults.line.supervised) },
+    // ADR-049: absent from a file an older build wrote, so on.
+    cleanup: { archive: valueOr(z.boolean(), cleanup?.["archive"], defaults.cleanup.archive), idleDays: CLEANUP_IDLE_DAYS },
   };
 }
 
 /**
- * The owner's switch of a mechanism: it ends the guard's switch-off, and
- * turning it on from off makes A-12 count afresh from `at`.
+ * The file body a write of one owner's `change` stores over `body`, the file
+ * as it is (simplification plan §4 item 7): every stored section carried
+ * through unchanged — the constants' values and the `advice`, `governor` and
+ * `guard` sections only 0.9.0 reads among them — but `compact` and `handoff`,
+ * written `{ enabled: false }`, and `rollover`, written in full
+ * (`storedRolloverOf`); then the change, in its own section, beside the
+ * section's other stored keys. Without `version`: the store writes it. Pure.
  */
-function ownerSwitch(settings: CoordinationSettings, mechanism: CoordinationMechanism, enabled: boolean, at: string): CoordinationSettings {
-  const was = settings[mechanism].enabled;
-  const guard = settings.guard[mechanism];
-  return {
-    ...settings,
-    [mechanism]: { ...settings[mechanism], enabled },
-    guard: { ...settings.guard, [mechanism]: { countsFrom: enabled && !was ? at : guard.countsFrom, switchedOff: enabled === was ? guard.switchedOff : null } },
+export function coordinationBodyWith(body: Readonly<Record<string, unknown>>, change: CoordinationChange): Record<string, unknown> {
+  const { version: _version, ...kept } = body;
+  void _version;
+  const next: Record<string, unknown> = { ...kept, compact: RETIRED_MECHANISM, handoff: RETIRED_MECHANISM, rollover: storedRolloverOf(objectOf(body["rollover"])) };
+  const section = (name: string, field: string, value: unknown): void => {
+    next[name] = { ...(objectOf(next[name]) ?? {}), [field]: value };
   };
-}
-
-/** `settings` with one change of the owner's applied at `at` (an ISO time); the change is already valid. */
-export function applyCoordinationChange(settings: CoordinationSettings, change: CoordinationChange, at: string): CoordinationSettings {
   switch (change.key) {
-    case "advice.everyFinished":
-      return { ...settings, advice: { ...settings.advice, everyFinished: change.value } };
     case "compact.enabled":
-      return ownerSwitch(settings, "compact", change.value, at);
     case "handoff.enabled":
-      return ownerSwitch(settings, "handoff", change.value, at);
-    case "compact.managerTokensPerTurn":
-      return { ...settings, compact: { ...settings.compact, managerTokensPerTurn: change.value } };
-    case "compact.workerTokensPerTurn":
-      return { ...settings, compact: { ...settings.compact, workerTokensPerTurn: change.value } };
-    case "compact.contextShare":
-      return { ...settings, compact: { ...settings.compact, contextShare: change.value } };
-    case "compact.maxPerAgent":
-      return { ...settings, compact: { ...settings.compact, maxPerAgent: change.value } };
-    case "handoff.requestTokens":
-      return { ...settings, handoff: { ...settings.handoff, requestTokens: change.value } };
-    case "handoff.maxPerRequest":
-      return { ...settings, handoff: { ...settings.handoff, maxPerRequest: change.value } };
-    case "review.maxRereviews":
-      return { ...settings, review: { ...settings.review, maxRereviews: change.value } };
-    case "review.callsPerBatch":
-      return { ...settings, review: { ...settings.review, callsPerBatch: change.value } };
-    case "main.compact":
-      return { ...settings, main: { ...settings.main, compact: change.value } };
-    case "rollover.enabled":
-    case "rollover.beads":
-    case "rollover.turns":
-    case "rollover.tokens":
-    case "rollover.contextTokens":
-    case "rollover.ceilingFactor":
-      return { ...settings, rollover: { ...settings.rollover, [change.key.slice("rollover.".length)]: change.value } };
-    case "maintenance.ceilingFactor":
-      return { ...settings, maintenance: { ceilingFactor: change.value } };
-    case "integration.ci":
-      return { ...settings, integration: { ci: change.value } };
+      // ADR-053 decision 6: a retired switch takes false only, and it is written false already.
+      break;
     case "line.supervised":
-      return { ...settings, line: { supervised: change.value } };
+      section("line", "supervised", change.value);
+      break;
     case "cleanup.archive":
-      return { ...settings, cleanup: { ...settings.cleanup, archive: change.value } };
-    case "cleanup.idleDays":
-      return { ...settings, cleanup: { ...settings.cleanup, idleDays: change.value } };
-    case "main.contextShare":
-      return { ...settings, main: { ...settings.main, contextShare: change.value } };
-    case "main.contextTokens":
-      return { ...settings, main: { ...settings.main, contextTokens: change.value } };
-    case "main.hardShare":
-      return { ...settings, main: { ...settings.main, hardShare: change.value } };
-    default:
-      return { ...settings, governor: { ...settings.governor, [governorSettingOf(change.key)]: change.value } };
+      section("cleanup", "archive", change.value);
+      break;
+    case "rollover.contextTokens":
+      section("rollover", "contextTokens", change.value);
+      break;
   }
-}
-
-/**
- * The A-12 guard's switch-off (§G.3): the mechanism off, with when and on
- * what figures. It never turns anything on and changes no figure; an already
- * off mechanism is returned as it is.
- */
-export function switchOffCoordination(
-  settings: CoordinationSettings,
-  mechanism: CoordinationMechanism,
-  figures: { met: number; checked: number },
-  at: string,
-): CoordinationSettings {
-  if (!settings[mechanism].enabled) return settings;
-  return {
-    ...settings,
-    [mechanism]: { ...settings[mechanism], enabled: false },
-    guard: { ...settings.guard, [mechanism]: { ...settings.guard[mechanism], switchedOff: { at, met: figures.met, checked: figures.checked } } },
-  };
-}
-
-/** Whether the owner's settings let an agent on `provider` (a base provider id: claude, codex, opencode) be compacted. */
-export function compactionOnFor(settings: Pick<CoordinationSettings, "compact">, provider: string | null): boolean {
-  return settings.compact.enabled && provider !== null && (COMPACTION_PROVIDERS as readonly string[]).includes(provider);
+  return next;
 }
 
 // ── The crossing rule (change-008 C1, C2) ───────────────────────────────────
-
-/** The roles a threshold is judged for: a Reviewer is short-lived, the Orchestrator replaces itself. */
-export type CoordinationRole = "manager" | "worker";
 
 /** Which figure crossed (the `figure` of a `threshold.crossed` event). */
 export const THRESHOLD_FIGURES = ["tokensPerTurn", "contextShare", "requestTokens", "contextTokens"] as const;
@@ -734,39 +546,6 @@ export interface ThresholdCrossing {
   threshold: number;
 }
 
-/**
- * What a turn is judged by, as `turnTokensOf` (`eval-metrics/tokens.ts`)
- * reads it: what its counts cover, its tokens read, and its context's share
- * of the window (null where the provider does not report both).
- */
-export interface TurnFigures {
-  coverage: TokenCoverage;
-  tokensRead: number | null;
-  contextShare: number | null;
-}
-
-/**
- * Whether a Manager's or a Worker's turn crosses its compaction threshold
- * (§G.7, change-008 C2), and on which figure. Its tokens read are compared
- * with its role's `compact.*TokensPerTurn` only when its provider's counts
- * cover the whole turn (Claude, `TOKEN_COVERAGE` `turn`): a Codex or OpenCode
- * turn reports its last call only, which the p75 of turn sums would never
- * reach, so such a turn is judged by `compact.contextShare` alone. Either
- * figure crossing counts; reaching a threshold is crossing it. Tokens first
- * when both cross. Pure.
- */
-export function compactCrossingOf(role: CoordinationRole, turn: TurnFigures, settings: Pick<CoordinationSettings, "compact">): ThresholdCrossing | null {
-  if (turn.coverage === "turn" && turn.tokensRead !== null) {
-    const threshold = role === "manager" ? settings.compact.managerTokensPerTurn : settings.compact.workerTokensPerTurn;
-    if (turn.tokensRead >= threshold) return { figure: "tokensPerTurn", value: turn.tokensRead, threshold };
-  }
-  const share = settings.compact.contextShare;
-  if (turn.contextShare !== null && Number.isFinite(turn.contextShare) && turn.contextShare >= share) {
-    return { figure: "contextShare", value: turn.contextShare, threshold: share };
-  }
-  return null;
-}
-
 /** A turn's context, as `turnTokensOf` reads it (mission runtime design §3.1): the tokens of its context and their share of the window. */
 export interface MainTurnContext {
   context: { tokens: number } | null;
@@ -776,7 +555,7 @@ export interface MainTurnContext {
 /**
  * Whether a Main's turn crosses its context threshold (mission runtime design
  * §3.1, §3.2; delivery line design §18.4): its real context's share of the
- * window at `main.contextShare`, or its context tokens at `main.contextTokens`,
+ * window at `MAIN_CONTEXT_SHARE`, or its context tokens at `MAIN_CONTEXT_TOKENS`,
  * whichever holds first — so a big window cannot let a Main's context grow
  * past the token figure. The figure named is the one that crossed: the share
  * when both hold, the tokens when only they do. With no window reported, the
@@ -791,44 +570,15 @@ export function mainContextCrossingOf(turn: MainTurnContext, settings: Pick<Coor
   return null;
 }
 
-/**
- * Whether a Main's turn reaches the hard figure (mission runtime design §3.5;
- * delivery line design §18.4): `main.hardShare` of its window (never below
- * `main.contextShare` + 0.05), or the context tokens
- * `contextTokens / contextShare × hardShare` (212,500 at the defaults),
- * never below `MAIN_HARD_TOKENS_FLOOR` × `contextTokens`, whichever holds —
- * so a high share setting cannot bring the hard figure next to the
- * compaction figure. With no window reported, the tokens alone decide. Pure.
- */
-export function mainContextHardOf(turn: MainTurnContext, settings: Pick<CoordinationSettings, "main">): boolean {
-  const hard = Math.max(settings.main.hardShare, settings.main.contextShare + 0.05);
-  if (turn.contextShare !== null && Number.isFinite(turn.contextShare) && turn.contextShare >= hard) return true;
-  const tokens = Math.max((settings.main.contextTokens / settings.main.contextShare) * hard, settings.main.contextTokens * MAIN_HARD_TOKENS_FLOOR);
-  return turn.context !== null && turn.context.tokens >= tokens;
-}
-
-/** The least the hard token figure is, as a multiple of `main.contextTokens` (review of ADR-037). */
-export const MAIN_HARD_TOKENS_FLOOR = 1.25;
-
-/** Whether a Main on this provider is compacted in place (mission runtime design §3.3): `main.compact` and a provider that compacts. Pure. */
-export function mainCompactionOnFor(settings: Pick<CoordinationSettings, "main">, provider: string | null): boolean {
-  return settings.main.compact && provider !== null && (COMPACTION_PROVIDERS as readonly string[]).includes(provider);
+/** Whether a Main on this provider is compacted in place (mission runtime design §3.3): a provider that compacts; `main.compact` is always on (ADR-053 decision 8). Pure. */
+export function mainCompactionOnFor(provider: string | null): boolean {
+  return provider !== null && (COMPACTION_PROVIDERS as readonly string[]).includes(provider);
 }
 
 /**
- * Whether a request crosses its handoff threshold: its tokens read since it
- * started, or since its last handoff, reach `handoff.requestTokens` (§G.7).
- * Pure.
- */
-export function handoffCrossingOf(requestTokensRead: number | null, settings: Pick<CoordinationSettings, "handoff">): ThresholdCrossing | null {
-  const threshold = settings.handoff.requestTokens;
-  return requestTokensRead !== null && requestTokensRead >= threshold ? { figure: "requestTokens", value: requestTokensRead, threshold } : null;
-}
-
-/**
- * Whether a pending compaction's or handoff's figure is at the maintenance
- * ceiling (delivery line design §6.6): at least `maintenance.ceilingFactor` ×
- * its threshold. False with no crossing. Pure.
+ * Whether a Main's pending compaction's figure is at the maintenance ceiling
+ * (delivery line design §6.6): at least `maintenance.ceilingFactor` × its
+ * threshold. False with no crossing. Pure.
  */
 export function atMaintenanceCeiling(crossing: ThresholdCrossing | null, settings: Pick<CoordinationSettings, "maintenance">): boolean {
   return crossing !== null && crossing.value >= settings.maintenance.ceilingFactor * crossing.threshold;

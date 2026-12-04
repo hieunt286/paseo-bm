@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,11 +17,8 @@ import {
 } from "../plugin/server/decision-materialiser";
 import { DECISIONS_DIR_NAME, clearDecisionStoreCache, createDecisionStore } from "../plugin/server/decision-store";
 import { handleDecisionsAnswer, handleDecisionsList } from "../plugin/server/decision-rpc";
-import { createAutonomyStore } from "../plugin/server/autonomy-store";
 import { createRequestRegistry } from "../plugin/server/request-registry";
 import { createMissionRoster } from "../plugin/server/mission-roster";
-import { createPrecedentStore } from "../plugin/server/precedent-store";
-import { decideRefusalOf, type AutonomyPolicy } from "../plugin/shared/autonomy";
 import { GRANT_TTL_MS, answerDecision, confirmDecision, markNeedsConfirmation, type Decision } from "../plugin/shared/decisions";
 import type { TraceRecord } from "../plugin/shared/contracts";
 import { MANAGER, WORKER, WORKSPACE_ID, at, msg, turn } from "./fixtures/orchestrator-traces";
@@ -487,13 +484,12 @@ describe("expiry at a finished report (§A.3)", () => {
     ]);
   });
 
-  it("bm_decide refuses an expired question as any settled one (its rule)", async () => {
+  it("the mission's Main is refused an expired question as any settled one (its rule; ADR-053 decision 3)", async () => {
     await ask();
-    // Q2 is `dependency` by its effects: delegated to the Orchestrator.
-    const delegated: AutonomyPolicy = { projects: { [WORKSPACE_ID]: { dependency: { mode: "delegate", at: NOW } } }, challenger: {} };
-    expect(decideRefusalOf(delegated, get("Q2")!)).toBeNull();
+    const byMain = (decision: Decision) => answerDecision(decision, { by: "main", via: "main", optionKey: "a", at: at(7) });
+    expect(byMain(get("Q2")!).ok).toBe(true);
     await materialiseTurn(finishedTurn(), deps());
-    expect(decideRefusalOf(delegated, get("Q2")!)).toBe(`decision ${idOf("Q2")} is expired; it can no longer be answered`);
+    expect(byMain(get("Q2")!)).toMatchObject({ ok: false, message: `decision ${idOf("Q2")} is expired; it can no longer be answered` });
   });
 
   it("a question asked after the report stays open, and reading the turn again changes nothing", async () => {
@@ -702,11 +698,22 @@ describe("wiring", () => {
   });
 });
 
-describe("owner precedents (autonomy design §B.6)", () => {
-  let precedentIds = 0;
-  const precedents = () => createPrecedentStore(home, { newId: () => `b${++precedentIds}` });
-  const savePrecedent = (subject: string, text: string) =>
-    precedents().save({ scope: WORKSPACE_ID, subject, text, sourceDecisionId: null, expiresInDays: 30 }, new Date(NOW)).precedent;
+describe("nothing answers at open: an earlier build's precedents and policy are never consulted (ADR-053 decision 3)", () => {
+  const precedentsFile = () => join(home, "autonomy", "precedents.json");
+  /** An active precedent on `subject` as an earlier build stored it in `<data folder>/autonomy/precedents.json`; the file is never read now. */
+  const savePrecedent = (subject: string, text: string) => {
+    const file = precedentsFile();
+    const entries = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as { entries: unknown[] }).entries : [];
+    const expiresAt = new Date(Date.parse(NOW) + 30 * 24 * 60 * 60_000).toISOString();
+    entries.push({ id: `b${entries.length + 1}`, scope: WORKSPACE_ID, subject, text, sourceDecisionId: null, createdAt: NOW, expiresAt, supersededBy: null });
+    mkdirSync(join(home, "autonomy"), { recursive: true });
+    writeFileSync(file, JSON.stringify({ version: 1, entries }));
+  };
+  /** A class delegated in an earlier build's repo policy, `<data folder>/autonomy/policy.json`; the file is never read now. */
+  const delegateInOldPolicy = (decisionClass: string) => {
+    mkdirSync(join(home, "autonomy"), { recursive: true });
+    writeFileSync(join(home, "autonomy", "policy.json"), JSON.stringify({ version: 1, projects: { [WORKSPACE_ID]: { [decisionClass]: { mode: "delegate", at: NOW } } }, challenger: {} }));
+  };
   const ON_SUBJECTS = [
     "Q1: Push both backends to origin/dev? [subject: push-backends]",
     "- a: Push contract only (recommended) [effects: push]",
@@ -716,46 +723,31 @@ describe("owner precedents (autonomy design §B.6)", () => {
     "- b: Postgres [effects: dependency-install]",
   ].join("\n");
 
-  it("answers a question on an active precedent's subject at open and hands it to onSettled, a release question too (ADR-025)", async () => {
-    const database = savePrecedent("test-db", "SQLite");
-    const hold = savePrecedent("push-backends", "Hold");
+  it("answers nothing at open on an active precedent's subject: every question stays open, and nothing goes to onSettled", async () => {
+    savePrecedent("test-db", "SQLite");
+    savePrecedent("push-backends", "Hold");
     const outcome = await ask(ON_SUBJECTS);
     expect(outcome.opened.map((decision) => [decision.id, decision.status])).toEqual([
-      [idOf("Q1"), "answered"],
-      [idOf("Q2"), "answered"],
+      [idOf("Q1"), "open"],
+      [idOf("Q2"), "open"],
     ]);
-    expect(get("Q2")).toMatchObject({ status: "answered", answer: { by: "precedent", via: "inbox", optionKey: "a", precedentId: database.id, at: NOW } });
-    expect(get("Q1")).toMatchObject({ status: "answered", answer: { by: "precedent", optionKey: "c", precedentId: hold.id } });
-    expect(outcome.answered.map((decision) => decision.id)).toEqual([idOf("Q1"), idOf("Q2")]);
-    expect(settled.map((entry) => entry.decisions.map((decision) => decision.id))).toEqual([[idOf("Q1"), idOf("Q2")]]);
-  });
-
-  it("leaves a subject a precedent already answered in the request to the owner when it is asked again", async () => {
-    savePrecedent("test-db", "SQLite");
-    await ask(ON_SUBJECTS);
-    settled = [];
-    // Asked in a later turn, after the precedent's answer.
-    const later = "2026-09-26T11:05:00.000Z";
-    const again = await ask(["Q3: Which database, really? [subject: test-db]", "- a: SQLite (recommended)", "- b: Postgres"].join("\n"), later);
-    expect(again.opened.map((decision) => decision.id)).toEqual([idOf("Q3")]);
-    expect(get("Q3")).toMatchObject({ status: "open", answer: null });
+    expect([get("Q1")?.answer, get("Q2")?.answer]).toEqual([null, null]);
+    expect(outcome.answered).toEqual([]);
     expect(settled).toEqual([]);
-    // Asked again after its answer: that answer is reversed, as any re-ask (§B.3).
-    expect(get("Q2")?.reversals).toEqual([{ kind: "re-asked", at: later, ref: idOf("Q3") }]);
   });
 
-  it("an owner's answer in the Worker's chat that differs from the precedent supersedes it", async () => {
+  it("an owner's answer in the Worker's chat that differs from an old precedent is recorded and supersedes nothing: the old file is left as it was", async () => {
     await ask(ON_SUBJECTS);
-    // Saved after the question opened, so it did not answer it.
-    const database = savePrecedent("test-db", "SQLite");
+    savePrecedent("test-db", "SQLite");
+    const before = readFileSync(precedentsFile(), "utf8");
     const reply = ["BM-ANSWERS", `requestId: ${REQUEST}`, "Q2: b — Postgres"].join("\n");
     await materialiseTurn(workerTurn({ sent: [msg(WORKER, at(8), reply, "user")] }), deps());
     expect(get("Q2")?.answer).toMatchObject({ by: "owner", optionKey: "b" });
-    expect(precedents().get(database.id)?.supersededBy).toBe(idOf("Q2"));
+    expect(readFileSync(precedentsFile(), "utf8")).toBe(before);
   });
 
-  it("the owner's policy (autonomy design §B.5, ADR-025): a delegated class is not answered at open, it waits for the Orchestrator; a precedent still answers", async () => {
-    createAutonomyStore(home).set({ workspaceId: WORKSPACE_ID, class: "dependency", mode: "delegate", confirmed: true }, NOW);
+  it("the owner's policy is not consulted either: a delegated class is not answered at open, nor by a precedent in another request", async () => {
+    delegateInOldPolicy("dependency");
     const outcome = await ask(ON_SUBJECTS);
     expect(outcome.opened.map((decision) => [decision.id, decision.status])).toEqual([
       [idOf("Q1"), "open"],
@@ -764,18 +756,17 @@ describe("owner precedents (autonomy design §B.6)", () => {
     expect(outcome.answered).toEqual([]);
     expect(settled).toEqual([]);
 
-    // Another request: the owner's precedent on the subject answers.
-    const database = savePrecedent("test-db", "Postgres");
+    savePrecedent("test-db", "Postgres");
     const other = await materialiseTurn(managerTurn({ sent: [msg(MANAGER, at(3), report(ON_SUBJECTS, OTHER_REQUEST), "agent")] }), deps());
-    expect(other.answered.map((decision) => decision.id)).toEqual([idOf("Q2", OTHER_REQUEST)]);
-    expect(get("Q2", OTHER_REQUEST)?.answer).toMatchObject({ by: "precedent", optionKey: "b", precedentId: database.id });
+    expect(other.answered).toEqual([]);
+    expect(get("Q2", OTHER_REQUEST)).toMatchObject({ status: "open", answer: null });
   });
 
   it("a Worker's review-budget question never opens, so nothing answers it, cost delegated or not, and it grants nothing (delivery line design §5.6, §7.2)", () => {
     const registry = createRequestRegistry(home, { backfill: () => [] });
     registry.register(WORKSPACE_ID, REQUEST, { source: "tool", managerId: MANAGER, workerId: WORKER });
     registry.noteReport(WORKSPACE_ID, REQUEST, { tier: "Small", phase: "blocked", at: NOW });
-    createAutonomyStore(home).set({ workspaceId: WORKSPACE_ID, class: "cost", mode: "delegate", confirmed: true }, NOW);
+    delegateInOldPolicy("cost");
     const budget = (id: string, grant: { calls: number } | { untilClean: string }) => ({
       id,
       text: `Review budget reached (${id}): allow more review calls?`,

@@ -14,13 +14,8 @@
  * the role text this build's creation hook gave it (autonomy design §A.11,
  * PRD §11 rule 3; `instructions-label.ts`), in the same command. The load-time
  * scan never adds it: an agent without it is one `outdated-agents.ts` flags.
- * A new Worker or Reviewer also gets `bm.boundary=on|off` (autonomy design
- * §D.2, change-009 C3) from the `Action boundary` line of its Runtime facts —
- * a prompt without the line is `off` — so the permission handler, the
- * `boundary-off` alert and the replay can tell whether it runs under the
- * action boundary without reading its prompt. At `agent.created` the snapshot
- * usually carries no prompt yet (live check 2026-10-01 F1), so the value the
- * creation hook recorded for it (`created-boundary.ts`) is used instead.
+ * There is no action boundary (ADR-053 decision 4): no `bm.boundary` label is
+ * written, and one an older build left on a running agent is ignored.
  *
  * Best effort: running the CLI from inside the daemon is not proven on a real
  * daemon yet (bead bm-wp-249-5qqp.1). Recognising the role by provider
@@ -30,9 +25,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { listAllAgents, roleLabelOf, roleOfAgent, roleOfProvider, type BmRole } from "./agent-role";
 import { INSTRUCTIONS_LABEL, currentInstructionsHash, roleTextOf } from "./instructions-label";
-import { actionBoundaryOfPrompt } from "./role-instructions";
-import { BOUNDARY_LABEL } from "./role-mode";
-import { takeCreatedBoundary } from "./created-boundary";
 import { setAgentLabels, type PaseoCliDeps } from "./paseo-cli";
 import { checkWorkerTools, type ToolsPaseo } from "./tools-check";
 import { linkReplacementReviewer } from "./fallback-reviewer";
@@ -95,12 +87,6 @@ export interface LabelOptions {
    * hide exactly what the outdated-agent check looks for.
    */
   created?: boolean;
-  /**
-   * The new agent's folder, from `agent.created`: with the provider, it finds
-   * the boundary the creation hook applied (`created-boundary.ts`) when the
-   * snapshot shows no prompt yet.
-   */
-  cwd?: string;
 }
 
 function nonEmpty(value: unknown): string | null {
@@ -116,21 +102,6 @@ function promptHoldsRoleText(snapshot: LabelAgentSnapshot, role: BmRole): boolea
   const metadata = snapshot.persistence?.metadata;
   const prompt = metadata !== null && typeof metadata === "object" ? (metadata as { systemPrompt?: unknown }).systemPrompt : undefined;
   return typeof prompt !== "string" || prompt.includes(roleTextOf(role));
-}
-
-export { BOUNDARY_LABEL };
-
-/**
- * A new Worker's or Reviewer's `bm.boundary` value from its prompt's facts
- * line: `on`, else `off` (a missing line reads as off); null for another role
- * or when the snapshot shows no prompt.
- */
-export function boundaryLabelOf(snapshot: LabelAgentSnapshot, role: BmRole): "on" | "off" | null {
-  if (role !== "worker" && role !== "reviewer") return null;
-  const metadata = snapshot.persistence?.metadata;
-  const prompt = metadata !== null && typeof metadata === "object" ? (metadata as { systemPrompt?: unknown }).systemPrompt : undefined;
-  if (typeof prompt !== "string") return null;
-  return actionBoundaryOfPrompt(prompt) === "on" ? "on" : "off";
 }
 
 /**
@@ -159,8 +130,6 @@ export function createAgentLabeller(deps: AgentLabelsDeps = {}) {
     // Marked before the first await: two events for one agent label it once.
     handled.add(agentId);
     if (stamp) stamped.add(agentId);
-    // Taken whatever the snapshot shows, so each creation uses up its own entry.
-    const recorded = stamp && (role === "worker" || role === "reviewer") ? takeCreatedBoundary(provider, options.cwd) : null;
     try {
       const snapshot = (await paseo.agents.ref(agentId).refresh())?.agent ?? null;
       if (snapshot === null) {
@@ -184,9 +153,6 @@ export function createAgentLabeller(deps: AgentLabelsDeps = {}) {
         if (promptHoldsRoleText(snapshot, role)) labels[INSTRUCTIONS_LABEL] = currentInstructionsHash(role);
         else log(`[paseo-bm] ${agentId} was created without this build's ${role} instructions, so it is not marked as current.`);
       }
-      // The prompt's facts line when the snapshot shows it, else the hook's record.
-      const boundary = stamp ? (boundaryLabelOf(snapshot, role) ?? recorded) : null;
-      if (boundary !== null && current[BOUNDARY_LABEL] !== boundary) labels[BOUNDARY_LABEL] = boundary;
       if (Object.keys(labels).length === 0) return "already-labelled";
       const result = await setAgentLabels(agentId, labels, deps.cli);
       if (!result.ok) {
@@ -259,10 +225,7 @@ export function registerAgentLabels(
         // `PaseoApi` is structurally a `ScanPaseo`; typecheck:plugin checks it here.
         const paseo: ScanPaseo = context.paseo;
         void labeller.scanOnce(paseo);
-        await labeller.labelAgent(event.agent.id, event.agent.provider, paseo, {
-          created: true,
-          ...(typeof event.agent.cwd === "string" ? { cwd: event.agent.cwd } : {}),
-        });
+        await labeller.labelAgent(event.agent.id, event.agent.provider, paseo, { created: true });
       } catch (error) {
         console.warn(`[paseo-bm] labelling a new agent failed: ${errorText(error)}`);
       }

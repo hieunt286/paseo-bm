@@ -21,6 +21,7 @@ import {
 } from "../plugin/shared/contracts";
 import { GRANT_TTL_MS, markNeedsConfirmation, supersedeDecision, withdrawDecision, type Decision } from "../plugin/shared/decisions";
 import { DECISION_REQUEST, DECISION_WS, makeDecision, storedOrchestratorAnswer } from "./helpers/decisions";
+import { SUGGESTS_MARKS, proposalOf } from "../plugin/client/chat-card-decision";
 
 /**
  * The `decisions.*` RPCs (autonomy design §A.6) against a temporary data
@@ -329,6 +330,19 @@ describe("the challenger's prediction reaches the owner only after the answer (a
     expect(answered.decision.prediction).toEqual(predicted);
     expect(handleDecisionsGet({ id: q(1).id }, deps).decision.prediction).toEqual(predicted);
     expect(handleDecisionsList({ scope: "workspace", workspaceId: DECISION_WS }, deps).decisions[0]!.prediction).toEqual(predicted);
+  });
+
+  it("a Main's recommendation (prediction.main) reaches the owner's reads of an open decision, so the card draws \"Main suggests\"", () => {
+    const main = { optionKey: "c", reason: "Hold until the contract tests pass.", at: NOW };
+    store().open(q(1, { prediction: { ...predicted, main } }));
+    const shown = { ...hidden, main };
+    const got = handleDecisionsGet({ id: q(1).id }, deps).decision;
+    expect(got.prediction).toEqual(shown);
+    for (const input of [{ scope: "inbox" as const }, { scope: "request" as const, requestId: DECISION_REQUEST }]) {
+      expect(handleDecisionsList(input, deps).decisions.map((decision) => decision.prediction)).toEqual([shown]);
+    }
+    expect(proposalOf(got)).toEqual({ by: "main", optionKey: "c", reason: main.reason, at: NOW });
+    expect(SUGGESTS_MARKS[proposalOf(got)!.by]).toBe("Main suggests");
   });
 });
 

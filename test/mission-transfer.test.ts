@@ -88,7 +88,7 @@ describe("transferRequests (design §5.1)", () => {
     expect(createMissionStore(home).journal(B).at(-1)).toMatchObject({ kind: "charter", by: "owner", text: `request ${RA} moved here from mission AIAS: XAI owns repo-a now` });
     const told = createOutbox(home).list(HOME_WS).filter((record) => record.kind === "message");
     expect(told.map((record) => [record.to, record.text.split("\n")[0]])).toEqual([
-      ["main-a", `request ${RA} and their Workers moved to mission XAI (Main main-x): XAI owns repo-a now. Plan without them; ask that mission with bm_ask_mission.`],
+      ["main-a", `request ${RA} and their Workers moved to mission XAI (Main main-x): XAI owns repo-a now. Plan without them; work for that mission goes to the owner with bm_owner_question and otherMission.`],
       ["main-x", `request ${RA} and their Workers moved here from mission AIAS: XAI owns repo-a now. They report to you now.`],
     ]);
   });

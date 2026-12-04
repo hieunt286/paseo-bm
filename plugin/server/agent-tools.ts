@@ -22,23 +22,15 @@
  * are: a call can add one reply where the owner is waiting for one, nothing
  * else.
  *
- * The Orchestrator's tools read every paseo-bm project, ask the owner and
- * send commands (Orchestrator design §5, ADR-014 decision 3), so its path carries a secret:
- * `/mcp/orchestrator/<secret>`, 32 random bytes in hex. Any other
- * `/mcp/orchestrator…` path is a `404`. The creation hook gets the URL from
- * `urlFor`; `orchestrator-tools.ts` runs the tools.
+ * The Orchestrator is retired (ADR-053 decision 1): its path,
+ * `/mcp/orchestrator/<secret>`, is gone, and any `/mcp/orchestrator…` path is
+ * a `404`. The secret an older build kept in `ui/orchestrator-endpoint.json`
+ * is neither read nor written any more, and the file is left where it is.
  *
  * The port outlives the process: it is kept in `~/.paseo-bm/ui/agent-tools.json`
  * and taken again on the next start, so a live agent keeps its tools across a
  * plugin reload. A port someone else took costs only that: a new port, and old
  * agents write their blocks by hand again (ADR-010, Q3 a).
- *
- * So does the secret, in `ui/orchestrator-endpoint.json` beside it (`0600`,
- * written atomically, read and written through no symlink): made once, when
- * that file is missing or unusable, and reused by every later start. Before
- * 2026-09-29 it lived in memory only, and a plugin reload left the Orchestrator
- * the owner opened the day before with a dead URL ("Error POSTing to
- * endpoint"). `secretSince` is when the stored secret was made.
  *
  * An agent the plugin creates itself, on a provider that can take the tools,
  * gets its own path instead: `/mcp/<worker|reviewer|manager>/<token>`, backed
@@ -71,13 +63,16 @@
  * refuses the call with the standing answer, so a chat answer never silently
  * contradicts one given on the card. Anything else gets the builder.
  *
+ * A call to a tool paseo-bm no longer serves (`RETIRED_TOOLS`) is refused with
+ * a line naming what to do instead, where a name no role ever served is a
+ * JSON-RPC `Unknown tool` error.
+ *
  * Nothing here throws into the plugin: a failure is one log line and no tools.
  */
 import { createOwnerQuestionTools } from "./owner-question";
 import { replacedMainRefusalOf } from "./mission-replace";
-import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { lstatSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { serverToolsFor, toolNamed, toolFacesFor, type ToolRole, type ToolFace } from "../shared/bm-tools";
 import {
@@ -95,21 +90,18 @@ import { ensureDataHome, resolveDataHome, type DataHomeDeps } from "./data-home"
 import { UI_DIR_NAME } from "./data-home";
 import { createWorkerCreationTools } from "./create-worker";
 import { createManagerTools, type ServerTools } from "./decision-tools";
-import { createOrchestratorTools, type OrchestratorTools } from "./orchestrator-tools";
 import { createWorkerTools } from "./decision-ask";
 import { createDeliveringTools, type DeliveringTools } from "./deliver-tools";
 import { createReviewTools } from "./review-tools";
 import { createPeerTools, type PeerTools } from "./peer-tools";
 import { createMissionTools } from "./mission-tools";
-import { createMissionSplitTools } from "./mission-split";
 import type { OnDecisionsSettled } from "./decision-rpc";
-import type { MissionSplitEvent } from "./event-bus";
 import { createMemoryTools } from "./memory-tools";
 import { currentTurnStartOf } from "./collector";
 import { BUILDER_SEND_LINES } from "./role-instructions";
 import { answeredByText, isAnswerable, questionDecisionId, type Decision } from "../shared/decisions";
 import { createDecisionStore } from "./decision-store";
-import { assertNoSymlinkOnPath, ensureStoreDir, writeStoreFileAtomically } from "./trace-store";
+import { ensureStoreDir, writeStoreFileAtomically } from "./trace-store";
 
 /** Name of the MCP server in an agent's config; Claude shows the tools as `mcp__paseo-bm__<tool>`. */
 export { AGENT_TOOLS_SERVER };
@@ -122,13 +114,8 @@ export const MAX_BODY_BYTES = 1_000_000;
  * so an agent on Pi or Copilot gets no tools and writes its blocks by hand.
  */
 export const TOOL_PROVIDERS: readonly string[] = ["claude", "codex", "opencode"];
-/** Bytes of the Orchestrator path's secret (design §5.1). */
-export const ORCHESTRATOR_SECRET_BYTES = 32;
 const STATE_FILE = "agent-tools.json";
 const STATE_VERSION = 1;
-/** The Orchestrator path's secret, kept beside the port (design §5.1). */
-export const SECRET_FILE = "orchestrator-endpoint.json";
-const SECRET_VERSION = 1;
 /** Newest first: a client asking for one we do not know gets the newest (MCP lifecycle). */
 const SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -149,6 +136,58 @@ function failure(id: unknown, code: number, message: string): JsonRpcReply {
   return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
 }
 
+/** What every retired Orchestrator tool answers (ADR-053 decision 1). */
+const ORCHESTRATOR_RETIRED =
+  "the Orchestrator is retired and the mission's Main coordinates: a Main works through its own tools, and the owner decides in the Inbox.";
+
+/**
+ * Tools paseo-bm no longer serves, each with what to do instead (simplification
+ * plan §4.6). An agent created before the tool was removed may still call it:
+ * it reads this line as a tool error, not a bare `Unknown tool`. Consulted only
+ * when the calling role does not serve the name. A phase that removes a tool
+ * adds it here.
+ */
+export const RETIRED_TOOLS: Readonly<Record<string, string>> = {
+  bm_send_command: ORCHESTRATOR_RETIRED,
+  bm_propose_command: ORCHESTRATOR_RETIRED,
+  bm_predict: ORCHESTRATOR_RETIRED,
+  bm_compact: "paseo-bm compacts sessions itself; carry on with your work.",
+  bm_handoff: "nothing hands work over any more: a request past its size rolls over, and its work goes on in a new request; carry on with your work.",
+  bm_set_autopilot: ORCHESTRATOR_RETIRED,
+  bm_assessment: ORCHESTRATOR_RETIRED,
+  bm_ask_mission:
+    "links between missions are retired: for work or an answer from another mission, ask the owner with bm_owner_question and otherMission (its code); they send it to that mission's Main, add the repo to your mission, or say not now.",
+  // ADR-053 decision 1: the Orchestrator's own tools. Its bm_decisions, bm_repo and bm_reply share a name with tools other roles still serve.
+  bm_projects: ORCHESTRATOR_RETIRED,
+  bm_missions: ORCHESTRATOR_RETIRED,
+  bm_request: ORCHESTRATOR_RETIRED,
+  bm_agent_messages: ORCHESTRATOR_RETIRED,
+  bm_govern: ORCHESTRATOR_RETIRED,
+  bm_arbitrate: ORCHESTRATOR_RETIRED,
+  bm_create_main: ORCHESTRATOR_RETIRED,
+  bm_ask_owner: ORCHESTRATOR_RETIRED,
+  bm_decide: ORCHESTRATOR_RETIRED,
+  bm_direct_worker: ORCHESTRATOR_RETIRED,
+  bm_note: ORCHESTRATOR_RETIRED,
+  bm_findings: ORCHESTRATOR_RETIRED,
+  bm_why: ORCHESTRATOR_RETIRED,
+  // ADR-053 decision 1: mission splits are retired with the governor.
+  bm_split_mission:
+    "mission splits are retired, and the mission's Main coordinates its own requests: to move requests to another open mission, ask the owner with bm_mission_update and transfer; for work another mission should do, ask the owner with bm_owner_question and otherMission.",
+};
+
+/** The refusal of a call to a retired tool (`RETIRED_TOOLS`), or null when `name` is not one. Pure. */
+export function retiredToolRefusalOf(name: unknown): string | null {
+  if (typeof name !== "string" || !Object.hasOwn(RETIRED_TOOLS, name)) return null;
+  return `${name} is retired: ${RETIRED_TOOLS[name]} Nothing was done.`;
+}
+
+/** A tool error naming what to do instead, for a retired tool; else the JSON-RPC `Unknown tool` error. */
+function unknownTool(id: unknown, name: unknown): JsonRpcReply {
+  const retired = retiredToolRefusalOf(name);
+  return retired === null ? failure(id, -32602, `Unknown tool: ${String(name)}`) : reply(id, { content: [{ type: "text", text: retired }], isError: true });
+}
+
 function describe(tool: ToolFace) {
   return { name: tool.name, description: tool.description, inputSchema: tool.inputSchema };
 }
@@ -163,10 +202,8 @@ export { BUILDER_SEND_LINES };
 
 /**
  * The answer to one JSON-RPC message for `role`, or null for a notification.
- * Pure: the transport is `startAgentTools`. The Orchestrator's tool calls are
- * not answered here — they read and write plugin data — but by
- * `answerOrchestrator`. `bound`: the caller is bound (design §16.6), so
- * `tools/list` shows its delivering and creating tools too.
+ * Pure: the transport is `startAgentTools`. `bound`: the caller is bound
+ * (design §16.6), so `tools/list` shows its delivering and creating tools too.
  */
 export function answer(role: ToolRole, message: unknown, bound = false): JsonRpcReply | null {
   if (message === null || typeof message !== "object" || Array.isArray(message)) return failure(null, -32600, "Invalid Request");
@@ -185,11 +222,10 @@ export function answer(role: ToolRole, message: unknown, bound = false): JsonRpc
     case "tools/list":
       return reply(id, { tools: toolFacesFor(role, bound).map(describe) });
     case "tools/call": {
-      if (role === "orchestrator") return failure(id, -32603, "The Orchestrator's tools run on the plugin server");
       const call = (params ?? {}) as { name?: unknown; arguments?: unknown };
       if (serverToolsFor(role).some((face) => face.name === call.name)) return failure(id, -32603, `${String(call.name)} runs on the plugin server`);
       const tool = typeof call.name === "string" ? toolNamed(call.name) : undefined;
-      if (tool === undefined || tool.role !== role) return failure(id, -32602, `Unknown tool: ${String(call.name)}`);
+      if (tool === undefined || tool.role !== role) return unknownTool(id, call.name);
       const result = tool.run(call.arguments ?? {});
       const sendLine = BUILDER_SEND_LINES[tool.name];
       return result.ok
@@ -205,20 +241,11 @@ export function answer(role: ToolRole, message: unknown, bound = false): JsonRpc
 }
 
 /**
- * `answer`, with the Orchestrator's tool calls run by `tools`. An unknown
- * tool is a JSON-RPC error; a refused call is a tool result with `isError`,
- * so the agent reads why.
- */
-export async function answerOrchestrator(message: unknown, tools: OrchestratorTools): Promise<JsonRpcReply | null> {
-  return answerWithServerTools("orchestrator", message, tools);
-}
-
-/**
  * `answer` for `role`, with calls of the tools `tools` has run by them (the
- * Orchestrator's, or the Manager's `bm_decisions`); every other message is the
- * pure `answer`'s. For the Orchestrator, a tool `tools` does not have is a
- * JSON-RPC error. `caller` is who a token path names (design §16.5), or null
- * on the role path; the tools receive it.
+ * Manager's `bm_decisions`, for one); every other message is the pure
+ * `answer`'s, so a retired tool gets its refusal (`RETIRED_TOOLS`). `caller`
+ * is who a token path names (design §16.5), or null on the role path; the
+ * tools receive it.
  */
 export async function answerWithServerTools(
   role: ToolRole,
@@ -252,12 +279,10 @@ async function serve(
     const refusal = settledAnswersRefusalOf(home, call.arguments);
     if (refusal !== null) return { reply: reply(id, { content: [{ type: "text", text: refusal }], isError: true }), served: false };
   }
-  if (typeof call.name !== "string" || !tools.has(call.name)) {
-    return role === "orchestrator" ? { reply: failure(id, -32602, `Unknown tool: ${String(call.name)}`), served: false } : built();
-  }
+  if (typeof call.name !== "string" || !tools.has(call.name)) return built();
   // A builder's name (bm_report, bm_review, bm_answers) delivers only for a bound caller (design §16.6);
   // every other caller gets the builder, as before.
-  if (!bound && role !== "orchestrator" && toolNamed(call.name)?.role === role) return built();
+  if (!bound && toolNamed(call.name)?.role === role) return built();
   // Mission runtime design §3.6 (ADR-051 decision 3): every tool of a replaced Main refuses and names the current Main.
   const replaced = role === "manager" && home !== null ? replacedMainRefusalOf(home, caller, call.name, call.arguments) : null;
   if (replaced !== null) return { reply: reply(id, { content: [{ type: "text", text: replaced }], isError: true }), served: true };
@@ -302,28 +327,15 @@ export function settledAnswersRefusalOf(home: string, input: unknown): string | 
   }
 }
 
-/** A new secret for the Orchestrator's path; `startAgentTools` keeps it on disk. */
-export function newOrchestratorSecret(): string {
-  return randomBytes(ORCHESTRATOR_SECRET_BYTES).toString("hex");
-}
-
-function sameSecret(given: string, secret: string): boolean {
-  const a = Buffer.from(given);
-  const b = Buffer.from(secret);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
 /**
  * What a path serves: the role, and the per-agent token of a bound path
- * (`/mcp/<worker|reviewer|manager>/<64 hex>`, design §16.5), else null. The
- * Orchestrator's only with the right secret. A token is only its shape here;
- * the endpoint looks it up.
+ * (`/mcp/<worker|reviewer|manager>/<64 hex>`, design §16.5), else null — the
+ * retired Orchestrator's `/mcp/orchestrator/<secret>` included (ADR-053
+ * decision 1). A token is only its shape here; the endpoint looks it up.
  */
-export function routeOfPath(path: string, secret: string): { role: ToolRole; token: string | null } | null {
+export function routeOfPath(path: string): { role: ToolRole; token: string | null } | null {
   const match = /^\/mcp\/(worker|reviewer|manager)(?:\/([0-9a-f]{64}))?\/?$/.exec(path);
-  if (match !== null) return { role: match[1] as ToolRole, token: match[2] ?? null };
-  const orchestrator = /^\/mcp\/orchestrator\/([0-9a-f]+)\/?$/.exec(path);
-  return orchestrator !== null && sameSecret(orchestrator[1]!, secret) ? { role: "orchestrator", token: null } : null;
+  return match === null ? null : { role: match[1] as ToolRole, token: match[2] ?? null };
 }
 
 /**
@@ -369,9 +381,8 @@ function send(response: ServerResponse, status: number, body?: unknown): void {
 }
 
 interface HandleContext {
-  secret: string;
-  /** Every role's server-run tools; the Orchestrator's are its own. */
-  tools: { orchestrator: OrchestratorTools } & Record<Exclude<ToolRole, "orchestrator">, ServerTools>;
+  /** Every role's server-run tools. */
+  tools: Record<ToolRole, ServerTools>;
   /** The per-agent bindings (design §16.5); null without a data folder. */
   bindings: BindingStore | null;
   /** The data folder: an unbound Manager's `bm_answers` is checked against its decisions (design §7.17.8 c). */
@@ -379,12 +390,12 @@ interface HandleContext {
   log: (line: string) => void;
 }
 
-async function handle(request: IncomingMessage, response: ServerResponse, { secret, tools, bindings, home, log }: HandleContext): Promise<void> {
+async function handle(request: IncomingMessage, response: ServerResponse, { tools, bindings, home, log }: HandleContext): Promise<void> {
   // An agent's MCP client sends no Origin; a web page always does.
   if (request.headers.origin !== undefined) return send(response, 403);
   const host = (request.headers.host ?? "").replace(/:\d+$/, "").toLowerCase();
   if (host !== "127.0.0.1" && host !== "localhost") return send(response, 403);
-  const route = routeOfPath(new URL(request.url ?? "/", "http://127.0.0.1").pathname, secret);
+  const route = routeOfPath(new URL(request.url ?? "/", "http://127.0.0.1").pathname);
   if (route === null) return send(response, 404);
   const role = route.role;
   // Streamable HTTP lets a client open a server-sent event stream with GET; there is nothing to stream.
@@ -405,17 +416,15 @@ async function handle(request: IncomingMessage, response: ServerResponse, { secr
   const who = caller === null ? "" : caller.agentId === null ? " (binding still pending)" : ` (agent ${caller.agentId})`;
   const answered: Array<JsonRpcReply | null> = [];
   for (const message of messages) {
-    const { reply, served } = role === "orchestrator" ? { reply: await answerOrchestrator(message, tools.orchestrator), served: true } : await serve(role, message, tools[role], caller, home);
+    const { reply, served } = await serve(role, message, tools[role], caller, home);
     // One line per call of a real tool, for the numbers of AT-5; an unknown tool is not worth one.
     if (reply !== null && "result" in reply && (message as JsonRpcRequest).method === "tools/call") {
       const name = String(((message as JsonRpcRequest).params as { name?: unknown }).name);
       const refused = (reply.result as { isError?: boolean }).isError === true;
       log(
-        role === "orchestrator"
-          ? `[paseo-bm] ${name} ${refused ? "refused a call" : "answered"} for the orchestrator`
-          : served
-            ? `[paseo-bm] ${name} ${refused ? "refused a call" : "answered"} for a ${role}${who}`
-            : `[paseo-bm] ${name} ${refused ? "refused its input" : "built a block"} for a ${role}${who}`,
+        served
+          ? `[paseo-bm] ${name} ${refused ? "refused a call" : "answered"} for a ${role}${who}`
+          : `[paseo-bm] ${name} ${refused ? "refused its input" : "built a block"} for a ${role}${who}`,
       );
     }
     answered.push(reply);
@@ -490,50 +499,6 @@ function bindingStoreBeside(statePath: string, log: (line: string) => void): Bin
   }
 }
 
-/** Where the secret is kept: beside the port file. */
-export function secretPathOf(statePath: string): string {
-  return join(dirname(statePath), SECRET_FILE);
-}
-
-/**
- * The secret saved by an earlier start and when it was made, or null when
- * there is none to trust: no file, not ours, a symlink on the way, readable by
- * anyone but the user, a secret of the wrong shape, or a time that cannot be
- * read or lies ahead of `now` (every agent would then look stale, and each
- * wake-up would replace the Orchestrator again). Never throws.
- */
-export function savedSecret(path: string, now: Date): { secret: string; since: Date } | null {
-  try {
-    assertNoSymlinkOnPath(dirname(dirname(path)), path);
-    if ((lstatSync(path).mode & 0o077) !== 0) return null;
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as { schemaVersion?: unknown; secret?: unknown; createdAt?: unknown };
-    if (parsed.schemaVersion !== SECRET_VERSION || typeof parsed.secret !== "string" || typeof parsed.createdAt !== "string") return null;
-    if (!new RegExp(`^[0-9a-f]{${ORCHESTRATOR_SECRET_BYTES * 2}}$`).test(parsed.secret)) return null;
-    const since = Date.parse(parsed.createdAt);
-    if (Number.isNaN(since) || since > now.getTime()) return null;
-    return { secret: parsed.secret, since: new Date(since) };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The saved secret, or a new one saved for the next start. A secret that
- * cannot be saved still serves this start; the next one makes another, and an
- * Orchestrator created meanwhile is then replaced at its next wake-up.
- */
-function orchestratorSecretOf(path: string, now: Date, log: (line: string) => void): { secret: string; since: Date } {
-  const saved = savedSecret(path, now);
-  if (saved !== null) return saved;
-  const made = { secret: newOrchestratorSecret(), since: now };
-  try {
-    saveState(path, { schemaVersion: SECRET_VERSION, secret: made.secret, createdAt: now.toISOString() });
-  } catch (error) {
-    log(`[paseo-bm] could not save the Orchestrator's endpoint secret: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  return made;
-}
-
 function listen(server: Server, port: number): Promise<number | null> {
   return new Promise((resolve) => {
     const onError = () => {
@@ -552,21 +517,14 @@ function listen(server: Server, port: number): Promise<number | null> {
 }
 
 export interface AgentToolsEndpoint {
-  /** The URL of `role`'s tools, or null while the endpoint is not listening; the Orchestrator's carries the secret. */
+  /** The URL of `role`'s tools, or null while the endpoint is not listening. */
   urlFor(role: ToolRole): string | null;
   /** The per-agent bindings (design §16.5); null when the data folder cannot be used. */
   readonly bindings: BindingStore | null;
   /** Issues and settles the bindings of the agents the plugin creates itself (a fallback Worker, a Manager). */
   readonly binder: AgentBinder;
-  /** Hands the Orchestrator's tools a Paseo handle from a hook or RPC context (`orchestrator-tools.ts`). */
+  /** Hands the server-run tools a Paseo handle from a hook or RPC context: the creating and delivering tools need one. */
   usePaseo(paseo: unknown): void;
-  /**
-   * When the Orchestrator path's secret was made — by this start or, the
-   * secret being kept on disk, an earlier one — or null when the endpoint has
-   * none. An Orchestrator created before it has an old URL and no tools
-   * (design §5.1, `toolsStaleSince`).
-   */
-  readonly secretSince: Date | null;
   /** Resolves once the endpoint listens, or failed to. */
   ready: Promise<void>;
   close(): Promise<void>;
@@ -575,8 +533,6 @@ export interface AgentToolsEndpoint {
 export interface StartOptions {
   statePath?: string;
   log?: (line: string) => void;
-  /** The Orchestrator's tools; `createOrchestratorTools()` by default. */
-  orchestrator?: OrchestratorTools;
   /** The Manager's server-run tools (`bm_decisions`); `createManagerTools()` by default. */
   manager?: ServerTools;
   /**
@@ -603,7 +559,7 @@ export interface StartOptions {
   /**
    * The bound Manager's and Worker's peer tools (design §7.17.3: `bm_peers`,
    * `bm_peer_reply`, and the Worker's `bm_ask_project`); `createPeerTools` with this endpoint's
-   * binder, Paseo handle and data folder by default.
+   * Paseo handle and data folder by default.
    */
   peerTools?: PeerTools;
   /**
@@ -616,12 +572,8 @@ export interface StartOptions {
   onDecisionsOpened?: (opened: readonly Decision[], paseo: unknown) => unknown;
   /** Where a Main's `bm_answer_worker` answers go (missions design §4): the delivery the owner's answers take. */
   onDecisionsSettled?: OnDecisionsSettled;
-  /** Where a Main's `bm_split_mission` suggestion goes (missions design §9.6): its `mission.split` event, to the event bus. */
-  onMissionSplit?: (events: readonly MissionSplitEvent[], paseo: unknown) => unknown;
   /** The per-agent bindings; the data folder's `ui/agent-bindings.json` by default (design §16.5). */
   bindings?: BindingStore | null;
-  /** The clock that stamps a new secret's `secretSince`; tests only. */
-  now?: () => Date;
 }
 
 /**
@@ -670,20 +622,6 @@ export function binderOf(
   };
 }
 
-/**
- * Whether an Orchestrator agent created at `createdAt` has lost its tools: it
- * was created before the secret made at `since`, so the URL its session holds
- * is `404` now (design §5.1). A missing or unreadable creation time, or no
- * secret at all, cannot tell, and reads as not stale.
- */
-export function toolsStaleSince(since: Date | null): (agent: { createdAt: string | null }) => boolean {
-  return (agent) => {
-    if (since === null || agent.createdAt === null) return false;
-    const created = Date.parse(agent.createdAt);
-    return !Number.isNaN(created) && created < since.getTime();
-  };
-}
-
 /** Starts the endpoint: the saved port first, any free port after. Never throws. */
 export function startAgentTools(options: StartOptions = {}): AgentToolsEndpoint {
   const log = options.log ?? ((line: string) => console.warn(line));
@@ -697,20 +635,16 @@ export function startAgentTools(options: StartOptions = {}): AgentToolsEndpoint 
       bindings: null,
       binder: NO_BINDER,
       usePaseo: () => {},
-      secretSince: null,
       ready: Promise.resolve(),
       close: async () => {},
     };
   }
   const path = resolved.path;
-  const orchestrator = options.orchestrator ?? createOrchestratorTools();
   const baseWorker = options.worker ?? createWorkerTools();
-  const { secret, since: secretSince } = orchestratorSecretOf(secretPathOf(path), (options.now ?? (() => new Date()))(), log);
-  // Beside the port and the secret: `<data folder>/ui/agent-bindings.json` (design §16.5).
+  // Beside the port: `<data folder>/ui/agent-bindings.json` (design §16.5).
   const bindings = options.bindings !== undefined ? options.bindings : bindingStoreBeside(path, log);
   let port: number | null = null;
-  const urlFor = (role: ToolRole): string | null =>
-    port === null ? null : `http://127.0.0.1:${port}/mcp/${role}${role === "orchestrator" ? `/${secret}` : ""}`;
+  const urlFor = (role: ToolRole): string | null => (port === null ? null : `http://127.0.0.1:${port}/mcp/${role}`);
   const binder = binderOf(urlFor, bindings, log);
   // The last Paseo handle a hook or RPC brought: the creating tools need one (design §16.6).
   let paseoHandle: unknown = null;
@@ -725,7 +659,7 @@ export function startAgentTools(options: StartOptions = {}): AgentToolsEndpoint 
       turnStartOf: currentTurnStartOf,
       ...(options.onDecisionsOpened === undefined ? {} : { onOpened: options.onDecisionsOpened }),
     });
-  const peer = options.peerTools ?? createPeerTools({ binder: () => binder, paseo: () => paseoHandle, home: () => home, log });
+  const peer = options.peerTools ?? createPeerTools({ paseo: () => paseoHandle, home: () => home, log });
   // Missions design §2.5, §4, §5: bm_memory for a Main and a Worker, and the Main's bm_repo.
   const memory = createMemoryTools({ paseo: () => paseoHandle, home: () => home });
   const manager = joinServerTools(
@@ -745,12 +679,8 @@ export function startAgentTools(options: StartOptions = {}): AgentToolsEndpoint 
             turnStartOf: currentTurnStartOf,
             ...(options.onDecisionsSettled === undefined ? {} : { onSettled: options.onDecisionsSettled }),
           })),
-      // Missions design §9.6: the Main's bm_split_mission, published to the governor as mission.split.
       joinServerTools(
-        joinServerTools(
-          memory.manager,
-          createMissionSplitTools({ paseo: () => paseoHandle, home: () => home, log, ...(options.onMissionSplit === undefined ? {} : { publish: options.onMissionSplit }) }),
-        ),
+        memory.manager,
         // Mission runtime design §4.6: the Main asks the owner with a stored decision.
         createOwnerQuestionTools({ home: () => home, log, turnStartOf: currentTurnStartOf }),
       ),
@@ -773,7 +703,7 @@ export function startAgentTools(options: StartOptions = {}): AgentToolsEndpoint 
   );
   const reviewer = delivering.reviewer;
   const server = createServer((request, response) => {
-    handle(request, response, { secret, tools: { orchestrator, manager, worker, reviewer }, bindings, home, log }).catch(() => send(response, 500));
+    handle(request, response, { tools: { manager, worker, reviewer }, bindings, home, log }).catch(() => send(response, 500));
   });
   const ready = (async () => {
     try {
@@ -798,9 +728,7 @@ export function startAgentTools(options: StartOptions = {}): AgentToolsEndpoint 
     binder,
     usePaseo: (paseo) => {
       if (paseo !== null && paseo !== undefined) paseoHandle = paseo;
-      orchestrator.usePaseo(paseo);
     },
-    secretSince,
     ready,
     // After `ready`: closing a server whose listen is still pending leaves that listen unanswered.
     close: async () => {

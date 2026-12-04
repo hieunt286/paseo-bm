@@ -5,10 +5,9 @@
  * `review-budget.ts` rebuilt this on its own; the rules need the same trace,
  * so the rebuild lives here and every check shares it.
  * Built from the store's records and the live agent list (Dashboard design
- * §6) — never from `traces.get`, so there is no pricing, no bead lookup and no
- * timeline read. The Dashboard's `readTraceContext` rebuilds through
- * `workspaceTracesOf` too, so both read one rebuild (code review 2026-09-30
- * §4).
+ * §6), with no pricing, no bead lookup and no timeline read. The Dashboard's
+ * `readTraceContext` rebuilds through `workspaceTracesOf` too, so both read
+ * one rebuild (code review 2026-09-30 §4).
  *
  * It also keeps what the Orchestrator's tools, `orchestrator.state` and the
  * watchers read of a rebuilt trace (`firstLine`, `requestKeyOf`,
@@ -16,7 +15,7 @@
  * module for it (code review 2026-09-30 §4), and their one scan of recent
  * requests (`recentWorkspacesOf`, `recentTracesOf`, §3.5).
  */
-import type { RuleInput, RuleMessage, RuleReviewGrant } from "../shared/rule-input";
+import type { RuleInput, RuleMessage, RuleReviewGrant } from "../shared/review-cap";
 import type { TraceRecord, TraceWorkspaceMeta } from "../shared/contracts";
 import { byAt } from "../shared/order";
 import { redactText } from "./collector";
@@ -263,24 +262,6 @@ export async function requestReviewCountOf(deps: RequestTraceDeps, workspaceId: 
 /** The request a Worker or Reviewer belongs to, or undefined when it is linked to none. */
 export function traceOfAgent(traces: readonly ReconstructedTrace[], agentId: string): ReconstructedTrace | undefined {
   return traces.find((candidate) => candidate.workerIds.includes(agentId) || candidate.reviewerIds.includes(agentId));
-}
-
-/**
- * The request a Manager's newest recorded turn belongs to: a Manager serves
- * many requests, and the turn that just ended is the one that counts.
- */
-export function traceOfManagerTurn(
-  traces: readonly ReconstructedTrace[],
-  managerAgentId: string,
-): ReconstructedTrace | undefined {
-  let newest: { trace: ReconstructedTrace; at: string } | undefined;
-  for (const trace of traces) {
-    for (const record of trace.records) {
-      if (record.agentId !== managerAgentId || record.role !== "manager") continue;
-      if (newest === undefined || record.at > newest.at) newest = { trace, at: record.at };
-    }
-  }
-  return newest?.trace;
 }
 
 /** The trace of the request a Worker or Reviewer belongs to, or null. */

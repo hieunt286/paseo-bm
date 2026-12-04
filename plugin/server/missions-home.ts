@@ -10,15 +10,17 @@
  *   hook reads the places (`missionsPlaceOf`, `isMissionsHome`): a
  *   `bm-manager` the owner opens in the root is an unassigned Main; one in a
  *   mission's workspace is that mission's.
- * - **Creating** (§3.3): `missions.create { name?, code?, repos?, goal? }`
- *   writes the mission and creates its Main (`createMain`) — or, without a
- *   name and a code (the Command Center's "New mission"), an unassigned Main.
+ * - **Creating** (§3.3): `missions.create { name?, code?, repos?, goal?, answers?, confirmed? }`
+ *   writes the mission, its switch where it starts (ADR-053 decision 3:
+ *   `answers`, else where new missions start, `startNewMissionSwitch`), and
+ *   creates its Main (`createMain`) — or, without a name and a code (the
+ *   Command Center's "New mission"), an unassigned Main.
  *   `mission.ensure { missionId, replace? }` opens the mission's live Main
  *   (`findMain`), creating one when there is none, or a successor on
  *   `replace`; every change of the mission's Main then takes `replaceMain`
  *   (`mission-replace.ts`, §3.4).
  * - **The brief** (`mainBriefOf`, §3.5) and the **Runtime facts**
- *   (`mainFactsOf`): the mission, its level's cells and its repos' levels.
+ *   (`mainFactsOf`): the mission and its switch (ADR-053 decision 3).
  * - **Keeping the title** (§3.2): `syncMainTitle` after a rename.
  * - **A cleared conversation** (§3.3, `createMainSuccession`): at
  *   `agent.archived` of the Main of an open mission, the mission awaits a
@@ -41,22 +43,18 @@ import {
   type MissionsCreateInput,
   type MissionsCreateOutput,
 } from "../shared/contracts";
-import { levelOf } from "../shared/autonomy";
-import { effectivePolicy } from "./placements";
 import { roleOfProvider } from "./agent-role";
 import { NO_BINDER, type AgentBinder, type BindingStore } from "./agent-bindings";
 import { createJsonFileStore, ensureDataDir, writeFileAtomically } from "./data-files";
-import { UI_DIR_NAME } from "./data-home";
+import { UI_DIR_NAME, orchestratorHomeOf } from "./data-home";
 import { hasOutdatedInstructions } from "./instructions-label";
 import { REPLACES_LABEL, VERSION_LABEL, createMain, ensureRolesFor, findMain, setupNoticeFor, type ManagerPaseo } from "./manager";
-import { MISSION_CLASSES, createMissionAutonomyStore } from "./mission-autonomy-store";
+import { createMissionAutonomyStore, startNewMissionSwitch } from "./mission-autonomy-store";
 import { replaceMain, type ReplaceMainDeps } from "./mission-replace";
-import { offerMerges } from "./mission-ownership";
 import { MISSIONS_DIR_NAME, MISSION_ID_PATTERN, createMissionStore, journalQuietly, type Mission } from "./mission-store";
 import { missionStateOf } from "./mission-state";
 import { renderMissionState } from "../shared/mission-state";
 import { briefLineOf } from "./notices";
-import { orchestratorHomeOf } from "./orchestrator-agent";
 import { setAgentLabels, setAgentTitle, setWorkspaceTitle, type PaseoCliDeps } from "./paseo-cli";
 import { directoryIn, listedWorkspaces, titleIn, type DashboardPaseo, type ListedWorkspace } from "./paseo-directory";
 import { asRecord, nonEmpty } from "./role-choices";
@@ -73,8 +71,6 @@ export const MISSIONS_HOME_FILE = "missions-home.json";
 export const MISSIONS_HOME_VERSION = 1;
 /** How long a mission whose Main was archived awaits a successor (§3.3). */
 export const SUCCESSOR_WINDOW_MS = 60_000;
-/** The journal lines a brief carries (§3.5). */
-export const BRIEF_JOURNAL_LINES = 20;
 
 /** What the home folder's `README.md` says, so a user who finds it knows what it is. */
 export const MISSIONS_HOME_README = `# Mission-List
@@ -185,20 +181,6 @@ export function mainPlacesOf(home: string, mission: Pick<Mission, "legacyWorkspa
   return [...new Set([mission.workspaceId ?? null, record.workspaceId, record.legacyWorkspaceId, mission.legacyWorkspaceId].filter((id): id is string => id !== null))];
 }
 
-/** Every Missions place's workspace id: the root, the earlier shared home, each mission's workspace (ADR-034 decision 7). Never throws. */
-export function missionsWorkspaceIdsOf(home: string | null = dataHome()): string[] {
-  if (home === null) return [];
-  try {
-    const record = homeFile(home).read();
-    const missions = createMissionStore(home)
-      .list()
-      .flatMap((entry) => (entry.workspaceId == null ? [] : [entry.workspaceId]));
-    return [...new Set([record.workspaceId, record.legacyWorkspaceId, ...missions].filter((id): id is string => id !== null))];
-  } catch {
-    return [];
-  }
-}
-
 /** The SDK slice the home and its Mains use; `PaseoApi` is structurally assignable. */
 export type MissionsPaseo = ManagerPaseo & {
   workspaces: ManagerPaseo["workspaces"] & {
@@ -291,21 +273,13 @@ export async function ensureMissionWorkspace(paseo: Pick<MissionsPaseo, "workspa
 // The brief and the Runtime facts (§3.5).
 // ---------------------------------------------------------------------------
 
-/** A Main's Runtime facts: its mission, its level's cells, its repos' levels; `{ mission: null }` unassigned. Never throws. */
+/** A Main's Runtime facts: its mission and the mission's switch (ADR-053 decision 3); `{ mission: null }` unassigned. Never throws. */
 export function mainFactsOf(home: string | null, missionId: string | null): MainFacts {
   if (home === null || missionId === null) return { mission: null };
   try {
     const mission = createMissionStore(home).get(missionId);
     if (mission === null) return { mission: null };
-    const autonomy = createMissionAutonomyStore(home).get(missionId);
-    const delegated = MISSION_CLASSES.filter((name) => autonomy.cells[name].mode === "delegate");
-    // ADR-047: a live id reads its repo key's policy, as decisions do.
-    const policy = effectivePolicy(home);
-    return {
-      mission: { missionId, code: mission.code, name: mission.name },
-      level: { level: autonomy.level, delegated, owner: MISSION_CLASSES.filter((name) => !delegated.includes(name)) },
-      repoLevels: mission.charter.repos.map((workspaceId) => ({ workspaceId, level: levelOf(policy, workspaceId) })),
-    };
+    return { mission: { missionId, code: mission.code, name: mission.name }, answers: createMissionAutonomyStore(home).switchOf(missionId) };
   } catch {
     return { mission: null };
   }
@@ -443,6 +417,11 @@ export async function handleMissionsCreate(input: MissionsCreateInput, paseo: Mi
   const repos = [...new Set(input.repos ?? [])];
   if (!named && (repos.length > 0 || (input.goal ?? "").trim() !== "")) throw missionInvalid(["a mission's repos and goal need its name and code"]);
   const store = createMissionStore(home, deps.now === undefined ? {} : { now: deps.now });
+  const timed = deps.now === undefined ? {} : { now: deps.now };
+  // ADR-053 decision 3: effects the owner did not start from needs their confirmation, as on the mission page.
+  if (named && input.answers === "effects" && input.confirmed !== true && createMissionAutonomyStore(home, timed).newMissionSwitch().answers !== "effects") {
+    throw missionInvalid(["the Main answering questions with effects needs your confirmation; nothing was saved"]);
+  }
   // Every refusal before any write: the roles and the home are set up only for a mission that can be created.
   if (named) {
     const refused = repoRefusals(repos, await listedWorkspaces(paseo as unknown as DashboardPaseo), home);
@@ -456,6 +435,8 @@ export async function handleMissionsCreate(input: MissionsCreateInput, paseo: Mi
     const created = coded("E_MISSION_WRITE_FAILED", "write the mission", () => store.create({ code, name, goal: input.goal ?? "", repos, createdBy: "owner" }));
     if (!created.ok) throw missionInvalid(created.reasons);
     mission = created.mission;
+    // Before the Main's brief, whose Runtime facts name the switch.
+    startNewMissionSwitch(home, mission.missionId, input.answers, { ...timed, log: logOf(deps) });
   }
   // ADR-034: a named mission's Main starts in its own workspace; an unassigned one in the root.
   const workspaceId = mission === null ? root.workspaceId : await ensureMissionWorkspace(paseo, mission, deps);
@@ -474,8 +455,6 @@ export async function handleMissionsCreate(input: MissionsCreateInput, paseo: Mi
       ...(deps.log !== undefined ? { log: deps.log } : {}),
     });
     if (!named.ok) logOf(deps)(`[paseo-bm] Main ${main.agentId} of mission ${mission.code} was created, but the mission could not record it: ${named.reasons.join("; ")}`);
-    // Mission runtime design §5.2: an older one-repo mission of its repos is offered for merging.
-    offerMerges(home, mission.missionId, { now: deps.now?.() ?? new Date(), log: logOf(deps) });
   }
   return { missionId: mission?.missionId ?? null, agentId: main.agentId, created: true, toolsNotice: main.toolsNotice, setupNotice: await setupNoticeFor(paseo, ensured) };
 }

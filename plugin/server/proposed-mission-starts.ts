@@ -54,12 +54,6 @@ export function dropProposedMissionStartOf(mainId: string): boolean {
   return held.delete(mainId);
 }
 
-/** What is held for one Main turn, without taking it; tests only. */
-export function proposedMissionStartOf(mainId: string, turnStartedAt: string): ProposedMissionStart | null {
-  const current = held.get(mainId);
-  return current?.startedAt === turnStartedAt ? current.proposal : null;
-}
-
 /** Forgets every proposal, as a plugin reload does; tests only. */
 export function clearProposedMissionStarts(): void {
   held.clear();

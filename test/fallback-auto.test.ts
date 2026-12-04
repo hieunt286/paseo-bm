@@ -2,13 +2,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createAutonomyStore } from "../plugin/server/autonomy-store";
 import { clearDecisionStoreCache, createDecisionStore } from "../plugin/server/decision-store";
 import { RECOMMENDED_WAIT_WINDOW_MS, recommendedActionOf } from "../plugin/server/fallback-decisions";
 import { decidePending, registerFallbackRpcs, type FallbackAction } from "../plugin/server/fallback-rpc";
 import { ROLE_FALLBACK_FILE } from "../plugin/server/fallback-settings";
 import { ROLE_FALLBACK_STATE_FILE, recordIncident } from "../plugin/server/fallback-state";
-import { createPrecedentStore } from "../plugin/server/precedent-store";
 import { noticeQueue } from "../plugin/server/notice-queue";
 import type { FallbackIncident } from "../plugin/shared/contracts";
 import { fakePaseo } from "./helpers/fake-paseo";
@@ -16,12 +14,12 @@ import { fakePaseo } from "./helpers/fake-paseo";
 /**
  * ADR-022 decision 4: the fallback chain's Auto switch is retired. A role's
  * policy is Ask me or Off; a file that still stores `auto` reads as Ask me. A
- * new incident becomes the owner's `f:` decision (class `environment`), and it
- * is answered without the owner only by the owner's autonomy policy (the
- * recommended option at open, where `environment` is delegated; the
- * Orchestrator's `bm_decide` is covered in `autonomy-delegation.test.ts`) or
- * by a precedent — then its action runs through `fallback.act`, as a click's
- * would. Nothing is sent to the Manager. Fake daemon, temporary data folder.
+ * new incident becomes the owner's `f:` decision (class `environment`), and
+ * nothing answers it at open (ADR-053 decision 3): neither an earlier build's
+ * repo policy nor its precedents are read. A mission's Main resolves its
+ * request's incident (`main-fallback.test.ts`); its action runs through
+ * `fallback.act`, as a click's would. Nothing is sent to the Manager. Fake
+ * daemon, temporary data folder.
  */
 
 const NOW = new Date("2026-09-22T07:00:00.000Z");
@@ -153,8 +151,12 @@ describe("a new incident after the Auto switch was retired (ADR-022 decision 4)"
     expect(sent).toEqual([]);
   });
 
-  it("stays open when the owner delegates environment (ADR-025: no instant answer): it waits for the Orchestrator's bm_decide", async () => {
-    createAutonomyStore(home).set({ workspaceId: "wks_1", class: "environment", mode: "delegate", confirmed: true }, new Date().toISOString());
+  it("stays open when an earlier build's repo policy delegates environment: the policy is never read (ADR-053 decision 3)", async () => {
+    mkdirSync(join(home, "autonomy"), { recursive: true });
+    writeFileSync(
+      join(home, "autonomy", "policy.json"),
+      JSON.stringify({ version: 1, projects: { wks_1: { environment: { mode: "delegate", at: NOW.toISOString() } } }, challenger: {} }),
+    );
     const acts = actions();
     const sent = await recordUnder("auto", acts);
     expect(acts.roles).toEqual([]);
@@ -163,18 +165,16 @@ describe("a new incident after the Auto switch was retired (ADR-022 decision 4)"
     expect(sent).toEqual([]);
   });
 
-  it("is answered by itself when an owner precedent names one of its options: by precedent, run through fallback.act", async () => {
-    createPrecedentStore(home, { newId: () => "prec-1" }).save(
-      { scope: "wks_1", subject: "fallback-worker", text: "I'll handle it", sourceDecisionId: null, expiresInDays: 30 },
-      new Date(),
-    );
+  it("stays open when an earlier build's owner precedent names one of its options: precedents answer nothing at open (ADR-053 decision 3)", async () => {
+    mkdirSync(join(home, "autonomy"), { recursive: true });
+    const precedent = { id: "prec-1", scope: "wks_1", subject: "fallback-worker", text: "I'll handle it", sourceDecisionId: null, createdAt: NOW.toISOString(), expiresAt: at(30 * 24 * 60), supersededBy: null };
+    writeFileSync(join(home, "autonomy", "precedents.json"), JSON.stringify({ version: 1, entries: [precedent] }));
     const acts = actions();
-    await recordUnder("auto", acts);
-    await vi.waitFor(() => expect(read()[0]!.status).toBe("dismissed"));
+    const sent = await recordUnder("auto", acts);
     expect(acts.roles).toEqual([]);
-    await vi.waitFor(() =>
-      expect(decisions()).toMatchObject([{ id: `f:${ID}`, status: "answered", answer: { by: "precedent", optionKey: "dismiss" }, delivery: { kind: "fallback:dismiss", outcome: "sent" } }]),
-    );
+    expect(read()[0]!.status).toBe("pending");
+    expect(decisions()).toMatchObject([{ id: `f:${ID}`, status: "open", answer: null }]);
+    expect(sent).toEqual([]);
   });
 
   it("under Off, is recorded dismissed and opens no decision", async () => {

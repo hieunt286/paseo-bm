@@ -12,8 +12,8 @@
  *
  * Left out: paseo-bm's homes and the missions' placements (`traces.workspaces`'
  * `homes` and `placements`), worktree-only projects, and a project whose root
- * is a plugin home (the Mission-List project, the earlier missions home, the
- * Orchestrator's home).
+ * is a plugin home (the Mission-List project, the earlier missions home, and
+ * the home of the retired Orchestrator, which may still be on disk).
  *
  * Pure: no React, no React Native, no `server/` import.
  */
@@ -47,7 +47,7 @@ export interface MissionProject {
   workspaceId: string | null;
 }
 
-/** The plugin's own homes, by folder — a mission's own folder in Mission-List too: no project rooted there is listed (missions design §3.1). */
+/** The plugin's own homes, by folder — a mission's own folder in Mission-List too, and the retired Orchestrator's home left on disk: no project rooted there is listed (missions design §3.1). */
 const PLUGIN_HOME_ROOT = /\/(missions\/Mission-List(\/[^/]+)?|missions\/home|orchestrator\/home)\/?$/;
 /** A home folder `~` stands for: `/Users/<name>` (not the shared folder), `/home/<name>`, `/root`. */
 const HOME_FOLDER = /^(\/Users\/(?!Shared(\/|$))[^/]+|\/home\/[^/]+|\/root)(?=\/|$)/;
@@ -91,6 +91,25 @@ function sameFolder(a: string, b: string): boolean {
 function activityOf(entry: ListedWorkspaceEntry): number {
   const at = entry.activityAt === null || entry.activityAt === undefined ? Number.NaN : Date.parse(entry.activityAt);
   return Number.isNaN(at) ? 0 : at;
+}
+
+/**
+ * The workspaces with the plugin's own homes left out (missions design §3.1),
+ * and the mission placements, which nest under their repo (delivery line
+ * design §3.1): `homes` and `placements` from `traces.workspaces`. Undefined
+ * until that answered (`settled` when it failed: then none is known), so a
+ * home never shows for a moment. The surface names the Inbox's project groups
+ * from them.
+ */
+export function projectWorkspacesOf<T extends { id: string }>(
+  workspaces: readonly T[] | undefined,
+  stored: { homes?: readonly string[]; placements?: Readonly<Record<string, string>> } | undefined,
+  settled: boolean,
+): T[] | undefined {
+  if (workspaces === undefined || (stored === undefined && !settled)) return undefined;
+  const homes = new Set(stored?.homes ?? []);
+  const placements = stored?.placements ?? {};
+  return workspaces.filter((workspace) => !homes.has(workspace.id) && placements[workspace.id] === undefined);
 }
 
 /**

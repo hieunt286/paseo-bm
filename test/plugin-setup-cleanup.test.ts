@@ -3,8 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { COORDINATION_DIR_NAME, createCoordinationStore } from "../plugin/server/coordination-store";
-import { AUTONOMY_DIR_NAME, createAutonomyStore } from "../plugin/server/autonomy-store";
-import { createInterventionStore } from "../plugin/server/intervention-store";
 import { cleanupPaseoBm } from "../plugin/server/setup-machine";
 import { REQUESTS_DIR_NAME, createRequestRegistry } from "../plugin/server/request-registry";
 import { OUTBOX_DIR_NAME, createOutbox } from "../plugin/server/outbox";
@@ -14,6 +12,9 @@ import { ensureRoles, markCleanedUpThisRun } from "../plugin/server/setup-roles"
 import { readSetupState, updateSetupState } from "../plugin/server/setup-state";
 import { setupCleanupRpc } from "../plugin/shared/contracts";
 import { fakePaseo } from "./helpers/fake-paseo";
+
+/** The retired autonomy policy's folder (`autonomy/policy.json`), which the cleanup still deletes. */
+const AUTONOMY_DIR_NAME = "autonomy";
 
 /**
  * WP-404: "Remove paseo-bm's settings" (design §7.13.7, ADR-012 decision 6).
@@ -85,6 +86,9 @@ function fillDataHome(): void {
     writeFileSync(join(dataHome, "orchestrator", name), "{}");
   }
   writeFileSync(join(dataHome, "orchestrator", "assessments", "wks_1.jsonl"), "{}\n");
+  // The daily version check's cache (REQ-173): ours too.
+  mkdirSync(join(dataHome, "updates"), { recursive: true });
+  writeFileSync(join(dataHome, "updates", "check.json"), "{}");
   // Not ours: the CLI's pointer, the old installer's record and folders.
   // A valid pointer naming this same folder: it reads as "no pointer", which is
   // what a 0.4.0 CLI leaves on a machine whose data folder is the default one.
@@ -206,13 +210,14 @@ describe("deleting the data too", () => {
         "role-fallback.json",
         "role-fallback-state.json",
         "orchestrator",
+        "updates",
         join("ui", "answer-marks.json"),
         join("ui", "budget-told.json"),
         join("ui", "qa-ledger.json"),
         join("ui", "agent-tools.json"),
       ].sort(),
     );
-    for (const gone of ["traces", "role-extras.json", "role-fallback.json", "role-fallback-state.json", "orchestrator"]) {
+    for (const gone of ["traces", "role-extras.json", "role-fallback.json", "role-fallback-state.json", "orchestrator", "updates"]) {
       expect(existsSync(join(dataHome, gone))).toBe(false);
     }
     for (const kept of ["home.json", "install.json", ".lock", "plugin", "backups"]) {
@@ -271,7 +276,7 @@ describe("deleting the data too", () => {
   it("deletes Settings → Coordination with the rest (autonomy design §G.7)", async () => {
     const daemon = daemonWith();
     fillDataHome();
-    createCoordinationStore(dataHome).set({ key: "advice.everyFinished", value: 0 });
+    createCoordinationStore(dataHome).set({ key: "line.supervised", value: false });
     expect(existsSync(join(dataHome, COORDINATION_DIR_NAME, "settings.json"))).toBe(true);
 
     const result = await cleanupPaseoBm(daemon.paseo, { deleteData: true }, deps());
@@ -284,7 +289,9 @@ describe("deleting the data too", () => {
   it("deletes the autonomy policy with the rest (autonomy design §B.2)", async () => {
     const daemon = daemonWith();
     fillDataHome();
-    createAutonomyStore(dataHome).set({ workspaceId: "w1", class: "scope", mode: "delegate", confirmed: true }, "2026-09-30T10:00:00.000Z");
+    // The retired per-project policy an earlier build wrote (ADR-053 decision 3).
+    mkdirSync(join(dataHome, AUTONOMY_DIR_NAME), { recursive: true });
+    writeFileSync(join(dataHome, AUTONOMY_DIR_NAME, "policy.json"), JSON.stringify({ version: 1, projects: { w1: { scope: { mode: "delegate", at: "2026-09-30T10:00:00.000Z" } } }, challenger: {} }));
     expect(existsSync(join(dataHome, AUTONOMY_DIR_NAME, "policy.json"))).toBe(true);
 
     const result = await cleanupPaseoBm(daemon.paseo, { deleteData: true }, deps());
@@ -338,8 +345,9 @@ describe("deleting the data too", () => {
   it("deletes the intervention log with orchestrator/ (autonomy design §G.3)", async () => {
     const daemon = daemonWith();
     fillDataHome();
-    const log = createInterventionStore(dataHome);
-    log.record({ kind: "stop", workspaceId: "w1", requestId: null, targetAgentId: "agent-w", trigger: "orchestrator" });
+    // The log an earlier build kept beside the retired Orchestrator's files (ADR-053 decision 1).
+    const log = { path: join(dataHome, "orchestrator", "interventions.json") };
+    writeFileSync(log.path, JSON.stringify({ version: 1, interventions: [{ kind: "stop", workspaceId: "w1", requestId: null, targetAgentId: "agent-w", trigger: "orchestrator" }] }));
     expect(existsSync(log.path)).toBe(true);
 
     const result = await cleanupPaseoBm(daemon.paseo, { deleteData: true }, deps());
@@ -415,7 +423,7 @@ describe("after the button, before `paseo plugin remove`", () => {
 
     const again = await ensureRoles(daemon.paseo, { ...deps(), log: () => {}, resume: true });
 
-    expect(again.created).toEqual(["manager", "worker", "reviewer", "orchestrator"]);
+    expect(again.created).toEqual(["manager", "worker", "reviewer"]);
   });
 });
 

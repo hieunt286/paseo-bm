@@ -1,17 +1,15 @@
 /**
- * What the Tools & skills section says (change-014 outcome 5; experience
- * concept §4.4): the agent skills with their install state per agent and how
+ * What Settings' Tools & skills section says (change-014 outcome 5;
+ * experience concept §4.4; ADR-053 decision 8): the agent skills with their install state per agent and how
  * often recorded reports named them (`skills.usage`), the agent tools by
  * role, and the command-line tools `br` and `bv`.
  *
- * The skills' install state and the tools come from `setup.status`, as
- * Settings read them before Tools & skills became a section of its own; the
+ * The skills' install state and the tools come from `setup.status`; the
  * agent tools by role come from `shared/bm-tool-names.ts` (paseo-bm's own tools, as a bound agent gets them)
  * and `setup.status` (whether the last Manager and Worker got Paseo's).
  *
  * Pure: no React, no React Native, no `server/` import.
  */
-import type { ToolRole } from "../shared/bm-tools";
 import { BM_TOOL_NAMES } from "../shared/bm-tool-names";
 import type { SetupStatus, SkillUsage } from "../shared/contracts";
 import { GROUP_LOADING, type GroupState } from "./settings-model";
@@ -186,28 +184,24 @@ export interface AgentToolsRowView {
   bm: string;
 }
 
-const ROLE_ROWS: ReadonlyArray<{ role: ToolRole; label: string; paseo: string | null }> = [
+/** The roles whose tools the screen lists: the Manager, the Worker and the Reviewer (ADR-053 decision 1: no Orchestrator). */
+type ToolsRole = "manager" | "worker" | "reviewer";
+
+const ROLE_ROWS: ReadonlyArray<{ role: ToolsRole; label: string; paseo: string | null }> = [
   { role: "manager", label: "Manager", paseo: "create, message, cancel agents" },
   { role: "worker", label: "Worker", paseo: "create Reviewers, message, cancel" },
   { role: "reviewer", label: "Reviewer", paseo: null },
-  { role: "orchestrator", label: "Orchestrator", paseo: null },
 ];
-
-/** The Orchestrator's tools in short: how many, and what they are for. */
-export function orchestratorToolsText(): string {
-  return `${BM_TOOL_NAMES.orchestrator.length} tools · read, command, decide, compact, handoff`;
-}
 
 /**
  * The agent tools by role: Manager and Worker get Paseo's agent tools (off
  * for every agent while Paseo's switch is off; a warning when the last one
- * had none), the Reviewer and the Orchestrator none; then paseo-bm's own
- * tools per role, the Orchestrator's counted.
+ * had none), the Reviewer none; then paseo-bm's own tools per role.
  */
 export function agentToolsRows(status: SetupStatus): AgentToolsRowView[] {
   const inject = status.setup?.agentTools.injectIntoAgents;
   return ROLE_ROWS.map(({ role, label, paseo }) => {
-    const bm = role === "orchestrator" ? orchestratorToolsText() : BM_TOOL_NAMES[role].join(" · ") || "none";
+    const bm = BM_TOOL_NAMES[role].join(" · ") || "none";
     if (paseo === null) return { role: label, paseo: { text: "none", tone: "muted" }, bm };
     const seen = role === "manager" || role === "worker" ? status.paseoTools?.[role] : undefined;
     if (inject === false) return { role: label, paseo: { text: `${paseo} · off for every agent`, tone: "warning" }, bm };

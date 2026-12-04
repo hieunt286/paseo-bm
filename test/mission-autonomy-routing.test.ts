@@ -1,14 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearBindingCache, type ToolCaller } from "../plugin/server/agent-bindings";
-import { createAutonomyStore } from "../plugin/server/autonomy-store";
-import {
-  handleAutonomyPolicy,
-  handleAutonomySetMissionCell,
-  handleAutonomySetMissionLevel,
-} from "../plugin/server/autonomy-rpc";
 import { clearJsonFileCache } from "../plugin/server/data-files";
 import { answersMessageOf } from "../plugin/server/decision-delivery";
 import { clearMaterialiserMemory, materialiseTurn } from "../plugin/server/decision-materialiser";
@@ -20,21 +14,10 @@ import { createMissionStore } from "../plugin/server/mission-store";
 import { createMissionTools } from "../plugin/server/mission-tools";
 import { createOutbox } from "../plugin/server/outbox";
 import { ensureMissionsHome, missionsHomeDirOf, type MissionsPaseo } from "../plugin/server/missions-home";
-import { questionIsTheMainsText } from "../plugin/server/orchestrator-decide-tools";
-import { createOrchestratorTools } from "../plugin/server/orchestrator-tools";
-import { createPrecedentStore } from "../plugin/server/precedent-store";
-import { appendRecord, clearTraceStoreCache } from "../plugin/server/trace-store";
-import {
-  checkMissionSetCell,
-  checkMissionSetLevel,
-  decideRefusalOf,
-  missionAnswerCellOf,
-  modeOf,
-  type AutonomyPolicy,
-} from "../plugin/shared/autonomy";
-import { deciderOf, type AuthorityFacts } from "../plugin/shared/authority";
-import { agreementLedger } from "../plugin/shared/autonomy-ledger";
-import { autonomyPolicyRpc, autonomySetMissionLevelRpc } from "../plugin/shared/contracts";
+import { clearTraceStoreCache } from "../plugin/server/trace-store";
+import { ANSWER_SWITCHES } from "../plugin/shared/autonomy";
+import { deciderOf } from "../plugin/shared/authority";
+import { authorityFactsOf } from "../plugin/server/authority-facts";
 import {
   ANSWER_VIA,
   OWNER_FACT_PHRASES,
@@ -51,10 +34,10 @@ import { msg, turn } from "./fixtures/orchestrator-traces";
 import { fakePaseo } from "./helpers/fake-paseo";
 
 /**
- * WP-113 (missions design §2.4, §4, §5, §8; REQ-189): the two autonomy
- * layers — the mission level beside the repo level — and the ownerOnly
- * guarantee. A Worker's question of a mission request is its Main's
- * (`bm_answer_worker`) where §8 allows, never the Orchestrator's; an
+ * WP-113 (missions design §2.4, §4, §5, §8; REQ-189), as ADR-053 decision 3
+ * left it: one rule and the mission's switch — the repo policy is not
+ * consulted — and the ownerOnly guarantee. A Worker's question of a mission
+ * request is its Main's (`bm_answer_worker`) where the switch gives it, never the Orchestrator's; an
  * ownerOnly question only the owner answers, on every path. Temporary data
  * folders and fake Paseo handles only.
  */
@@ -119,13 +102,20 @@ function question(overrides: Partial<Decision> & { n?: number } = {}): Decision 
   };
 }
 
-const policyWith = (cells: Partial<Record<DecisionClass, "owner" | "shadow" | "delegate">>, challenger = true): AutonomyPolicy => ({
-  projects: { [WS]: Object.fromEntries(Object.entries(cells).map(([name, mode]) => [name, { mode, at: ASKED }])) },
-  challenger: { [WS]: challenger },
-});
-
-const delegateRepo = (decisionClass: DecisionClass, mode: "shadow" | "delegate" = "delegate") =>
-  createAutonomyStore(home).set({ workspaceId: WS, class: decisionClass, mode, confirmed: true }, ASKED);
+/**
+ * A repo policy cell as an earlier build stored it in
+ * `<data folder>/autonomy/policy.json`. Nothing reads that file any more
+ * (ADR-053 decision 3): a test writes it to prove it changes nothing.
+ */
+function delegateRepo(decisionClass: DecisionClass, mode: "shadow" | "delegate" = "delegate"): void {
+  const file = join(home, "autonomy", "policy.json");
+  const policy = existsSync(file)
+    ? (JSON.parse(readFileSync(file, "utf8")) as { projects: Record<string, Record<string, unknown>> })
+    : { version: 1, projects: { [WS]: {} as Record<string, unknown> }, challenger: { [WS]: true } };
+  policy.projects[WS]![decisionClass] = { mode, at: ASKED };
+  mkdirSync(join(home, "autonomy"), { recursive: true });
+  writeFileSync(file, JSON.stringify(policy));
+}
 
 /** A mission of MAIN with REQ of WS in its roster. */
 function mission() {
@@ -174,15 +164,19 @@ describe("ownerOnly: the guard and the answer (missions design §5)", () => {
     }
   });
 
-  it("the policy and the Orchestrator's decision refuse it", () => {
+  it("no position of the mission's switch gives it to the Main (ADR-053 decision 3)", () => {
+    const created = mission();
+    delegateRepo("scope");
     const asked = question({ ownerOnly: true });
-    expect(decideRefusalOf(policyWith({ scope: "delegate" }), asked)).toBe(`${ownerOnlyRefusalText(asked.id)}; leave it to the owner`);
-    // Without it, it stands as before.
-    expect(decideRefusalOf(policyWith({ scope: "delegate" }), question())).toBeNull();
+    for (const answers of ANSWER_SWITCHES) {
+      createMissionAutonomyStore(home).setSwitch(created.missionId, answers);
+      expect(deciderOf(asked, authorityFactsOf(home)), answers).toMatchObject({ decider: "owner", rule: "owner-only" });
+    }
+    // Without it, the switch gives it to the Main as before.
+    expect(deciderOf(question(), authorityFactsOf(home))).toMatchObject({ decider: "main", rule: "mission-switch" });
   });
 
-  it("a question opened through a BM-QUESTIONS block with an owner fact is ownerOnly, logged, and its precedent does not answer it", async () => {
-    createPrecedentStore(home, { newId: () => "prec-npm" }).save({ scope: WS, subject: "npm-login", text: "Tôi đã đăng nhập npm", sourceDecisionId: null, expiresInDays: 30 }, NOW);
+  it("a question opened through a BM-QUESTIONS block with an owner fact is ownerOnly, logged, and nothing answers it", async () => {
     const block = ["BM-QUESTIONS", `requestId: ${REQ}`, "Q1: Is npm logged in? [subject: npm-login] [class: environment]", "- a: Tôi đã đăng nhập npm (recommended)", "- b: Not yet"].join("\n");
     const record = turn({ agentId: MAIN, role: "manager", workspaceId: WS, sent: [msg(MAIN, ASKED, block, "agent")] });
     const outcome = await materialiseTurn(record, { home, now: () => NOW, log, workerOf: async () => WORKER });
@@ -207,44 +201,41 @@ describe("ownerOnly: the guard and the answer (missions design §5)", () => {
 // §8: the rule, pure.
 // ---------------------------------------------------------------------------
 
-describe("the two layers (missions design §8; mission runtime design §4.1), pure", () => {
-  /** The resolver's facts over a policy and the mission cells delegated. */
-  const factsOf = (policy: AutonomyPolicy, cells: readonly string[] = []): AuthorityFacts => ({
-    modeOf: (workspaceId, decisionClass) => modeOf(policy, workspaceId, decisionClass),
-    missionOf: () => "mis-0123456789",
-    missionDelegates: (_missionId, cell) => cells.includes(cell),
+describe("one rule and the mission's switch (ADR-053 decision 3), over the data folder", () => {
+  it("the repo policy is not consulted: a delegate or shadow repo cell changes nothing, the switch decides", () => {
+    const created = mission();
+    const asked = question();
+    const release = question({ n: 2, class: "release", subject: "release" });
+    const decided = (decision: Decision) => deciderOf(decision, authorityFactsOf(home));
+    // A mission never set reads as technical: scope is the Main's, release the owner's.
+    expect(decided(asked)).toMatchObject({ decider: "main", rule: "mission-switch", recommend: false });
+    expect(decided(release)).toMatchObject({ decider: "owner", rule: "owner" });
+    // Every class delegated in the repo: the owner still decides release at technical, and scope at owner.
+    for (const decisionClass of ["scope", "release", "security"] as const) delegateRepo(decisionClass);
+    expect(decided(release)).toMatchObject({ decider: "owner" });
+    createMissionAutonomyStore(home).setSwitch(created.missionId, "owner");
+    expect(decided(asked)).toMatchObject({ decider: "owner", rule: "owner" });
+    // A shadow cell names no recommender.
+    delegateRepo("scope", "shadow");
+    expect(decided(asked)).toMatchObject({ decider: "owner", recommend: false });
+    // At effects the Main answers release too.
+    createMissionAutonomyStore(home).setSwitch(created.missionId, "effects");
+    expect(decided(release)).toMatchObject({ decider: "main", rule: "mission-switch" });
+    expect(decided(question({ ownerOnly: true }))).toMatchObject({ decider: "owner", rule: "owner-only" });
   });
 
-  it("a repo-delegated class is the Main's; an owner or shadow cell only through the mission cell of its group", () => {
-    expect(missionAnswerCellOf("scope")).toBe("answer-technical");
-    expect(missionAnswerCellOf("reversible-technical")).toBe("answer-technical");
-    expect(missionAnswerCellOf("release")).toBe("answer-effects");
-    expect(deciderOf(question(), factsOf(policyWith({ scope: "delegate" })))).toMatchObject({ decider: "main" });
-    expect(deciderOf(question(), factsOf(policyWith({}), ["answer-technical"]))).toMatchObject({ decider: "main" });
-    expect(deciderOf(question({ class: "release" }), factsOf(policyWith({}), ["answer-technical"]))).toMatchObject({ decider: "owner" });
-    // Delivery line design §7.1: the mission's answer-effects names the Main only for a question with an option of no effect.
-    expect(deciderOf(question({ class: "release" }), factsOf(policyWith({}), ["answer-effects"]))).toMatchObject({ decider: "main" });
-    const effectsOnly = question({ class: "release", options: [{ key: "a", label: "Push", recommended: true, effects: ["push"] }, { key: "b", label: "Commit", recommended: false, effects: ["commit"] }] });
-    expect(deciderOf(effectsOnly, factsOf(policyWith({}), ["answer-effects"]))).toMatchObject({ decider: "owner", rule: "mission-effects", recommend: true });
-    expect(deciderOf(effectsOnly, factsOf(policyWith({ release: "delegate" })))).toMatchObject({ decider: "main" });
-    expect(deciderOf(question(), factsOf(policyWith({ scope: "shadow" })))).toMatchObject({ decider: "owner", recommend: true });
-    expect(deciderOf(question({ ownerOnly: true }), factsOf(policyWith({ scope: "delegate" }), ["answer-technical", "answer-effects"]))).toMatchObject({ decider: "owner", rule: "owner-only" });
+  it("a mission stored by 0.9.0 is read by the conversion: level 2 answers technical, level 4 effects, level 1 owner", () => {
+    const created = mission();
+    const decided = (decision: Decision) => deciderOf(decision, authorityFactsOf(home)).decider;
+    createMissionAutonomyStore(home).setLevel(created.missionId, 2);
+    expect([decided(question()), decided(question({ n: 2, class: "data" }))]).toEqual(["main", "owner"]);
+    createMissionAutonomyStore(home).setLevel(created.missionId, 4);
+    expect([decided(question()), decided(question({ n: 2, class: "data" }))]).toEqual(["main", "main"]);
+    createMissionAutonomyStore(home).setLevel(created.missionId, 1);
+    expect([decided(question()), decided(question({ n: 2, class: "data" }))]).toEqual(["owner", "owner"]);
   });
 
-  it("the mission level inputs: levels 3–4 and a delegate cell need the owner's confirmation", () => {
-    const missionId = "mis-0123456789";
-    expect(checkMissionSetLevel({ missionId, level: 2 })).toEqual({ change: { missionId, level: 2 } });
-    expect(checkMissionSetLevel({ missionId, level: 3 })).toMatchObject({ refusal: { code: "E_AUTONOMY_NOT_CONFIRMED" } });
-    expect(checkMissionSetLevel({ missionId, level: 3, confirmed: true })).toMatchObject({ change: { level: 3 } });
-    expect(checkMissionSetLevel({ missionId: "w1", level: 2 })).toEqual({ refusal: { code: "E_AUTONOMY_INVALID", detail: 'missionId "w1" is not a mission id; nothing was saved' } });
-    expect(checkMissionSetLevel({ missionId, level: 7 })).toMatchObject({ refusal: { code: "E_AUTONOMY_INVALID", detail: "level 7 is not a level from 0 to 4; nothing was saved" } });
-    expect(checkMissionSetCell({ missionId, class: "split", mode: "owner" })).toMatchObject({ change: { class: "split", mode: "owner" } });
-    expect(checkMissionSetCell({ missionId, class: "split", mode: "delegate" })).toMatchObject({ refusal: { code: "E_AUTONOMY_NOT_CONFIRMED" } });
-    expect(checkMissionSetCell({ missionId, class: "scope", mode: "owner" })).toMatchObject({ refusal: { code: "E_AUTONOMY_INVALID" } });
-    expect(checkMissionSetCell({ missionId, class: "split", mode: "shadow" })).toMatchObject({ refusal: { code: "E_AUTONOMY_INVALID" } });
-  });
-
-  it("a Main's answer is an option via main, grants nothing, answers only a Worker's question, and counts as the policy's for calibration", () => {
+  it("a Main's answer is an option via main, grants nothing, and answers only a Worker's question", () => {
     const answered = answerDecision(question(), { by: "main", via: "main", optionKey: "b", reason: "ISO sorts", at: NOW.toISOString() });
     expect(answered).toMatchObject({ ok: true, decision: { status: "answered", grant: null, answer: { by: "main", via: "main", optionKey: "b", reason: "ISO sorts" } } });
     expect(ANSWER_VIA).toContain("main");
@@ -254,7 +245,6 @@ describe("the two layers (missions design §8; mission runtime design §4.1), pu
     expect(answerDecision(question(), { by: "main", via: "main", words: "whatever", at: NOW.toISOString() })).toMatchObject({ ok: false });
     if (!answered.ok) throw new Error(answered.message);
     expect(decisionSchema.parse(answered.decision).answer?.by).toBe("main");
-    expect(agreementLedger([answered.decision]).delegated).toMatchObject([{ class: "scope", by: "policy", predictor: "main", count: 1 }]);
     // Delivered to the Worker as the Main's answer, never the owner's.
     expect(answersMessageOf(REQ, [answered.decision])).toContain("Q1 was answered by your mission's Main, not the owner (ISO sorts)");
   });
@@ -281,17 +271,17 @@ describe("bm_answer_worker (missions design §4, §8)", () => {
   }
   const stored = (n = 1) => createDecisionStore(home).get(`q:${REQ}:Q${n}`, WS)!;
 
-  it("answers a repo-delegated question as the Main, grants nothing, delivers it and journals it", async () => {
+  it("answers a question the mission's switch gives it as the Main, grants nothing, delivers it and journals it", async () => {
     const { call, settled, mission: created } = await setup();
     delegateRepo("scope");
     createDecisionStore(home).open(question());
-    const result = await call([{ qn: "Q1", option: "b", why: "The plan says ISO dates." }]);
+    const result = await call([{ qn: "Q1", option: "a", why: "The plan says ISO dates." }]);
     expect(result.ok, result.text).toBe(true);
     // Delivery line design §7.3: said from the store after the delivery ran — here a delivery that recorded nothing yet.
     expect(JSON.parse(result.text)).toEqual([
       { qn: "Q1", decisionId: `q:${REQ}:Q1`, state: "answered", said: "recorded as your answer, not the owner's; not delivered to the Worker yet; it grants nothing" },
     ]);
-    expect(stored()).toMatchObject({ status: "answered", grant: null, answer: { by: "main", via: "main", optionKey: "b", class: "scope", reason: "The plan says ISO dates." } });
+    expect(stored()).toMatchObject({ status: "answered", grant: null, answer: { by: "main", via: "main", optionKey: "a", class: "scope", reason: "The plan says ISO dates." } });
     expect(settled.flat().map((decision) => decision.id)).toEqual([`q:${REQ}:Q1`]);
     expect(createMissionStore(home).journal(created.missionId).at(-1)).toMatchObject({ kind: "decision", by: "main", text: `The Main answered Q1 of request ${REQ}.` });
   });
@@ -304,7 +294,7 @@ describe("bm_answer_worker (missions design §4, §8)", () => {
     delegateRepo("scope");
     createDecisionStore(home).open(question());
     createDecisionStore(home).open(question({ n: 2, subject: "other" }));
-    const sent = await call([{ qn: "Q1", option: "b", why: "ISO sorts." }]);
+    const sent = await call([{ qn: "Q1", option: "a", why: "ISO sorts." }]);
     expect(JSON.parse(sent.text)).toEqual([expect.objectContaining({ qn: "Q1", said: "delivered to the Worker as your answer, not the owner's; it grants nothing" })]);
     outcome = "queued";
     const queued = await call([{ qn: "Q2", option: "a", why: "Fits." }]);
@@ -313,44 +303,70 @@ describe("bm_answer_worker (missions design §4, §8)", () => {
     ]);
   });
 
-  it("in an owner cell, answers only what the mission level delegates", async () => {
+  it("answers only what the mission's switch gives the Main", async () => {
     const { call, mission: created } = await setup();
     createDecisionStore(home).open(question());
     createDecisionStore(home).open(question({ n: 2, class: "release", subject: "push" }));
-    // Level 2 (the default): neither.
+    createMissionAutonomyStore(home).setSwitch(created.missionId, "owner");
     const refused = await call([{ qn: "Q1", option: "a", why: "x" }]);
     expect(refused.ok).toBe(false);
-    expect(refused.text).toContain("Q1 is the owner's (scope is not delegated)");
-    createMissionAutonomyStore(home).setLevel(created.missionId, 3);
-    expect((await call([{ qn: "Q2", option: "a", why: "x" }])).text).toContain("Q2 is the owner's (release is not delegated)");
+    expect(refused.text).toContain("Q1 is the owner's (the mission's switch (owner) leaves scope questions to the owner)");
+    // As the Manager role says: a recommendation goes through bm_owner_question about the question.
+    expect(refused.text).toContain(`recommend an option with bm_owner_question, about: { decisionId: "q:${REQ}:Q1" }`);
+    expect(refused.text).not.toContain("in your reply to the owner");
+    createMissionAutonomyStore(home).setSwitch(created.missionId, "technical");
+    expect((await call([{ qn: "Q2", option: "a", why: "x" }])).text).toContain("Q2 is the owner's (the mission's switch (technical) leaves release questions to the owner)");
     expect((await call([{ qn: "Q1", option: "a", why: "Fits the plan." }])).ok).toBe(true);
     expect(stored(1).answer).toMatchObject({ by: "main" });
     expect(stored(2).status).toBe("open");
+    createMissionAutonomyStore(home).setSwitch(created.missionId, "effects");
+    expect((await call([{ qn: "Q2", option: "a", why: "Keep it." }])).ok).toBe(true);
+    expect(stored(2).answer).toMatchObject({ by: "main", optionKey: "a" });
   });
 
-  it("named by the mission level alone, refuses an option that declares effects (delivery line design §7.1); the repo cell's delegation covers them", async () => {
+  it("at effects, answers an effect-class question only with an option without effects (its answer grants none); every option with an effect is the owner's", async () => {
     const { call, settled, mission: created } = await setup();
+    createMissionAutonomyStore(home).setSwitch(created.missionId, "effects");
+    const options: DecisionOption[] = [
+      { key: "a", label: "Push and open the MR", recommended: true, effects: ["push"] },
+      { key: "b", label: "Run the migration locally", recommended: false, effects: ["migration"] },
+      { key: "c", label: "Hold until the review", recommended: false, effects: ["none"] },
+    ];
+    createDecisionStore(home).open(question({ class: "data", options, prediction: openingPrediction(options) }));
+    for (const option of ["a", "b"]) {
+      const refused = await call([{ qn: "Q1", option, why: "Ship it." }]);
+      expect(refused.ok).toBe(false);
+      expect(refused.text).toContain(`Refused: option ${option} of Q1 declares ${option === "a" ? "push" : "migration"}, which only the owner's answer covers here; choose an option without effects or leave it to the owner. Nothing was answered.`);
+    }
+    expect(stored()).toMatchObject({ status: "open", answer: null });
+    expect(settled).toEqual([]);
+    expect((await call([{ qn: "Q1", option: "c", why: "Wait for the review." }])).ok).toBe(true);
+    expect(stored().answer).toMatchObject({ by: "main", optionKey: "c" });
+    expect(stored().grant).toBeNull();
+    // Every option with an effect: the owner's, and the Main is not named.
+    const effects: DecisionOption[] = [options[0]!, options[1]!];
+    createDecisionStore(home).open(question({ n: 2, class: "release", subject: "ship", options: effects, prediction: openingPrediction(effects) }));
+    expect((await call([{ qn: "Q2", option: "b", why: "x" }])).text).toContain("Q2 is the owner's (every option of this data question carries an effect only the owner's answer covers)");
+  });
+
+  it("at technical, refuses a commit option too: the Main's answer covers no effect", async () => {
+    const { call } = await setup();
     createDecisionStore(home).open(question());
-    createMissionAutonomyStore(home).setLevel(created.missionId, 3);
     const refused = await call([{ qn: "Q1", option: "b", why: "ISO sorts." }]);
     expect(refused.ok).toBe(false);
     expect(refused.text).toContain("Refused: option b of Q1 declares commit, which only the owner's answer covers here; choose an option without effects or leave it to the owner. Nothing was answered.");
-    expect(stored()).toMatchObject({ status: "open", answer: null });
-    expect(settled).toEqual([]);
-    delegateRepo("scope");
-    expect((await call([{ qn: "Q1", option: "b", why: "ISO sorts." }])).ok).toBe(true);
-    expect(stored().answer).toMatchObject({ by: "main", optionKey: "b" });
+    expect((await call([{ qn: "Q1", option: "a", why: "As the plan says." }])).ok).toBe(true);
   });
 
-  it("in a shadow cell it may not decide, records the Main's recommendation as a prediction, once; the owner decides", async () => {
+  it("a shadow repo cell is not consulted: the Main answers by the switch, and records no recommendation", async () => {
     const { call, settled } = await setup();
     delegateRepo("scope", "shadow");
     createDecisionStore(home).open(question());
-    const result = await call([{ qn: "Q1", option: "b", why: "ISO sorts." }]);
-    expect(JSON.parse(result.text)).toEqual([expect.objectContaining({ state: "recommended", said: "recorded as your recommendation; the owner decides it" })]);
-    expect(stored()).toMatchObject({ status: "open", answer: null, prediction: { recommended: { optionKey: "a" }, main: { optionKey: "b", reason: "ISO sorts.", at: NOW.toISOString() } } });
-    expect(settled).toEqual([]);
-    expect((await call([{ qn: "Q1", option: "a", why: "again" }])).text).toContain("you recommended an option for Q1 already");
+    const result = await call([{ qn: "Q1", option: "a", why: "ISO sorts." }]);
+    expect(JSON.parse(result.text)).toEqual([expect.objectContaining({ state: "answered" })]);
+    expect(stored()).toMatchObject({ status: "answered", answer: { by: "main", optionKey: "a" } });
+    expect(stored().prediction?.main ?? null).toBeNull();
+    expect(settled.flat().map((decision) => decision.id)).toEqual([`q:${REQ}:Q1`]);
   });
 
   it("refuses an ownerOnly question, a settled one, the review cap's question, and a request outside the mission; a late one is still the Main's; a refusal writes nothing", async () => {
@@ -386,56 +402,8 @@ describe("bm_answer_worker (missions design §4, §8)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// bm_decide on a mission request (§8).
+// The Main told of the owner's card (§4.1).
 // ---------------------------------------------------------------------------
-
-describe("the Orchestrator on a mission request's question (missions design §8)", () => {
-  async function orchestrator() {
-    await appendRecord({ tracesDir: join(home, "traces") }, turn({ workspaceId: WS }));
-    const paseo = { agents: { list: async () => ({ entries: [] }), ref: () => ({ refresh: async () => null, send: async () => {} }) }, workspaces: { list: async () => ({ entries: [] }) } };
-    const created = createOrchestratorTools({ env: { PASEO_BM_HOME: home }, homedir: () => root, now: () => NOW, redactEnv: {}, log });
-    created.usePaseo(paseo);
-    return created;
-  }
-
-  it("bm_decide refuses every Worker's question — ownerOnly, of a mission request, or of a request of no mission (missions design §9.1); bm_predict is retired", async () => {
-    delegateRepo("scope");
-    createAutonomyStore(home).setChallenger({ workspaceId: WS, enabled: true });
-    const store = createDecisionStore(home);
-    store.open(question({ ownerOnly: true }));
-    store.open(question({ n: 2, subject: "other" }));
-    const tools = await orchestrator();
-    const refusal = (n: number) => ({ ok: false, text: `Refused: ${questionIsTheMainsText(`q:${REQ}:Q${n}`)}.` });
-    expect(await tools.call("bm_decide", { decisionId: `q:${REQ}:Q1`, optionKey: "a", reason: "The owner said so." })).toEqual(refusal(1));
-    // A request of no mission.
-    expect(await tools.call("bm_decide", { decisionId: `q:${REQ}:Q2`, optionKey: "a", reason: "Fits." })).toEqual(refusal(2));
-    mission();
-    expect(await tools.call("bm_decide", { decisionId: `q:${REQ}:Q2`, optionKey: "a", reason: "Fits." })).toEqual(refusal(2));
-    delegateRepo("scope", "shadow");
-    expect(await tools.call("bm_predict", { decisionId: `q:${REQ}:Q2`, optionKey: "a", reason: "Fits." })).toEqual({ ok: false, text: "Unknown tool: bm_predict" });
-    expect(store.get(`q:${REQ}:Q2`, WS)).toMatchObject({ status: "open", prediction: { orchestrator: null } });
-  });
-});
-
-// ---------------------------------------------------------------------------
-// The mission level RPCs (§2.4) and the Main told of the owner's card (§4.1).
-// ---------------------------------------------------------------------------
-
-describe("the mission level RPCs (missions design §2.4)", () => {
-  it("sets a mission's level and cells with the owner's confirmation, refuses an unknown mission, and lists open missions in autonomy.policy", () => {
-    const deps = { home, now: () => NOW };
-    expect(handleAutonomyPolicy({}, deps)).not.toHaveProperty("missions");
-    const created = mission();
-    expect(() => handleAutonomySetMissionLevel({ missionId: created.missionId, level: 4 }, deps)).toThrow(expect.objectContaining({ code: "E_AUTONOMY_NOT_CONFIRMED" }));
-    expect(() => handleAutonomySetMissionLevel({ missionId: "mis-ffffffffff", level: 1 }, deps)).toThrow(expect.objectContaining({ code: "E_AUTONOMY_INVALID" }));
-    const set = handleAutonomySetMissionLevel({ missionId: created.missionId, level: 3, confirmed: true }, deps);
-    expect(autonomySetMissionLevelRpc.output.parse(set)).toMatchObject({ missionId: created.missionId, autonomy: { level: 3, cells: { "answer-technical": { mode: "delegate" } } } });
-    expect(() => handleAutonomySetMissionCell({ missionId: created.missionId, class: "answer-effects", mode: "delegate" }, deps)).toThrow(expect.objectContaining({ code: "E_AUTONOMY_NOT_CONFIRMED" }));
-    expect(handleAutonomySetMissionCell({ missionId: created.missionId, class: "staffing", mode: "owner" }, deps).autonomy.level).toBe(1);
-    const policy = handleAutonomyPolicy({}, deps);
-    expect(autonomyPolicyRpc.output.parse(policy).missions?.[created.missionId]).toMatchObject({ level: 1, cells: { staffing: { mode: "owner" } } });
-  });
-});
 
 describe("the Main is told of the owner's answer on its card (missions design §4.1)", () => {
   it("delivers a message to the mission's current Main when the owner applies or keeps an m: card", async () => {

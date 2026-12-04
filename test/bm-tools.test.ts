@@ -17,7 +17,6 @@ import {
   refIdsOf,
   questionsRules,
   MANAGER_SERVER_TOOLS,
-  ORCHESTRATOR_SERVER_TOOLS,
   WORKER_SERVER_TOOLS,
   WORKSPACE_ID_SOURCE,
   schemaIssues,
@@ -101,18 +100,22 @@ describe("bm_report", () => {
     expect(issues({ branch: "m/ABC/fe", commit: "abc1234", pushed: true, ci: "none" })).toEqual([]);
   });
 
-  it("adds the handoff note, when asked, as its last field: one line, masked by the collector, read back by the parser (autonomy design §G.6)", () => {
-    const built = text(run("bm_report", { ...base, phase: "beads-done", handoffNote: "Tried the ISO parser;\nnext: bm-d2 formats the PDF." }));
-    clean(built);
-    expect(built.split("\n").at(-1)).toBe("handoffNote: Tried the ISO parser; next: bm-d2 formats the PDF.");
-    expect(parseReports(built, { agentId: "w", at: "" })[0]).toMatchObject({ phase: "beads-done", handoffNote: "Tried the ISO parser; next: bm-d2 formats the PDF.", unparsedFields: [] });
-    // Without it, no line and no field: every other report keeps its shape.
+  // ADR-053 decision 6: Worker handoff is removed, so nothing asks for a handoff note any more. The field leaves the
+  // schema an agent reads; an older Worker that still sends one is accepted, and the note dropped.
+  it("shows no handoffNote field, and accepts and drops an older Worker's note (ADR-053 decision 6)", () => {
+    for (const tool of [toolNamed("bm_report")!, BOUND_REPORT_TOOL]) {
+      expect(JSON.stringify(tool.inputSchema), tool.name).not.toMatch(/handoff/i);
+      expect(tool.description, tool.name).not.toMatch(/handoff/i);
+    }
     const plain = text(run("bm_report", { ...base, phase: "beads-done" }));
-    expect(plain).not.toContain("handoffNote");
-    expect(parseReports(plain, { agentId: "w", at: "" })[0]).not.toHaveProperty("handoffNote");
-    const long = run("bm_report", { ...base, phase: "beads-done", handoffNote: "n".repeat(1_501) });
-    expect(long.ok).toBe(false);
-    expect(!long.ok && long.issues).toEqual(["input.handoffNote: must be at most 1500 characters"]);
+    for (const note of ["Tried the ISO parser;\nnext: bm-d2 formats the PDF.", "n".repeat(1_501)]) {
+      const built = text(run("bm_report", { ...base, phase: "beads-done", handoffNote: note }));
+      expect(built).toBe(plain);
+      expect(parseReports(built, { agentId: "w", at: "" })[0]).not.toHaveProperty("handoffNote");
+      expect(BOUND_REPORT_TOOL.run({ ...base, phase: "beads-done", handoffNote: note })).toEqual(BOUND_REPORT_TOOL.run({ ...base, phase: "beads-done" }));
+    }
+    // Only that retired field is dropped: any other unknown field is still refused.
+    expect(run("bm_report", { ...base, phase: "beads-done", handoffNotes: "x" })).toEqual({ ok: false, issues: ["input.handoffNotes: is not a field of this tool"] });
   });
 
   it("writes none for what is empty, and keeps every field on one line", () => {
@@ -364,7 +367,7 @@ describe("the bound tools (design §16.6)", () => {
 describe("typed messages (delivery line design §9.1)", () => {
   const face = (role: "manager" | "worker", name: string) => boundToolFacesFor(role).find((entry) => entry.name === name)!;
 
-  it("bm_peer_reply and bm_ask_mission take act and refs; bm_tell_worker and bm_link_workers take refs only", () => {
+  it("bm_peer_reply takes act and refs; bm_tell_worker and bm_link_workers take refs only; bm_ask_mission is retired (ADR-053)", () => {
     expect(MESSAGE_ACTS).toEqual(["ask", "answer", "agree", "ack", "close", "supersede"]);
     expect(NO_TURN_ACTS).toEqual(["ack", "close"]);
     for (const role of ["manager", "worker"] as const) {
@@ -372,8 +375,7 @@ describe("typed messages (delivery line design §9.1)", () => {
       expect(Object.keys(reply)).toEqual(["linkId", "text", "act", "refs", "close"]);
       expect(reply["act"]!.enum).toEqual(MESSAGE_ACTS);
     }
-    const ask = MISSION_LINK_FACES.find((entry) => entry.name === "bm_ask_mission")!.inputSchema.properties!;
-    expect(Object.keys(ask)).toEqual(["mission", "text", "kind", "act", "refs"]);
+    expect(MISSION_LINK_FACES.map((entry) => entry.name)).toEqual(["bm_link_workers"]);
     const link = MISSION_LINK_FACES.find((entry) => entry.name === "bm_link_workers")!.inputSchema.properties!;
     expect(Object.keys(link)).toEqual(["requestIds", "topic", "refs"]);
     expect(TELL_WORKER_FACE.inputSchema.properties!["refs"]).toBe(link["refs"]);
@@ -459,8 +461,8 @@ describe("the tool list", () => {
     expect(toolsFor("worker").map((tool) => tool.name)).toEqual(["bm_report"]);
     expect(toolsFor("reviewer").map((tool) => tool.name)).toEqual(["bm_review"]);
     expect(toolsFor("manager").map((tool) => tool.name)).toEqual(["bm_answers"]);
-    // The workflow assessment is retired (autonomy design §B.9): the Orchestrator builds no block.
-    expect(toolsFor("orchestrator")).toEqual([]);
+    // ADR-053 decision 1: the roles are three; no block tool belongs to any other.
+    expect([...new Set(AGENT_TOOLS.map((tool) => tool.role))].sort()).toEqual(["manager", "reviewer", "worker"]);
     for (const tool of AGENT_TOOLS) {
       expect(tool.inputSchema.type).toBe("object");
       // Each builder says what becomes of its block: sent verbatim, or written in the reply for the plugin to relay (bm_report).
@@ -468,10 +470,7 @@ describe("the tool list", () => {
     }
   });
 
-  it("lists the Orchestrator's server-run tools only, the Worker's bm_reply after bm_report, the Manager's bm_decisions after bm_answers, and nothing new for the Reviewer (orchestrator design §5, autonomy design §A.9, change-014)", () => {
-    // Missions design §9.1: bm_send_command replaced by bm_govern, bm_compact and bm_handoff retired from the model;
-    // bm_predict retired (owner, 2026-10-10).
-    expect(toolFacesFor("orchestrator").map((tool) => tool.name)).toEqual(["bm_projects", "bm_missions", "bm_request", "bm_agent_messages", "bm_govern", "bm_arbitrate", "bm_create_main", "bm_decisions", "bm_ask_owner", "bm_decide", "bm_direct_worker", "bm_repo", "bm_note", "bm_findings", "bm_why", "bm_reply"]);
+  it("lists the Worker's bm_reply after bm_report, the Manager's bm_decisions after bm_answers, nothing new for the Reviewer, and no Orchestrator face (autonomy design §A.9, change-014, ADR-053 decision 1)", () => {
     expect(toolFacesFor("reviewer")).toEqual(toolsFor("reviewer"));
     expect(toolFacesFor("worker").map((tool) => tool.name)).toEqual(["bm_report", "bm_reply"]);
     expect(toolFacesFor("manager").map((tool) => tool.name)).toEqual(["bm_answers", "bm_decisions"]);
@@ -482,137 +481,35 @@ describe("the tool list", () => {
     expect(MANAGER_SERVER_TOOLS.map((tool) => [tool.name, tool.role, tool.inputSchema.required, Object.keys(tool.inputSchema.properties ?? {})])).toEqual([
       ["bm_decisions", "manager", ["requestId"], ["requestId", "status"]],
     ]);
-    for (const tool of ORCHESTRATOR_SERVER_TOOLS) {
-      expect(tool.role).toBe("orchestrator");
-      expect(tool.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
-      expect(tool.description).not.toMatch(/send it verbatim/);
+    expect(schemaIssues(MANAGER_SERVER_TOOLS[0]!.inputSchema, { requestId: REQ, status: "done", limit: 51 })).toEqual([
+      "input.status: must be one of open, needs-confirmation, answered, superseded, withdrawn, expired, unsettled",
+      "input.limit: is not a field of this tool",
+    ]);
+    // ADR-053 decision 1: the Orchestrator's own tools are faces of no role, bound or not, and no builder.
+    const orchestratorOnly = ["bm_projects", "bm_missions", "bm_request", "bm_agent_messages", "bm_govern", "bm_arbitrate", "bm_create_main", "bm_ask_owner", "bm_decide", "bm_direct_worker", "bm_note", "bm_findings", "bm_why"];
+    for (const role of ["manager", "worker", "reviewer"] as const) {
+      const listed = [...toolFacesFor(role), ...toolFacesFor(role, true)].map((tool) => tool.name);
+      for (const name of orchestratorOnly) expect(listed, `${role}: ${name}`).not.toContain(name);
     }
-    expect(toolNamed("bm_projects")).toBeUndefined();
+    for (const name of orchestratorOnly) expect(toolNamed(name), name).toBeUndefined();
   });
 
-  it("the bm_reply faces: one per asker, each taking only its own kind of decision id and a bounded text (change-014 outcome 3)", () => {
+  it("the Worker's bm_reply face takes only its own kind of decision id and a bounded text (change-014 outcome 3)", () => {
+    expect(WORKER_SERVER_TOOLS.map((tool) => tool.name)).toEqual(["bm_reply"]);
     const worker = WORKER_SERVER_TOOLS.find((tool) => tool.name === "bm_reply")!;
-    const orchestrator = ORCHESTRATOR_SERVER_TOOLS.find((tool) => tool.name === "bm_reply")!;
-    expect([worker.role, orchestrator.role]).toEqual(["worker", "orchestrator"]);
-    for (const face of [worker, orchestrator]) {
-      expect(face.inputSchema).toMatchObject({ type: "object", additionalProperties: false, required: ["decisionId", "text"] });
-      for (const part of ["BM-ASK", "the decision stays open until the owner chooses", "never answer it yourself", "2,000 characters"]) expect(face.description, part).toContain(part);
-      expect(face.description).not.toMatch(/send it verbatim/);
-    }
+    expect(worker.role).toBe("worker");
+    expect(worker.inputSchema).toMatchObject({ type: "object", additionalProperties: false, required: ["decisionId", "text"] });
+    for (const part of ["BM-ASK", "the decision stays open until the owner chooses", "never answer it yourself", "2,000 characters"]) expect(worker.description, part).toContain(part);
+    expect(worker.description).not.toMatch(/send it verbatim/);
     expect(schemaIssues(worker.inputSchema, { decisionId: `q:${REQ}:Q2`, text: "Because of the API limit." })).toEqual([]);
     expect(schemaIssues(worker.inputSchema, { decisionId: "o:abc", text: "x" })).toHaveLength(1);
-    expect(schemaIssues(orchestrator.inputSchema, { decisionId: "o:abc-1", text: "x" })).toEqual([]);
-    expect(schemaIssues(orchestrator.inputSchema, { decisionId: `q:${REQ}:Q2`, text: "x".repeat(2_001) })).toHaveLength(2);
+    expect(schemaIssues(worker.inputSchema, { decisionId: "o:abc-1", text: "x".repeat(2_001) })).toHaveLength(2);
   });
 
-  it("the bm_why face: read-only, one project and one of bead, file or decision, bounded as the §A.9 read tools (autonomy design §E.2)", () => {
-    const face = ORCHESTRATOR_SERVER_TOOLS.find((tool) => tool.name === "bm_why")!;
-    expect(face.inputSchema.required).toEqual(["workspaceId"]);
-    expect(Object.keys(face.inputSchema.properties ?? {})).toEqual(["workspaceId", "bead", "file", "decision", "detail"]);
-    for (const part of ["Give exactly one of bead, file or decision", "at most 4,000 characters by default", 'detail: "full" for up to 60,000', "found, absent or missing with its reason", "Read-only. Returns JSON."]) {
-      expect(face.description, part).toContain(part);
+  it("bm_predict and bm_split_mission are retired: no role lists them (owner, 2026-10-10; ADR-053 decision 1)", () => {
+    for (const role of ["manager", "worker", "reviewer"] as const) {
+      for (const name of ["bm_predict", "bm_split_mission"]) expect(toolFacesFor(role, true).map((tool) => tool.name), `${role}: ${name}`).not.toContain(name);
     }
-    expect(schemaIssues(face.inputSchema, { workspaceId: "wks_1", bead: "bm-1", detail: "brief", push: true })).toEqual([
-      "input.detail: must be one of summary, full",
-      "input.push: is not a field of this tool",
-    ]);
-    expect(schemaIssues(face.inputSchema, { workspaceId: "../x", file: "x".repeat(501) })).toEqual([
-      `input.workspaceId: must match ${WORKSPACE_ID_SOURCE}`,
-      "input.file: must be at most 500 characters",
-    ]);
-  });
-
-  it("the ADR-016 faces: bm_direct_worker only stops, bm_repo takes only its four actions, bm_note caps a note, bm_ask_owner caps its options (orchestrator design §6B.4; missions design §9.1)", () => {
-    const face = (name: string) => ORCHESTRATOR_SERVER_TOOLS.find((tool) => tool.name === name)!;
-    // Missions design §9.1: narrowed to a stop at once, with no effect; decisionId is optional.
-    expect(face("bm_direct_worker").inputSchema.required).toEqual(["workspaceId", "workerId", "re", "intent", "command", "interrupt"]);
-    expect(
-      schemaIssues(face("bm_direct_worker").inputSchema, { workspaceId: "wks_1", workerId: "w", re: "x".repeat(121), intent: "stop", command: "Go.", interrupt: "yes" }),
-    ).toEqual(["input.re: must be at most 120 characters", "input.interrupt: must be a boolean"]);
-    expect(schemaIssues(face("bm_direct_worker").inputSchema, { workspaceId: "wks_1", workerId: "w", re: "r", intent: "redirect", effects: ["none"], command: "Go.", interrupt: true })).toEqual([
-      "input.intent: must be one of stop",
-      "input.effects: is not a field of this tool",
-    ]);
-    expect(face("bm_direct_worker").description).toMatch(/only while a danger signal of that Worker is open or a family of its mission stands at step 4/);
-    expect(schemaIssues(face("bm_repo").inputSchema, { workspaceId: "wks_1", action: "push" })).toEqual(["input.action: must be one of status, diff-stat, log, show"]);
-    expect(schemaIssues(face("bm_note").inputSchema, { workspaceId: "wks_1", text: "x".repeat(501) })).toEqual(["input.text: must be at most 500 characters"]);
-    const option = { label: "Push", effects: ["push"] };
-    expect(schemaIssues(face("bm_ask_owner").inputSchema, { workspaceId: "wks_1", question: "q", recommendation: "r", options: Array.from({ length: 6 }, () => option) })).toEqual([
-      "input.options: takes at most 5 items",
-    ]);
-    // Each option declares its effects; a prepared command names its target, intent and body, and never a Reviewer.
-    expect(
-      schemaIssues(face("bm_ask_owner").inputSchema, {
-        workspaceId: "wks_1",
-        question: "q",
-        recommendation: "r",
-        options: [{ label: "Push" }, { label: "Go", effects: ["none"], command: { to: "worker", agentId: "a", intent: "stop" } }],
-        subject: "Push It",
-        separate: "yes",
-      }),
-    ).toEqual([
-      "input.options[0].effects: is required",
-      "input.options[1].command.body: is required",
-      "input.options[1].command.to: must be one of manager",
-      "input.subject: must match ^[a-z0-9-]{1,60}$",
-      "input.separate: must be a boolean",
-    ]);
-    // The class it proposes (autonomy design §B.1): one of the nine, optional.
-    for (const proposed of DECISION_CLASSES) {
-      expect(schemaIssues(face("bm_ask_owner").inputSchema, { workspaceId: "wks_1", question: "q", recommendation: "r", class: proposed })).toEqual([]);
-    }
-    expect(schemaIssues(face("bm_ask_owner").inputSchema, { workspaceId: "wks_1", question: "q", recommendation: "r", class: "urgent" })).toEqual([
-      `input.class: must be one of ${DECISION_CLASSES.join(", ")}`,
-    ]);
-    expect(schemaIssues(face("bm_decisions").inputSchema, { status: "done", limit: 51 })).toEqual([
-      "input.status: must be one of open, needs-confirmation, answered, superseded, withdrawn, expired, unsettled",
-      "input.limit: must be at most 50",
-    ]);
-  });
-
-  it("bm_missions and bm_govern (missions design §9.1, §9.4): a read by mission, and a governor command to a mission's Main with no effect", () => {
-    const face = (name: string) => ORCHESTRATOR_SERVER_TOOLS.find((tool) => tool.name === name)!;
-    expect(face("bm_missions").inputSchema.required).toBeUndefined();
-    expect(Object.keys(face("bm_missions").inputSchema.properties ?? {})).toEqual(["missionId", "closed"]);
-    expect(schemaIssues(face("bm_missions").inputSchema, { missionId: "QA" })).toEqual(["input.missionId: must match ^mis-[0-9a-f]{10}$"]);
-    expect(face("bm_govern").inputSchema.required).toEqual(["missionId", "step", "text"]);
-    expect(Object.keys(face("bm_govern").inputSchema.properties ?? {})).toEqual(["missionId", "step", "text", "figures"]);
-    expect(schemaIssues(face("bm_govern").inputSchema, { missionId: "mis-0123456789", step: "nudge", text: "Re-plan.", figures: ["writersOnOneFile"] })).toEqual([]);
-    expect(schemaIssues(face("bm_govern").inputSchema, { missionId: "mis-0123456789", step: "stop", text: "x".repeat(4_001), effects: ["push"] })).toEqual([
-      "input.step: must be one of nudge, replan, arbitrate",
-      "input.text: must be at most 4000 characters",
-      "input.effects: is not a field of this tool",
-    ]);
-    for (const part of ["governor:<step>", "with no effect", "whichever Main holds the mission now", "at most 12 per mission in 24 hours", "Never to a Worker"]) {
-      expect(face("bm_govern").description, part).toContain(part);
-    }
-  });
-
-  it("bm_decide (change-004, bead t9lm.11): a decision, one option and a one-line reason, nothing else — never own words", () => {
-    const face = ORCHESTRATOR_SERVER_TOOLS.find((tool) => tool.name === "bm_decide")!;
-    expect(face.inputSchema.required).toEqual(["decisionId", "optionKey", "reason"]);
-    expect(Object.keys(face.inputSchema.properties ?? {})).toEqual(["decisionId", "optionKey", "reason"]);
-    expect(schemaIssues(face.inputSchema, { decisionId: "q:req-20260930T031055Z:Q1", optionKey: "a", reason: "Because." })).toEqual([]);
-    expect(schemaIssues(face.inputSchema, { decisionId: "q:req-20260930T031055Z:Q1", optionKey: "Use PDF", reason: "x".repeat(301), words: "PDF" })).toEqual([
-      "input.optionKey: must match ^[a-z0-9][a-z0-9-]{0,31}$",
-      "input.reason: must be at most 300 characters",
-      "input.words: is not a field of this tool",
-    ]);
-    expect(schemaIssues(face.inputSchema, { decisionId: "f:fb-0123456789ab", optionKey: "wait", reason: "The limit resets soon." })).toEqual([]);
-    // Its authority is in its description, where the model reads it: a fallback incident whose class the owner's policy
-    // delegates (autonomy design §B.5, §B.9); a Worker's question is its Main's or the owner's (missions design §9.1).
-    expect(face.description).toMatch(/Decide a fallback incident \(f:…\) outside a mission request for the owner, where the owner's policy delegates its class to you in that project/);
-    expect(face.description).toMatch(/a Worker's question \(q:…\) is its Main's or the owner's/);
-    expect(face.description).toMatch(/your own decisions \(o:…\) are always the owner's/);
-    expect(face.description).toMatch(/An incident you leave stays open for the owner/);
-    expect(face.description).toContain("A mission request's delegated fallback belongs to its Main");
-  });
-
-  it("bm_predict is retired (owner, 2026-10-10): no role lists it", () => {
-    for (const role of ["orchestrator", "manager", "worker", "reviewer"] as const) {
-      expect(toolFacesFor(role, true).map((tool) => tool.name)).not.toContain("bm_predict");
-    }
-    expect(ORCHESTRATOR_SERVER_TOOLS.map((tool) => tool.name)).not.toContain("bm_predict");
   });
 
   it("the workspace id rule is the trace store's", () => {

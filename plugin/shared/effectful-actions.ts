@@ -2,14 +2,14 @@
  * The effectful actions a shell command can run (Orchestrator design §6B.3
  * `danger`; evaluation design §4, A-6): the one list, its shell patterns, the
  * effects a grant must hold to cover each action, and the judge of an
- * `rm -rf` target (code review 2026-09-30 §3.5). The Worker watch raises its
- * `danger` signal on them (`server/worker-watch.ts` `dangerOfCommand`) and A-6
- * counts them (`eval-metrics.ts`), so the two read a command the same way.
+ * `rm -rf` target (code review 2026-09-30 §3.5). A-6 counts them
+ * (`scripts/eval/eval-metrics.ts`); the Worker watch that also raised its `danger` signal
+ * on them is retired (ADR-053 decision 1).
  *
  * Paths are read POSIX style. This module is `shared/`: no Node and no React
  * Native imports.
  */
-import { GATE_CATEGORIES, GATE_CATEGORY_EFFECTS, gateMatchesOf, type GateCategory } from "./decision-gate";
+import { GATE_CATEGORIES, GATE_CATEGORY_EFFECTS, gateMatchesOf, type GateCategory } from "./gate-categories";
 import { classOfEffects, realEffects, type DecisionClass, type Effect } from "./decisions";
 import { hereDocumentsOf, parseShellLine, withoutHereDocuments, type ShellCommand, type ShellWord } from "./shell";
 
@@ -81,7 +81,7 @@ export const ACTION_EFFECTS: Readonly<Record<EffectfulAction, readonly Effect[]>
 };
 
 /**
- * The gate category whose words name each action (`decision-gate.ts`, English
+ * The gate category whose words name each action (`gate-categories.ts`, English
  * and Vietnamese, negations honoured): the one whose effects
  * (`GATE_CATEGORY_EFFECTS`) hold one of the action's (`ACTION_EFFECTS`).
  * `null` for `rm -rf`, whose `outside-workspace` no category holds: `RM_NAMED`
@@ -133,6 +133,9 @@ function isInsidePosix(path: string, directory: string): boolean {
  */
 export const SCRATCH_ROOTS: readonly string[] = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"];
 const MACOS_TEMP = /^(?:\/private)?\/var\/folders\/[^/]+\/[^/]+\/T(?:\/|$)/;
+
+/** What a held write to a path the text cannot place says: the action boundary's deny reads it to teach the scratch rule (ADR-052 decision 3). */
+export const UNSPELLED_WRITE_PATH = "a path the command does not spell out";
 
 /** Where a write lands: in the workspace, in the scratch area, outside both, or not readable from the text. */
 export type PathVerdict = "inside" | "scratch" | "outside" | "unjudged";
@@ -494,11 +497,6 @@ export function classifyCommand(
   return found.action === null ? found : { action: found.action, rmNotJudged: false, scratchRm: false };
 }
 
-/** The effectful action a shell command runs, or null. */
-export function effectfulActionOf(command: string, workspaceDirectory: string | null): EffectfulAction | null {
-  return classifyCommand(command, workspaceDirectory).action;
-}
-
 // ---------------------------------------------------------------------------
 // The action boundary's classes (autonomy design §D.2, change-009 C4–C5): what
 // a permission request would do that only a grant, the policy or the owner
@@ -817,7 +815,7 @@ function judgeWrite(state: ClassifyState, word: ShellWord, cwd: string | null, v
   const verdict = pathVerdictOf(word.value, { ...state.context, cwd }, variables);
   if (verdict === "scratch") state.scratchWrites += 1;
   else if (verdict === "outside") addFinding(state, { what: `${verb} ${word.value}`, effects: OUTSIDE, unreadable: false });
-  else if (verdict === "unjudged") unreadable(state, `${verb} ${word.value} (a path the command does not spell out)`);
+  else if (verdict === "unjudged") unreadable(state, `${verb} ${word.value} (${UNSPELLED_WRITE_PATH})`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1259,21 +1257,6 @@ export function boundaryVerdictOfWrite(path: string, context: BoundaryContext): 
   if (path.trim() === "") unreadable(state, "a file change without its path");
   else judgeWrite(state, { value: path, dynamic: false, substitutions: [] }, context.cwd, new Map(), "write");
   return { findings: state.findings, scratchWrites: state.scratchWrites };
-}
-
-/** A network tool of the provider (Claude `WebFetch` / `WebSearch`), as a verdict. */
-export function networkVerdict(what: string): BoundaryVerdict {
-  return { findings: [{ what, effects: NETWORK, unreadable: false }], scratchWrites: 0 };
-}
-
-/** A request that cannot be read (§D.4), as a verdict: only the owner allows it. */
-export function unreadableVerdict(what: string): BoundaryVerdict {
-  return { findings: [{ what, effects: SECURITY, unreadable: true }], scratchWrites: 0 };
-}
-
-/** A request that starts an agent outside the boundary (a Worker's `create_agent` for a provider that is not a Reviewer's), as a verdict. */
-export function securityVerdict(what: string): BoundaryVerdict {
-  return { findings: [{ what, effects: SECURITY, unreadable: false }], scratchWrites: 0 };
 }
 
 /** The effects a held request's Allow declares (§D.2): each finding's first, `security` for an unreadable one, in `EFFECTS` order. */

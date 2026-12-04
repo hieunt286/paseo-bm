@@ -23,11 +23,11 @@
  */
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createDecisionStore } from "./decision-store";
-import { createFallbackDecisionDelivery, syncFallbackDecisions } from "./fallback-decisions";
+import { syncFallbackDecisions } from "./fallback-decisions";
 import { onFallbackIncident, readIncidents, updateIncidents } from "./fallback-state";
 import { FALLBACK_NOTICE_MARKER } from "./notices";
 import { providerId } from "./provider-id";
-import { dataHome, errorText, requireDataHome, tapPaseo, withPaseoTap } from "./rpc-kit";
+import { dataHome, errorText, requireDataHome, withPaseoTap } from "./rpc-kit";
 import { FALLBACK_CLASS_LABELS } from "../shared/bm-fallback";
 import { DashboardError, fallbackActRpc, fallbackIncidentsRpc, type FallbackActInput, type FallbackIncident } from "../shared/contracts";
 import type { Decision } from "../shared/decisions";
@@ -209,10 +209,8 @@ async function actOn(
  * `pending` incident into the owner's decision `f:<incidentId>` (§A.5 d).
  * `onPaseo` hears each handler's SDK handle (rpc-kit `withPaseoTap`; the wait
  * timers are set again from it, §4.4.9). `onDecisionsOpened` hears the
- * decisions that listener opened, as stored after a precedent or the policy
- * answered them (the event bus: a decision the owner's policy asks the
- * Orchestrator to decide or predict, autonomy design §A.8, §B.9); its failure
- * is one log line.
+ * decisions that listener opened (their Main is told of its own, ADR-053
+ * decision 3); its failure is one log line.
  * Returns the remover of that listener.
  */
 export function registerFallbackRpcs(
@@ -226,22 +224,14 @@ export function registerFallbackRpcs(
   tapped.handle(fallbackActRpc, (input, context) => handleFallbackAct(input, context.paseo, { actions }));
   return onFallbackIncident(async (incident, paseo, context) => {
     if (incident.status !== "pending") return;
-    // Autonomy design §B.6, §B.5: an owner precedent, or the owner's policy where `environment` is delegated, may answer the
-    // new decision; its action then runs through fallback.act, as the owner's would.
-    const settle = createFallbackDecisionDelivery(
-      (input, handle) => {
-        tapPaseo(options.onPaseo, handle);
-        return handleFallbackAct(input, handle, { actions, home: context.home });
-      },
-      { home: () => context.home },
-    );
-    const sync = syncFallbackDecisions(context.home, { settle: { onSettled: settle, paseo } });
+    // ADR-053 decision 3: nothing answers the new decision at open.
+    const sync = syncFallbackDecisions(context.home);
     if (sync.opened.length === 0 || options.onDecisionsOpened === undefined) return;
     try {
       const store = createDecisionStore(context.home);
       await options.onDecisionsOpened(sync.opened.flatMap((id) => store.get(id) ?? []), paseo);
     } catch (error) {
-      defaultLog(`[paseo-bm] the decisions of fallback incident ${incident.id} could not be told to the Orchestrator: ${errorText(error)}`);
+      defaultLog(`[paseo-bm] the decisions of fallback incident ${incident.id} could not be told to their Main: ${errorText(error)}`);
     }
   });
 }

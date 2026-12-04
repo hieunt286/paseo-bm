@@ -9,7 +9,6 @@ import { MAX_ACTIVE_MEMORY, MAX_MEMORY_SOURCE, MAX_MEMORY_TEXT, MEMORY_FULL_REAS
 import { MEMORY_INDEX_ENTRIES, MEMORY_INDEX_TEXT, MEMORY_NOT_BOUND_MESSAGE, MEMORY_QUERY_ENTRIES, createMemoryTools } from "../plugin/server/memory-tools";
 import { createMissionStore } from "../plugin/server/mission-store";
 import { NOT_A_MAIN_MESSAGE } from "../plugin/server/mission-tools";
-import { createPrecedentStore } from "../plugin/server/precedent-store";
 import type { GitRunner } from "../plugin/server/repo-tool";
 import { MEMORY_TOOL_LIMITS, toolFacesFor } from "../plugin/shared/bm-tools";
 import { answerDecision } from "../plugin/shared/decisions";
@@ -20,7 +19,7 @@ import { fillMemory } from "./helpers/memory";
 /**
  * WP-108 (missions design §2.5, §4, §5, §7): bm_memory for a Main (read, add,
  * remove in its charter's repos) and a Worker (read, add in its own repo), the
- * owner's answers added by the plugin, precedents read through, and the Main's
+ * owner's answers added by the plugin, no precedents (retired), and the Main's
  * read-only bm_repo limited to its charter's repos. A fake Paseo and a fake
  * git; no daemon is contacted and no real repository is read.
  */
@@ -143,15 +142,18 @@ describe("bm_memory for a Main (§2.5, §4)", () => {
     expect(full).toEqual({ ok: false, text: `${MEMORY_FULL_REASON}\nNothing was stored.` });
   });
 
-  it("shows the owner's precedents of the repo as precedent entries, read through and never copied", async () => {
+  it("shows no precedents: an earlier build's precedents of the repo are neither read through nor copied (ADR-053 decision 3)", async () => {
     const { json } = setup();
     const { main } = mission();
-    createPrecedentStore(home).save({ scope: "wks-a", subject: "push-backends", text: "Push contract only", sourceDecisionId: "q:req-20261009T100000Z:Q1", expiresInDays: 30 }, NOW);
+    const precedent = { id: "p-1", scope: "wks-a", subject: "push-backends", text: "Push contract only", sourceDecisionId: "q:req-20261009T100000Z:Q1", createdAt: NOW.toISOString(), expiresAt: new Date(NOW.getTime() + 30 * 86_400_000).toISOString(), supersededBy: null };
+    mkdirSync(join(home, "autonomy"), { recursive: true });
+    writeFileSync(join(home, "autonomy", "precedents.json"), JSON.stringify({ version: 1, entries: [precedent] }));
     const read = await json("manager", "bm_memory", { project: "wks-a", op: "read" }, main);
     expect(read["index"]).toEqual([]);
-    expect(read["precedents"]).toEqual([expect.objectContaining({ kind: "precedent", text: "push-backends: Push contract only", source: "q:req-20261009T100000Z:Q1", by: "owner" })]);
+    expect(read).not.toHaveProperty("precedents");
+    expect(read).not.toHaveProperty("precedentsMore");
     const queried = (await json("manager", "bm_memory", { project: "wks-a", op: "read", query: "contract" }, main))["entries"];
-    expect(queried).toEqual([expect.objectContaining({ kind: "precedent", by: "owner" })]);
+    expect(queried).toEqual([]);
     expect(createMemoryStore(home).list("wks-a")).toEqual([]);
   });
 });

@@ -8,7 +8,6 @@ import {
   beadsStorePath,
   clearBeadsCache,
   isReady,
-  lookupBeads,
   readBeads,
   type BeadRecord,
 } from "../plugin/server/beads-store";
@@ -223,37 +222,6 @@ describe("ready and blocked are derived", () => {
   });
 });
 
-describe("lookup by id", () => {
-  it("returns found beads and reports missing ids without throwing", () => {
-    writeStore([
-      bead({ id: "bm-a1", title: "First", status: "open" }),
-      bead({ id: "bm-b2", title: "Second", status: "closed" }),
-    ]);
-    const result = lookupBeads(workspace, ["bm-a1", "bm-b2", "bm-gone"]);
-    expect(result.found).toMatchObject([
-      { id: "bm-a1", title: "First", status: "open" },
-      { id: "bm-b2", title: "Second", status: "closed" },
-    ]);
-    // The update time comes along, so a reported update can be checked.
-    expect(typeof result.found[0]?.updatedAt).toBe("string");
-    expect(result.missing).toEqual(["bm-gone"]);
-  });
-
-  it("reports every id as missing when the store cannot be read, instead of breaking a trace", () => {
-    const elsewhere = mkdtempSync(join(tmpdir(), "bm-elsewhere-"));
-    try {
-      symlinkSync(elsewhere, join(workspace, ".beads"));
-      expect(lookupBeads(workspace, ["bm-a1"])).toEqual({ found: [], missing: ["bm-a1"] });
-    } finally {
-      rmSync(elsewhere, { recursive: true, force: true });
-    }
-  });
-
-  it("does nothing for an empty id list", () => {
-    expect(lookupBeads(workspace, [])).toEqual({ found: [], missing: [] });
-  });
-});
-
 describe("caching", () => {
   it("serves the same parsed record until the file changes", () => {
     writeStore([bead({ id: "bm-a1" })]);
@@ -269,7 +237,7 @@ describe("caching", () => {
 
 describe("read-only guarantee", () => {
   it("never writes to the workspace, spawns a process, or touches beads.db", () => {
-    const source = readBeads.toString() + beadStats.toString() + lookupBeads.toString();
+    const source = readBeads.toString() + beadStats.toString();
     expect(source).not.toMatch(/writeFile|appendFile|mkdir|unlink|rename|execFile|spawn|beads\.db/);
   });
 });

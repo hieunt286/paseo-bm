@@ -1,30 +1,20 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute from "../plugin/index.server";
 import { toChatCards } from "../plugin/client/chat-card-parse";
-import { eventLineOf, eventsMessageOf } from "../plugin/server/event-bus";
+import { RETIRED_TOOLS, answer, retiredToolRefusalOf } from "../plugin/server/agent-tools";
+import { createMissionAutonomyStore } from "../plugin/server/mission-autonomy-store";
 import { isPluginNotice, noticeMarkerOf } from "../plugin/server/notices";
-import { ORCHESTRATOR_FIRST_PROMPT, ORCHESTRATOR_HOME_README } from "../plugin/server/orchestrator-agent";
-import { ORCHESTRATOR_INSTRUCTIONS } from "../plugin/server/orchestrator-instructions";
-import { handleOrchestratorState, type OrchestratorStatePaseo } from "../plugin/server/orchestrator-state";
-import { createOrchestratorStore } from "../plugin/server/orchestrator-store";
-import { createOrchestratorTools } from "../plugin/server/orchestrator-tools";
 import * as setupRpc from "../plugin/server/setup-rpc";
-import { appendRecord, clearTraceStoreCache, writeWorkspaceMeta } from "../plugin/server/trace-store";
-import { ORCHESTRATOR_SERVER_TOOLS, toolFacesFor, toolNamed } from "../plugin/shared/bm-tools";
+import { clearTraceStoreCache } from "../plugin/server/trace-store";
+import { toolFacesFor, toolNamed } from "../plugin/shared/bm-tools";
 import { DASHBOARD_ERROR_CODES } from "../plugin/shared/contracts";
-import * as autonomyRpc from "../plugin/server/autonomy-rpc";
-import * as autonomyStore from "../plugin/server/autonomy-store";
-import * as policyResolve from "../plugin/server/policy-resolve";
 import { ALERT_KINDS } from "../plugin/shared/alerts";
 import * as autonomy from "../plugin/shared/autonomy";
 import * as decisions from "../plugin/shared/decisions";
-import * as gate from "../plugin/shared/decision-gate";
-import { RULE_IDS } from "../plugin/shared/orchestrator";
-import { MANAGER, WORKSPACE_DIRECTORY, WORKSPACE_ID, msg, smallWithBead, turn } from "./fixtures/orchestrator-traces";
 import { fakePaseo } from "./helpers/fake-paseo";
 
 /**
@@ -42,19 +32,45 @@ import { fakePaseo } from "./helpers/fake-paseo";
  * a name: it is tested in retired-data-files.test.ts and beside each store.
  */
 
-const NOW = new Date("2026-09-26T12:00:00.000Z");
-const ROLE_FILES = ["manager.md", "worker.md", "reviewer.md", "orchestrator.md"] as const;
+// ADR-053 decision 1: the roles are three; orchestrator.md is gone (`gone` below).
+const ROLE_FILES = ["manager.md", "worker.md", "reviewer.md"] as const;
+const ROLES = ["manager", "worker", "reviewer"] as const;
 
 const source = (path: string) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), "utf8");
+/** True when a file is no longer in the tree: a deleted module cannot be loaded, so its absence is the check. */
+const gone = (path: string) => !existsSync(fileURLToPath(new URL(path, import.meta.url)));
 const roleFile = (name: string) => source(`../plugin/roles/${name}`);
 const flat = (text: string) => text.replace(/\s+/g, " ");
+const withoutComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+
+/** Every face any role lists, bound or not. */
+function facesOf(role: (typeof ROLES)[number]) {
+  return [...toolFacesFor(role), ...toolFacesFor(role, true)];
+}
+
+/**
+ * What every role's path answers a call of `name` with (simplification plan
+ * §4.6): the retired tool's refusal as a tool error, never a run and never the
+ * JSON-RPC `Unknown tool` error.
+ */
+function expectRefusedAsRetired(name: string): void {
+  const refusal = retiredToolRefusalOf(name);
+  expect(refusal, name).toMatch(new RegExp(`^${name} is retired: .+ Nothing was done\\.$`));
+  for (const role of ROLES) {
+    expect(answer(role, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } }), `${role}: ${name}`).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { content: [{ type: "text", text: refusal }], isError: true },
+    });
+  }
+}
 
 /** Every RPC the server entry registers (the list itself is pinned in rpc-list-describe.test.ts). */
 function registeredRpcNames(): string[] {
   const handle = vi.fn();
   contribute({ handle, registerSettings: vi.fn() } as unknown as Parameters<typeof contribute>[0]);
   const names = handle.mock.calls.map(([contract]) => (contract as { name: string }).name);
-  expect(names).toContain("orchestrator.state");
+  expect(names).toContain("roles.instructions");
   return names;
 }
 
@@ -73,40 +89,16 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** The Orchestrator's server-run tools on the temporary data folder, with the agents of `smallWithBead`. */
-function orchestratorTools() {
-  const fixture = smallWithBead();
-  const fake = fakePaseo({
-    agents: fixture.agents.map((facts) => ({
-      id: facts.id,
-      provider: `bm-${facts.role}`,
-      status: facts.status,
-      workspaceId: WORKSPACE_ID,
-      labels: {
-        "bm.role": facts.role,
-        ...(facts.parentAgentId === null ? {} : { "paseo.parent-agent-id": facts.parentAgentId }),
-        ...(facts.requestIdLabel === null ? {} : { "bm.requestId": facts.requestIdLabel }),
-      },
-    })),
-    workspaces: [{ id: WORKSPACE_ID, directory: WORKSPACE_DIRECTORY }],
-  });
-  const tools = createOrchestratorTools({ env: { PASEO_BM_HOME: home }, homedir: () => root, now: () => NOW, redactEnv: {} });
-  tools.usePaseo(fake.paseo);
-  return { tools, fixture, fake };
-}
-
 describe("Autopilot, its Allow… and its stop exemption (autonomy design §B.8)", () => {
-  it("is no tool: no face offers or names it, bm_decide's authority is the owner's policy, and the server answers it as unknown", async () => {
-    const faces = toolFacesFor("orchestrator");
-    expect(faces.map((tool) => tool.name)).not.toContain("bm_set_autopilot");
-    for (const tool of faces) expect(JSON.stringify(tool), tool.name).not.toMatch(/autopilot/i);
-    const decide = ORCHESTRATOR_SERVER_TOOLS.find((tool) => tool.name === "bm_decide")!;
-    expect(decide.description).not.toMatch(/autopilot|allowed dependency|This build delegates no question/i);
-
-    const { tools, fake } = orchestratorTools();
-    expect(tools.has("bm_set_autopilot")).toBe(false);
-    expect(await tools.call("bm_set_autopilot", { workspaceId: WORKSPACE_ID, enabled: true })).toEqual({ ok: false, text: "Unknown tool: bm_set_autopilot" });
-    expect(fake.calls).toEqual([]);
+  it("is no tool: no face offers or names it, no bm_decide is left to carry an authority, and the server refuses it as retired", () => {
+    for (const role of ROLES) {
+      const faces = facesOf(role);
+      for (const retired of ["bm_set_autopilot", "bm_decide"]) expect(faces.map((tool) => tool.name), `${role}: ${retired}`).not.toContain(retired);
+      for (const tool of faces) expect(JSON.stringify(tool), `${role}: ${tool.name}`).not.toMatch(/autopilot|allowed dependency|This build delegates no question/i);
+    }
+    expectRefusedAsRetired("bm_set_autopilot");
+    // Nothing was recorded.
+    expect(readdirSync(home, { recursive: true })).toEqual([]);
   });
 
   it("is no RPC and no error code", () => {
@@ -114,60 +106,38 @@ describe("Autopilot, its Allow… and its stop exemption (autonomy design §B.8)
     expect(DASHBOARD_ERROR_CODES).not.toContain("E_AUTOPILOT_NOT_CONFIRMED");
   });
 
-  it("is no method of the Orchestrator's store", () => {
-    const store = createOrchestratorStore(home) as unknown as Record<string, unknown>;
-    for (const retired of ["readSettings", "isAutopilot", "setAutopilot", "allowedCategories", "setAutopilotAllow"]) expect(store[retired], retired).toBeUndefined();
+  it("is no method of any store: the Orchestrator's store is gone (ADR-053 decision 1)", () => {
+    expect(gone("../plugin/server/orchestrator-store.ts")).toBe(true);
   });
 
-  it("is named by no event message, first prompt, home README, role file, or event source", () => {
-    const line = eventLineOf({ type: "worker.signal", workspaceId: WORKSPACE_ID, workerId: "agent-worker", requestKey: "req-1", signal: "danger", turnStart: NOW.toISOString(), alertKey: "danger:x", since: NOW.toISOString(), interruptUntil: null });
-    expect(eventsMessageOf([line, "- x"])).not.toMatch(/autopilot/i);
-    expect(ORCHESTRATOR_FIRST_PROMPT).not.toMatch(/autopilot/i);
-    expect(ORCHESTRATOR_HOME_README).not.toMatch(/autopilot/i);
+  it("is named by no role file or watcher source; the event bus, the Worker watch and the Orchestrator's prompt and instructions are gone", () => {
     for (const name of ROLE_FILES) {
       expect(roleFile(name), name).not.toMatch(/autopilot/i);
       expect(roleFile(name), name).not.toMatch(/bm_set_autopilot/);
     }
-    expect(ORCHESTRATOR_INSTRUCTIONS).not.toMatch(/autopilot/i);
-    for (const file of ["event-bus.ts", "stall-watcher.ts", "worker-watch.ts"]) {
-      expect(source(`../plugin/server/${file}`), file).not.toMatch(/autopilot/i);
+    expect(source("../plugin/server/stall-watcher.ts")).not.toMatch(/autopilot/i);
+    for (const file of ["../plugin/server/event-bus.ts", "../plugin/server/worker-watch.ts", "../plugin/server/orchestrator-agent.ts", "../plugin/server/orchestrator-instructions.ts", "../plugin/roles/orchestrator.md"]) {
+      expect(gone(file), file).toBe(true);
     }
   });
 
-  it("leaves the decision gate no stop exemption to export", () => {
-    expect(Object.keys(gate)).not.toEqual(expect.arrayContaining(["DANGER_STOP_CATEGORIES"]));
-    expect(Object.keys(gate).filter((name) => /stop/i.test(name))).toEqual([]);
+  it("leaves no decision gate, so no stop exemption to export", () => {
+    expect(gone("../plugin/shared/decision-gate.ts")).toBe(true);
   });
 
-  it("is no field of an orchestrator.state row, nor is the workflow assessment, whatever an earlier build stored", async () => {
-    // What earlier builds left: Autopilot with Allow… cost for the project, and an assessment of it.
-    mkdirSync(join(home, "orchestrator", "assessments"), { recursive: true });
-    writeFileSync(join(home, "orchestrator", "settings.json"), JSON.stringify({ version: 3, autopilot: { [WORKSPACE_ID]: { enabled: true, since: NOW.toISOString(), by: "tab", allow: ["cost"] } } }));
-    const assessment = { v: 1, assessmentId: "as-1", requestId: null, traceId: "workspace", agentId: null, at: NOW.toISOString(), status: "done", provider: "bm-orchestrator", model: null, result: { rubric: [], findings: [], suggestions: [] }, scope: { requestIds: ["req-1"] } };
-    writeFileSync(join(home, "orchestrator", "assessments", `${WORKSPACE_ID}.jsonl`), `${JSON.stringify(assessment)}\n`);
-    // One project with one request, and its Manager.
-    const location = { tracesDir: join(home, "traces") };
-    const when = "2026-09-26T11:00:00.000Z";
-    await appendRecord(location, turn({ requestId: "req-1", at: when, endedAt: when, sent: [msg(MANAGER, when, "Fix the dates.", "user")] }));
-    writeWorkspaceMeta(location, WORKSPACE_ID, { lastKnownName: "invoice-app", lastKnownDirectory: WORKSPACE_DIRECTORY, lastSeenAt: when });
-    const fake = fakePaseo<OrchestratorStatePaseo>({ agents: [{ id: MANAGER, provider: "bm-manager", status: "idle", workspaceId: WORKSPACE_ID, labels: { "bm.role": "manager" } }] });
-
-    const state = await handleOrchestratorState(fake.paseo, { env: { PASEO_BM_HOME: home }, homedir: () => root, now: () => NOW, log: () => {} });
-
-    expect(state.projects.map((project) => project.workspaceId)).toEqual([WORKSPACE_ID]);
-    for (const project of state.projects) {
-      for (const retired of ["autopilot", "allow", "assessment"]) expect(project, retired).not.toHaveProperty(retired);
-    }
+  it("is no field of any row: orchestrator.state is no RPC any more, nor any other orchestrator.* RPC", () => {
+    expect(registeredRpcNames().filter((name) => name.startsWith("orchestrator."))).toEqual([]);
+    expect(gone("../plugin/server/orchestrator-state.ts")).toBe(true);
   });
 });
 
 describe("the workflow assessment, its suggestions and its rule flags (autonomy design §B.9)", () => {
-  it("is no tool: none is named bm_assessment, no face mentions it or the plugin's signals, and the server answers it as unknown", async () => {
+  it("is no tool: none is named bm_assessment, no face mentions it or the plugin's signals, and the server refuses it as retired", () => {
     expect(toolNamed("bm_assessment")).toBeUndefined();
-    for (const tool of toolFacesFor("orchestrator")) expect(JSON.stringify(tool), tool.name).not.toMatch(/signal of the plugin|plugin's signals|with signals|bm_assessment/i);
-    const { tools } = orchestratorTools();
-    expect(tools.has("bm_assessment")).toBe(false);
-    expect(await tools.call("bm_assessment", { workspaceId: WORKSPACE_ID, rubric: [] })).toEqual({ ok: false, text: "Unknown tool: bm_assessment" });
+    for (const role of ROLES) {
+      for (const tool of facesOf(role)) expect(JSON.stringify(tool), `${role}: ${tool.name}`).not.toMatch(/signal of the plugin|plugin's signals|with signals|bm_assessment/i);
+    }
+    expectRefusedAsRetired("bm_assessment");
     // Nothing was recorded.
     expect(readdirSync(home, { recursive: true })).toEqual([]);
   });
@@ -177,59 +147,88 @@ describe("the workflow assessment, its suggestions and its rule flags (autonomy 
     expect(DASHBOARD_ERROR_CODES).not.toContain("E_SUGGESTION_TOO_LONG");
   });
 
-  it("leaves no store method for assessments or model corrections", () => {
-    const store = createOrchestratorStore(home) as unknown as Record<string, unknown>;
-    for (const retired of ["appendAssessment", "readAssessments", "deleteAssessmentsFor", "appendCorrection", "readCorrections"]) expect(store[retired], retired).toBeUndefined();
+  it("leaves no store for assessments or model corrections: the Orchestrator's store is gone", () => {
+    expect(gone("../plugin/server/orchestrator-store.ts")).toBe(true);
   });
 
-  it("leaves none of its rules in the catalogue", () => {
-    for (const retired of ["process.small-heavy", "process.no-review", "agent.failed-first-turn", "agent.model-corrected", "report.malformed", "manager.language-mismatch"]) {
-      expect(RULE_IDS as readonly string[], retired).not.toContain(retired);
-    }
+  it("leaves no rule catalogue: the Orchestrator's rules module is gone", () => {
+    expect(gone("../plugin/shared/orchestrator.ts")).toBe(true);
   });
 
-  it("flags nothing: bm_projects gives a Small request with a bead no signals, and bm_request no flags section", async () => {
-    const { tools, fixture } = orchestratorTools();
-    for (const record of fixture.records) await appendRecord({ tracesDir: join(home, "traces") }, record);
-
-    const listed = await tools.call("bm_projects", { detail: "full" });
-    const { projects } = JSON.parse(listed.text.slice(listed.text.indexOf("{"))) as { projects: Array<{ requests: Array<Record<string, unknown>> }> };
-    const request = await tools.call("bm_request", { workspaceId: WORKSPACE_ID, requestId: fixture.requestId });
-
-    expect(projects[0]?.requests[0]).toBeDefined();
-    expect(Object.keys(projects[0]!.requests[0]!)).not.toContain("signals");
-    expect(request.ok).toBe(true);
-    expect(request.text).not.toContain("Flags the plugin's rules");
-    expect(request.text).not.toMatch(/process\.small-heavy|manager\.language-mismatch|· warning · raised/);
-  });
-
-  it("is offered by no first prompt, and named by no role text or served tool", () => {
-    expect(ORCHESTRATOR_FIRST_PROMPT).not.toMatch(/bm_assessment|assessment/);
-    expect(toolFacesFor("orchestrator").map((face) => face.name)).not.toContain("bm_assessment");
-    for (const text of [roleFile("orchestrator.md"), ORCHESTRATOR_INSTRUCTIONS]) expect(text).not.toMatch(/bm_assessment|Assessing a workflow|assess the workflow|suggestion/);
+  it("is named by no role text or served tool", () => {
+    for (const role of ROLES) expect(facesOf(role).map((face) => face.name), role).not.toContain("bm_assessment");
+    for (const name of ROLE_FILES) expect(roleFile(name), name).not.toMatch(/bm_assessment|Assessing a workflow|assess the workflow/);
   });
 });
 
 describe("bm_predict and the Main's bm_ask_project (owner, 2026-10-10)", () => {
-  it("bm_predict is no tool: no role lists it, the server answers it as unknown, and its rule is gone", async () => {
-    expect(ORCHESTRATOR_SERVER_TOOLS.map((face) => face.name)).not.toContain("bm_predict");
-    for (const role of ["orchestrator", "manager", "worker", "reviewer"] as const) expect(toolFacesFor(role, true).map((face) => face.name), role).not.toContain("bm_predict");
-    const { tools } = orchestratorTools();
-    expect(tools.has("bm_predict")).toBe(false);
-    expect(await tools.call("bm_predict", { decisionId: "f:fb-0123456789ab", optionKey: "a", reason: "Because." })).toEqual({ ok: false, text: "Unknown tool: bm_predict" });
+  it("bm_predict is no tool: no role lists it, the server refuses it as retired, and its rule is gone", () => {
+    for (const role of ROLES) expect(facesOf(role).map((face) => face.name), role).not.toContain("bm_predict");
+    expect(toolNamed("bm_predict")).toBeUndefined();
+    expectRefusedAsRetired("bm_predict");
     expect(readdirSync(home, { recursive: true })).toEqual([]);
     expect(autonomy).not.toHaveProperty("predictionRefusalOf");
   });
 
-  it("bm_predict is offered by no first prompt and named by no role text", () => {
-    expect(ORCHESTRATOR_FIRST_PROMPT).not.toContain("bm_predict");
+  it("bm_predict is named by no role text", () => {
     for (const name of ROLE_FILES) expect(roleFile(name), name).not.toContain("bm_predict");
-    expect(ORCHESTRATOR_INSTRUCTIONS).not.toContain("bm_predict");
   });
 
   it("a Main lists no bm_ask_project; a Worker still does", () => {
     expect(toolFacesFor("manager", true).map((face) => face.name)).not.toContain("bm_ask_project");
     expect(toolFacesFor("worker", true).map((face) => face.name)).toContain("bm_ask_project");
+  });
+});
+
+describe("the Orchestrator and mission splits (ADR-053 decision 1)", () => {
+  /** Every tool P5 retired: the Orchestrator's own, its commands and assessments, and the Manager's mission split. */
+  const P5_RETIRED = [
+    "bm_projects",
+    "bm_missions",
+    "bm_request",
+    "bm_agent_messages",
+    "bm_govern",
+    "bm_arbitrate",
+    "bm_create_main",
+    "bm_ask_owner",
+    "bm_decide",
+    "bm_direct_worker",
+    "bm_note",
+    "bm_findings",
+    "bm_why",
+    "bm_send_command",
+    "bm_propose_command",
+    "bm_predict",
+    "bm_set_autopilot",
+    "bm_assessment",
+    "bm_split_mission",
+  ];
+
+  it("leave every tool they served in RETIRED_TOOLS, refused on every role's path, and listed by no role", () => {
+    for (const name of P5_RETIRED) {
+      expect(Object.keys(RETIRED_TOOLS), name).toContain(name);
+      expect(toolNamed(name), name).toBeUndefined();
+      for (const role of ROLES) expect(facesOf(role).map((face) => face.name), `${role}: ${name}`).not.toContain(name);
+      expectRefusedAsRetired(name);
+    }
+  });
+
+  it("leave no RPC of the Orchestrator, the autonomy policy, the precedents or the links, and none of their modules", () => {
+    const names = registeredRpcNames();
+    for (const prefix of ["orchestrator.", "autonomy.", "precedents.", "links."]) expect(names.filter((name) => name.startsWith(prefix)), prefix).toEqual([]);
+    for (const file of [
+      "../plugin/server/orchestrator-tools.ts",
+      "../plugin/server/orchestrator-rpc.ts",
+      "../plugin/server/command-send.ts",
+      "../plugin/server/governor-tools.ts",
+      "../plugin/server/mission-split.ts",
+      "../plugin/server/links-rpc.ts",
+      "../plugin/server/precedent-store.ts",
+      "../plugin/shared/precedents.ts",
+      "../plugin/shared/orchestrator-command.ts",
+    ]) {
+      expect(gone(file), file).toBe(true);
+    }
   });
 });
 
@@ -281,8 +280,10 @@ describe("proposals, relays, answer marks and the old notices (ADR-017, design �
     expect(found, name).toEqual([]);
   });
 
-  it("offers no proposal in the Orchestrator's first prompt", () => {
-    expect(ORCHESTRATOR_FIRST_PROMPT).not.toContain("bm_propose_command");
+  it("offers no proposal: bm_propose_command is listed by no role and refused as retired, and the Orchestrator's first prompt is gone", () => {
+    for (const role of ROLES) expect(facesOf(role).map((face) => face.name), role).not.toContain("bm_propose_command");
+    expectRefusedAsRetired("bm_propose_command");
+    expect(gone("../plugin/server/orchestrator-agent.ts")).toBe(true);
   });
 
   it("makes BM-STALL and BM-EVENT no plugin notices, and no card: they are left to Paseo", () => {
@@ -295,7 +296,9 @@ describe("proposals, relays, answer marks and the old notices (ADR-017, design �
   });
 
   it("leaves the chat code none of the retired question UI: answer marks, chat.waiting, the session answer state, fallback.act", () => {
-    const modules = ["parse", "events", "parties", "frame", "decision", "precedent", "markdown"].map((part) => `chat-card-${part}.ts`);
+    const modules = ["parse", "parties", "frame", "decision", "markdown"].map((part) => `chat-card-${part}.ts`);
+    // ADR-053 decisions 1 and 3: the event and precedent cards are gone with what sent them.
+    for (const file of ["chat-card-events.ts", "chat-card-precedent.ts"]) expect(gone(`../plugin/client/${file}`), file).toBe(true);
     for (const file of ["chat-card.tsx", ...modules]) {
       const text = source(`../plugin/client/${file}`);
       for (const retired of ["answersMark", "chatWaiting", "answer-state", "fallbackAct", "fallbackIncidents", "sendReply", "QuestionForm", "replyText"]) {
@@ -314,10 +317,10 @@ describe("retired pieces of the screens", () => {
     expect(source("../plugin/client/settings-blocks.tsx")).not.toMatch(/Cancel: do not install|Cancel: keep paseo-bm's settings/);
   });
 
-  it("has neither the old flat bead list nor a second overview component on the Beads screen (code review 2026-09-30 §5)", () => {
-    const screen = source("../plugin/client/beads-screen.tsx");
-    expect(screen).not.toMatch(/beadListItems/);
-    expect(screen).not.toMatch(/BeadsOverviewSection/);
+  it("has no Beads board, no Projects model and no Tools & skills screen left (ADR-053 decision 8)", () => {
+    // The board with its old flat bead list and overview went whole; a mission's page shows each repository's beads.
+    for (const file of ["beads-screen.tsx", "beads-model.ts", "work-model.ts"]) expect(gone(`../plugin/client/${file}`), file).toBe(true);
+    expect(source("../plugin/client/tools-screen.tsx")).not.toMatch(/export function ToolsScreen\b/);
   });
 });
 
@@ -329,18 +332,23 @@ describe("the owner-only classes, the recommended predictor and demotion (ADR-02
     for (const name of ["recommendedDelegationOf", "policyReasonOf", "predictorOf", "DEFAULT_AUTONOMY_PREDICTOR", "withDemotion", "demotedAtOf", "autonomyDemotionsSchema"]) {
       expect(autonomy, name).not.toHaveProperty(name);
     }
-    expect(policyResolve).not.toHaveProperty("resolveByPolicy");
-    expect(autonomyRpc).not.toHaveProperty("demoteOnReversal");
-    expect(autonomyStore.createAutonomyStore("/nonexistent-home")).not.toHaveProperty("demote");
+    // ADR-053 decision 3: the policy's store, RPCs and resolver are gone with them; the mission switch's store has no demotion.
+    for (const file of ["../plugin/server/autonomy-store.ts", "../plugin/server/autonomy-rpc.ts", "../plugin/server/policy-resolve.ts"]) expect(gone(file), file).toBe(true);
+    expect(createMissionAutonomyStore(home)).not.toHaveProperty("demote");
   });
 
-  it("leave Settings no matrix, predictor choice, challenger switch or Return all to owner (change-014 outcome 5)", async () => {
-    const model = await import("../plugin/client/settings-autonomy-model");
-    for (const name of ["autonomyMatrixView", "autonomyGroupState", "AUTONOMY_ROW_ORDER", "OWNER_ONLY_REASONS", "RETURN_ALL_LABEL", "CHALLENGER_LABEL", "CHALLENGER_MEANING", "PREDICTOR_LABELS", "DECIDED_BY_LABEL"]) {
-      expect(model, name).not.toHaveProperty(name);
+  it("leave Settings no matrix, predictor choice, challenger switch or Return all to owner (change-014 outcome 5)", () => {
+    // ADR-053 decision 3: the autonomy settings screen and its model are gone; no client file names what they showed.
+    for (const file of ["settings-autonomy-model.ts", "settings-autonomy.tsx"]) expect(gone(`../plugin/client/${file}`), file).toBe(true);
+    const clientDir = fileURLToPath(new URL("../plugin/client/", import.meta.url));
+    const files = readdirSync(clientDir, { recursive: true, encoding: "utf8" }).filter((file) => /\.tsx?$/.test(file));
+    expect(files).toContain("settings-section.tsx");
+    const names = ["autonomyMatrixView", "autonomyGroupState", "AUTONOMY_ROW_ORDER", "OWNER_ONLY_REASONS", "RETURN_ALL_LABEL", "CHALLENGER_LABEL", "CHALLENGER_MEANING", "PREDICTOR_LABELS", "DECIDED_BY_LABEL"];
+    for (const file of files) {
+      const code = withoutComments(readFileSync(join(clientDir, file), "utf8"));
+      expect(code, file).not.toMatch(/autonomySetRpc|autonomyResetRpc|autonomySetChallengerRpc|Return all to owner|Orchestrator predictions/);
+      for (const name of names) expect(code, `${file}: ${name}`).not.toMatch(new RegExp(`\\b${name}\\b`));
     }
-    const code = source("../plugin/client/settings-autonomy.tsx").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-    expect(code).not.toMatch(/autonomySetRpc|autonomyResetRpc|autonomySetChallengerRpc|Return all to owner|Orchestrator predictions/);
   });
 });
 

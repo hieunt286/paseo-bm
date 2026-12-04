@@ -2,7 +2,7 @@
  * The mission state (mission runtime design §2, ADR-033 decision 1,
  * REQ-202): what is in flight in a mission and whom it waits on — its shape,
  * the request-state rule and the one rendering every brief uses (the Main's
- * first prompt, its `BM-STATE` after a compaction, the governor's wake brief).
+ * first prompt, its `BM-STATE` after a compaction).
  * The reader is `server/mission-state.ts`.
  *
  * This module is `shared/`: no Node and no React Native imports.
@@ -98,7 +98,7 @@ export interface MissionStateAsk {
   options: string[];
   /** "a — label" of its recommended option; null when none (absent from an older state). */
   recommended?: string | null;
-  /** True when a Main of the mission asked it (`bm_owner_question`, `bm_mission_update`); false for paseo-bm's own cards (governor, merge). */
+  /** True when a Main of the mission asked it (`bm_owner_question`, `bm_mission_update`); false for paseo-bm's own cards. */
   byMain?: boolean;
 }
 
@@ -166,7 +166,6 @@ export interface MissionState {
   asks: MissionStateAsk[];
   links: MissionStateLink[];
   owner: Array<{ at: string; from: "owner" | "main"; text: string }>;
-  governor: Array<{ family: string; step: number; since: string | null; crossed: string[] }>;
   journal: Array<{ at: string; kind: string; by: string; text: string }>;
   unknown: string[];
 }
@@ -275,13 +274,13 @@ export function linkLineOf(link: MissionStateLink, now: number): string {
  * The order sections drop in when the rendering is too long (design §2.2;
  * delivery line design §9.3: Contracts after Recently and before Links).
  */
-const DROP_ORDER = ["Recently", "Governor", "The owner said lately", "Contracts", "Links", "Yours to decide", "Waiting on the owner", "Lines", "In flight"] as const;
+const DROP_ORDER = ["Recently", "The owner said lately", "Contracts", "Links", "Yours to decide", "Waiting on the owner", "Lines", "In flight"] as const;
 
 /**
  * The rendering of design §2.2: a header, then In flight, Lines (delivery
  * line design §4.9, when the mission has a placement), Contracts (§9.3),
  * Waiting on the owner, Yours to decide, Links, The owner said lately,
- * Governor, Recently, and where the rest is. Sections drop in `DROP_ORDER`,
+ * Recently, and where the rest is. Sections drop in `DROP_ORDER`,
  * and lines from the oldest, until it fits `maxChars`. The caller masks
  * nothing more: the state's text is masked when read. Pure.
  */
@@ -329,10 +328,6 @@ export function renderMissionState(state: MissionState, options: { maxChars?: nu
     {
       title: "The owner said lately",
       lines: state.owner.map((entry) => `- ${entry.at} ${entry.from === "owner" ? "owner" : "Main"}: ${cut(entry.text, 300)}`),
-    },
-    {
-      title: "Governor",
-      lines: state.governor.map((family) => `- ${family.family} at step ${family.step} since ${family.since ?? "unknown"}${family.crossed.length === 0 ? "" : ` (${family.crossed.join("; ")})`}`),
     },
     { title: "Recently", lines: state.journal.map((line) => `- ${line.at} ${line.kind} ${line.by}: ${cut(line.text, 200)}`) },
   ];

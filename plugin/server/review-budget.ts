@@ -50,8 +50,7 @@ import { dirname } from "node:path";
 import type { PluginLifecycleEvents } from "@getpaseo/plugin/server";
 import type { Tier } from "../shared/contracts";
 import { DEFAULT_COORDINATION_SETTINGS } from "../shared/coordination";
-import { REVIEW_MILESTONES_MAX, overReviewCap, reviewCapOf } from "../shared/orchestrator-rules";
-import type { RuleReviewGrant } from "../shared/rule-input";
+import { REVIEW_MILESTONES_MAX, overReviewCap, reviewCapOf, type RuleReviewGrant } from "../shared/review-cap";
 import { readCoordinationSettings } from "./coordination-rpc";
 import type { DashboardPaseo } from "./paseo-directory";
 import { BUDGET_NOTICE_MARKER } from "./notices";
@@ -171,11 +170,10 @@ export async function checkReviewBudget(event: TurnEndedEvent, deps: BudgetDeps)
   let claimed: string | null = null;
   try {
     const agent = event?.agent;
-    // Every paseo-bm role counts, on its main alias or a fallback one (delta 20260921 §4.4.1),
-    // except the Orchestrator's assessment agent, which is no part of a request (orchestrator design §3.2).
+    // Every paseo-bm role counts, on its main alias or a fallback one (delta 20260921 §4.4.1).
     const role = roleOfProvider(agent?.provider);
     const workspaceId = agent?.workspaceId ?? null;
-    if (role === null || role === "orchestrator" || workspaceId === null) return "ignored";
+    if (role === null || workspaceId === null) return "ignored";
     let over: BudgetOverrun | undefined;
     let key: string;
     if (role === "manager") {

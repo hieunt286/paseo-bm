@@ -19,17 +19,27 @@
  *   (`settleOwnerQuestionAnswers`, from the materialiser) only when the turn
  *   holds an owner-typed message — as `bm_answers` does for Worker questions.
  *
+ * - **Another mission's work** `{ question, otherMission: { mission, repo? } }`
+ *   (ADR-053 decision 5; links run only inside a mission): the `m:` card
+ *   `otherMissionCardOf` builds — what the Main needs from that open mission
+ *   about one of its repos outside the caller's mission (`repo`, needed when
+ *   there are several), with three options paseo-bm carries out on the
+ *   owner's tap: send the ask to that mission's Main as the owner's request,
+ *   add the repo to this mission, not now. The same ask to the same mission
+ *   while its card is open is refused.
+ *
  * An answer on the card goes through `decisions.answer` → `applyMissionDecision`,
  * which journals it and tells the Main. Never throws.
  */
 import type { ToolCaller } from "./agent-bindings";
 import { OWNER_QUESTION_FACE, schemaIssues } from "../shared/bm-tools";
-import { MAX_ANSWER_REASON_CHARS, UNSETTLED_STATUSES, answerDecision, decisionKindOf, type Decision, type DecisionClass, type DecisionOption } from "../shared/decisions";
+import { MAX_ANSWER_REASON_CHARS, MAX_DECISION_TEXT_CHARS, UNSETTLED_STATUSES, answerDecision, decisionKindOf, type Decision, type DecisionClass, type DecisionOption } from "../shared/decisions";
 import type { ServerToolAnswer, ServerTools } from "./decision-tools";
 import { createMissionDecisionStore, isMainQuestion, missionOfDecisionId } from "./mission-decisions";
 import { createMissionStore, journalQuietly, type Mission } from "./mission-store";
-import { MISSION_NOT_BOUND_MESSAGE, NOT_A_MAIN_MESSAGE, applyMissionDecision, missionOfMain, withMainPrediction } from "./mission-tools";
+import { MISSION_NOT_BOUND_MESSAGE, NOT_A_MAIN_MESSAGE, applyMissionDecision, missionOfMain, otherMissionCardOf, otherMissionQuestionOf, withMainPrediction } from "./mission-tools";
 import { createMissionRoster } from "./mission-roster";
+import { repoKeyOf } from "./placements";
 import { createDecisionStore } from "./decision-store";
 import { sameQuestionText } from "./decision-materialiser";
 import { redactText } from "./collector";
@@ -46,6 +56,7 @@ interface OwnerQuestionInput {
   subject?: string;
   ownerOnly?: boolean;
   about?: { requestId?: string; decisionId?: string };
+  otherMission?: { mission: string; repo?: string };
   answered?: string;
   option?: string;
   words?: string;
@@ -128,6 +139,9 @@ export function createOwnerQuestionTools(deps: OwnerQuestionDeps): ServerTools {
       return answered({ proposed: input.answered });
     }
 
+    // ADR-053 decision 5: another mission's work goes through the owner.
+    if (input.otherMission !== undefined) return askOtherMission(home, mission, main.agentId!, input, now().toISOString(), deps.log);
+
     const reasons: string[] = [];
     if (input.question === undefined) reasons.push("question: required to ask");
     if (input.options === undefined) reasons.push("options: required to ask");
@@ -183,6 +197,67 @@ export function createOwnerQuestionTools(deps: OwnerQuestionDeps): ServerTools {
     return answered({ decisionId: decision.id });
   };
   return actingTools([OWNER_QUESTION_FACE], { bm_owner_question: run }, NOTHING);
+}
+
+/**
+ * `bm_owner_question` with `otherMission` (ADR-053 decision 5): the owner's
+ * card for another mission's work (`otherMissionCardOf`), or why not — no
+ * ask, fields paseo-bm builds itself, an unknown, closed or own mission, a
+ * repo of the caller's mission or of none of that mission's, several repos
+ * and none named, the same ask already on an open card. Never throws.
+ */
+function askOtherMission(home: string, mission: Mission, mainId: string, input: OwnerQuestionInput, at: string, log: (message: string) => void): ServerToolAnswer {
+  const reasons: string[] = [];
+  if (input.question === undefined) reasons.push("question: required with otherMission: the ask in full");
+  for (const field of ["options", "class", "ownerOnly", "about"] as const) {
+    if (input[field] !== undefined) reasons.push(`${field}: leave it out with otherMission; paseo-bm builds the card's options`);
+  }
+  if (reasons.length > 0) return fixThese("bm_owner_question", reasons);
+  const { mission: code, repo: named } = input.otherMission!;
+  const missions = createMissionStore(home);
+  const entry = missions.byCode(code);
+  const target = entry === null ? null : missions.get(entry.missionId);
+  if (target === null) return fixThese("bm_owner_question", [`otherMission.mission: unknown mission ${code} (bm_peers lists the missions)`]);
+  if (target.missionId === mission.missionId) return fixThese("bm_owner_question", [`otherMission.mission: ${code} is your own mission; give the work a Worker with bm_create_worker`]);
+  if (target.state !== "open") return fixThese("bm_owner_question", [`otherMission.mission: mission ${code} is closed`]);
+  const own = new Set(mission.charter.repos.map((repo) => repoKeyOf(home, repo)));
+  const outside = target.charter.repos.filter((repo) => !own.has(repoKeyOf(home, repo)));
+  let repo: string;
+  if (named !== undefined) {
+    const key = repoKeyOf(home, named);
+    if (own.has(key)) return fixThese("bm_owner_question", [`otherMission.repo: ${named} is a repo of your mission; give the work a Worker with bm_create_worker`]);
+    const found = target.charter.repos.find((candidate) => repoKeyOf(home, candidate) === key);
+    if (found === undefined) return fixThese("bm_owner_question", [`otherMission.repo: ${named} is not a repo of mission ${code} (${target.charter.repos.join(", ") || "none"})`]);
+    repo = found;
+  } else if (outside.length === 1) {
+    repo = outside[0]!;
+  } else if (outside.length === 0) {
+    return fixThese("bm_owner_question", [`otherMission: mission ${code} works in no repo outside your mission; give the work a Worker with bm_create_worker`]);
+  } else {
+    return fixThese("bm_owner_question", [`otherMission.repo: mission ${code} works in ${outside.join(", ")}; name the one the ask is about`]);
+  }
+  const text = redactText(input.question!).trim();
+  // The card shows the ask whole, never cut: the owner approves exactly what `send` delivers.
+  const room = MAX_DECISION_TEXT_CHARS - otherMissionQuestionOf(mission, target, repo, "").length;
+  const shown = otherMissionQuestionOf(mission, target, repo, text).length;
+  if (shown > MAX_DECISION_TEXT_CHARS) {
+    return fixThese("bm_owner_question", [`question: the owner's card shows your ask whole in at most ${MAX_DECISION_TEXT_CHARS} characters with its header and quote marks; this one needs ${shown}. Shorten the ask by ${shown - MAX_DECISION_TEXT_CHARS} characters (about ${room} fit)`]);
+  }
+  const store = createMissionDecisionStore(home);
+  // One card per ask: the same ask to the same mission while its card is open.
+  const same = store
+    .list(mission.missionId, UNSETTLED_STATUSES)
+    .find((decision) => decision.options.some((option) => option.action?.kind === "mission-ask" && option.action.to === target.missionId && sameQuestionText(option.action.text, text)));
+  if (same !== undefined) return refused(`Refused: your card ${same.id} already asks the owner this. ${NOTHING}`);
+  const decision = otherMissionCardOf(mission, target, repo, text, { id: store.nextId(mission.missionId), mainId, at, subject: input.subject ?? null });
+  try {
+    store.open(decision);
+  } catch (error) {
+    return refused(`The question could not be stored: ${errorText(error)}. ${NOTHING}`);
+  }
+  const first = text.split("\n")[0]!.replace(/\s+/g, " ");
+  journalQuietly(missions, mission.missionId, { kind: "decision", by: "main", text: `The Main asked the owner (${decision.id}) for mission ${target.code}'s work: ${first.length <= 200 ? first : `${first.slice(0, 199)}…`}`, ref: decision.id }, log);
+  return answered({ decisionId: decision.id, mission: target.code, repo });
 }
 
 /**

@@ -419,6 +419,34 @@ describe("channel decision-rpc", () => {
     expect(sim.log).toEqual([]);
   });
 
+  it("answers a mission's m: card and the run's worktree questions, not another run's (missions design §4.1)", async () => {
+    const transport = new FakeTransport();
+    // A mission's card is stored under the mission id; its Worker's question under the worktree's workspace.
+    const card = {
+      ...stored({ id: "q:req-7:Q1" }),
+      id: "m:mis-0123456789:1",
+      workspaceId: "mis-0123456789",
+      requestId: null,
+      askedBy: { role: "plugin", agentId: "main-1" },
+      round: null,
+      question: "Approve the plan's steps?",
+      options: [
+        { key: "a", label: "Approve the steps", recommended: true, effects: ["none"] },
+        { key: "b", label: "Keep as is", recommended: false, effects: ["none"] },
+      ],
+    } as Decision;
+    transport.stored = [card, stored({ id: "q:req-7:Q2", workspaceId: "ws-placement" }), stored({ id: "q:req-9:Q1", workspaceId: "ws-other", requestId: "req-9" })];
+    expect(answerableDecisions({ decisions: transport.stored }).map((decision) => decision.id)).toEqual(["m:mis-0123456789:1", "q:req-7:Q2", "q:req-9:Q1"]);
+    const sim = new SimulatedOwner({ owner: owner(), channel: "decision-rpc", transport });
+    await sim.step({ workspaceIds: ["ws-repo", "ws-placement", "mis-0123456789"], workspaceId: "ws-repo" });
+    expect(transport.calls).toEqual([
+      { method: "decisions.list", input: { scope: "inbox" } },
+      { method: "decisions.answer", input: { id: "m:mis-0123456789:1", optionKey: "a", via: "inbox" } },
+      { method: "decisions.answer", input: { id: "q:req-7:Q2", optionKey: "a", via: "inbox" } },
+    ]);
+    for (const call of transport.calls.slice(1)) expect(decisionsAnswerRpc.input.parse(call.input)).toEqual(call.input);
+  });
+
   it("answers a decision once even when it is listed as open again", async () => {
     const transport = new FakeTransport();
     const sim = new SimulatedOwner({ owner: owner(), channel: "decision-rpc", transport });

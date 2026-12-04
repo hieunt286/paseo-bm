@@ -4,16 +4,19 @@
  * answered everywhere on the next read. Split from `chat-cards.ts` (code
  * review 2026-09-30 §4).
  *
- * Change-014 (ADR-025): at Co-pilot and up the proposal is the primary
- * option, with its reason under the options: the request's Main's
- * (`prediction.main`, missions design §8), marked "Main suggests", else an
- * older record's Orchestrator's (`prediction.orchestrator`, `bm_predict`
- * retired), marked "Orchestrator suggests"; the asker's recommended option
- * keeps its "Recommended" mark. The
- * card's meta line names its kind and class ("DECISION · SCOPE", "HELD ACTION
- * · RELEASE"), as the approved mockup draws it. A Worker's question or
- * an Orchestrator's decision can be asked back (`decisions.ask`) and shows its
- * conversation (`decisions.thread`); the decision stays open meanwhile.
+ * Change-014: the request's Main's proposal (`prediction.main`, missions
+ * design §8) is the primary option, marked "Main suggests", with its reason
+ * under the options; the asker's recommended option keeps its "Recommended"
+ * mark. The card's meta line names its kind and class ("DECISION · SCOPE"),
+ * as the approved mockup draws it. A Worker's question can be asked back
+ * (`decisions.ask`) and shows its conversation (`decisions.thread`); the
+ * decision stays open meanwhile.
+ *
+ * A stored card of a retired mechanism (ADR-053 decisions 1, 3 and 4) — the
+ * Orchestrator's decision (`o:`) or an override (`r:`) of one, an action the
+ * boundary held (`h:`), a mission split, merge or arbitration, a precedent or
+ * autonomy change — is drawn read-only: one still open reads withdrawn, with
+ * no option, no own words and no Ask back (`isRetiredDecision`).
  *
  * Pure: no React, no React Native, no `server/` import.
  */
@@ -83,11 +86,39 @@ export function decisionPollMs(lookup: DecisionLookup, cardAt: Date, now: Date):
  */
 export const OVERRIDE_CARD_LINE = "You are overriding an answer made for you. Your answer goes to the same agent and replaces it.";
 
+/** The line of a retired mechanism's card (ADR-053): nothing acts on it any more. */
+export const RETIRED_CARD_LINE = "Retired: paseo-bm no longer acts on this card.";
+
+/** The id prefixes of retired decision kinds: the Orchestrator's (`o:`) and the action boundary's held requests (`h:`). */
+const RETIRED_ID_PREFIXES: readonly string[] = ["o:", "h:"];
+
+/** The prepared actions of retired mechanisms: mission splits, merges and arbitrations, precedents and autonomy cells. */
+const RETIRED_ACTION_KINDS: ReadonlySet<string> = new Set(["mission-split", "mission-merge", "arbitration", "precedent.save", "autonomy.set"]);
+
 /**
- * The line an open held request's card carries (autonomy design §D.2): what
- * waits, and that Paseo's own prompt answers it too.
+ * True for a stored decision of a retired mechanism (ADR-053 decisions 1, 3
+ * and 4): its card is read-only, and one still open reads withdrawn. An
+ * override whose answer would go to the Orchestrator (`deliveryKindOf`) is one.
  */
-export const HELD_CARD_LINE = "The agent waits for this. Allow runs it once; Deny stops it. Paseo's own prompt in the agent's chat answers it too.";
+export function isRetiredDecision(decision: Pick<Decision, "id" | "options" | "supersedes">): boolean {
+  if (RETIRED_ID_PREFIXES.some((prefix) => decision.id.startsWith(prefix))) return true;
+  if (deliveryKindOf(decision) === "orchestrator") return true;
+  return decision.options.some((option) => {
+    const kind: string | undefined = option.action?.kind;
+    return kind !== undefined && RETIRED_ACTION_KINDS.has(kind);
+  });
+}
+
+/** True for a stored action the retired boundary held (`h:`, ADR-053 decision 4). */
+function isHeldId(id: string): boolean {
+  return id.startsWith("h:");
+}
+
+/** True for a decision whose asker can be asked back: an open Worker's question (`q:`). */
+export function canAskBack(decisionId: string): boolean {
+  const kind: string | null = askableKindOf(decisionId);
+  return kind === "question";
+}
 
 /** The option key a words answer confirms under, in `DecisionUi.confirming`. */
 export const OWN_WORDS = "*own-words*";
@@ -111,11 +142,7 @@ export interface DecisionButton {
   label: string;
   /** What the row says at its right: `RECOMMENDED_MARK`, the proposer's `SUGGESTS_MARKS` entry, both, or null. */
   mark: string | null;
-  /**
-   * The one primary action: the option proposed, when the Main or (an older
-   * record) the Orchestrator proposed one (Co-pilot and up, ADR-025), else the
-   * recommended option; the others are secondary.
-   */
+  /** The one primary action: the option the Main proposed, else the recommended option; the others are secondary. */
   primary: boolean;
   /** Tapping it first asks for the confirmation (release, data, security, cost — X-4). */
   confirm: boolean;
@@ -132,12 +159,10 @@ export interface DecisionCardView {
   confirmChat: boolean;
   /** The in-place confirmation, Cancel first; null when none is asked. */
   confirm: ConfirmDialog | null;
-  /** The proposer's reason for the option it suggests ("Main: …", "Orchestrator: …"), one muted line under the options; null when none was proposed or the options are hidden. */
+  /** The Main's reason for the option it suggests ("Main: …"), one muted line under the options; null when none was proposed or the options are hidden. */
   proposal: string | null;
   /** Ask back and the conversation (change-014 outcome 3); null on a decision whose asker cannot be asked. */
   askBack: AskBackView | null;
-  /** A held action (`h:`): Deny and Allow once as two buttons, not option rows. */
-  held: boolean;
   details: string[];
 }
 
@@ -150,7 +175,7 @@ export interface ConversationEntry {
 
 /** Ask back on a decision card: the conversation, the button, the box and the line under them. */
 export interface AskBackView {
-  /** "Ask back" offered: an unsettled `q:`/`o:` decision, no box, confirmation or own-words box open. */
+  /** "Ask back" offered: an unsettled `q:` decision, no box, confirmation or own-words box open. */
   offered: boolean;
   /** What a screen reader hears for the Ask back button. */
   accessibilityLabel: string;
@@ -176,7 +201,8 @@ export const ASK_UI_IDLE: AskUi = { text: null, busy: false, error: null, delive
 /** What a failed delivery of the owner's question says (the question is kept in the thread). */
 export const ASK_NOT_DELIVERED = "Not delivered: the asker could not be reached; your question is kept.";
 
-const VIA_WHERE: Readonly<Record<AnswerVia, string>> = {
+/** Where an answer was given; the retired surfaces (the Orchestrator's chat, Autopilot) are still read in stored answers. */
+const VIA_WHERE: Readonly<Record<string, string>> = {
   inbox: " in the Inbox",
   "chat-card": "",
   "chat-manager": " in the Manager's chat",
@@ -187,21 +213,28 @@ const VIA_WHERE: Readonly<Record<AnswerVia, string>> = {
   main: " by the mission's Main",
 };
 
-const CHAT_WORDS: Readonly<Record<ChatVia, string>> = {
+function viaWhere(via: AnswerVia): string {
+  return VIA_WHERE[via] ?? "";
+}
+
+const CHAT_WORDS: Readonly<Record<string, string>> = {
   "chat-manager": "the Manager's chat",
   "chat-worker": "the Worker's chat",
   "chat-orchestrator": "the Orchestrator's chat",
 };
 
+function chatWords(via: ChatVia): string {
+  return CHAT_WORDS[via] ?? "a chat";
+}
+
 /**
- * Who answered a decision for the owner on their policy (§B.5, ADR-025): the
- * request's Main (missions design §8); the Orchestrator, the only predictor;
- * "your earlier policy" for an answer a build before ADR-025 stored with the
- * recommended option as its predictor; "your policy" for a held request the
- * action boundary allowed (no predictor).
+ * Who answered a decision for the owner (missions design §8): the request's
+ * Main. A stored answer of a retired answerer (ADR-053 decision 3) still
+ * reads as it was: the Orchestrator, "your earlier policy" for one stored
+ * with the recommended option as its predictor, "your policy" otherwise.
  */
 function policyAnswererOf(decision: Decision): string {
-  const predictor = policyPredictorOf(decision);
+  const predictor: string | null = policyPredictorOf(decision);
   if (predictor === "main") return "the Main";
   return predictor === "orchestrator" ? "the Orchestrator" : predictor === "recommended" ? "your earlier policy" : "your policy";
 }
@@ -222,7 +255,7 @@ function agentNamed(id: string | null, agents: readonly ChatPeer[], fallback: Ch
 
 /** The kind label of a decision card's meta line: `DECISION · SCOPE`, `HELD ACTION · RELEASE`. */
 export function decisionKindLabel(decision: Decision): string {
-  const kind = decisionKindOf(decision.id) === "held" ? "HELD ACTION" : "DECISION";
+  const kind = isHeldId(decision.id) ? "HELD ACTION" : "DECISION";
   return `${kind} · ${decisionClassOf(decision).toUpperCase()}`;
 }
 
@@ -239,7 +272,9 @@ export function heldTitleOf(question: string): { title: string; why: string } | 
 }
 
 function askerOf(role: DecisionSeed["asker"], agentId: string | null, agents: readonly ChatPeer[], decisionId: string | null = null): CardFrameView["actor"] {
-  if (role === "orchestrator") return { mark: "orchestrator", name: "Orchestrator" };
+  // A stored decision of the retired Orchestrator (ADR-053 decision 1) still names it, with no role mark.
+  const asker: string = role;
+  if (asker === "orchestrator") return { mark: null, name: "Orchestrator" };
   // A mission's card (`m:`) is stored by the plugin for the mission's Main, which asked (missions design §4.1).
   if (role === "plugin" && decisionId?.startsWith("m:") === true) return { mark: "request", name: "Main" };
   if (role === "plugin") return { mark: null, name: "paseo-bm plugin" };
@@ -261,8 +296,8 @@ function answerLines(decision: Decision, agents: readonly ChatPeer[]): string[] 
   if (answer !== null) {
     const option = answer.optionKey === null ? undefined : decision.options.find((entry) => entry.key === answer.optionKey);
     if (option !== undefined) lines.push(`✓ ${option.label}`);
-    else if (answer.words !== null) lines.push(`${answer.by === "precedent" ? "Your precedent" : "Your words"}: ${shorten(answer.words, 160)}`);
-    else lines.push(`Answered${VIA_WHERE[answer.via]} (confirmed by you).`);
+    else if (answer.words !== null) lines.push(`${answeredBy(answer) === "precedent" ? "Your precedent" : "Your words"}: ${shorten(answer.words, 160)}`);
+    else lines.push(`Answered${viaWhere(answer.via)} (confirmed by you).`);
   }
   const delivery = decision.delivery;
   if (delivery !== null) {
@@ -281,12 +316,17 @@ function answerLines(decision: Decision, agents: readonly ChatPeer[]): string[] 
   return lines;
 }
 
+/** Who answered, widened: a stored answer may name a retired answerer (the Orchestrator, a precedent). */
+function answeredBy(answer: NonNullable<Decision["answer"]>): string {
+  return answer.by;
+}
+
 function settledLine(decision: Decision): string | null {
   switch (decision.status) {
     case "superseded":
       return "Replaced by a newer question.";
     case "withdrawn":
-      if (decisionKindOf(decision.id) === "held") return "The request was answered elsewhere, or its agent moved on.";
+      if (isHeldId(decision.id)) return "The request was answered elsewhere, or its agent moved on.";
       return decision.id.startsWith("f:") ? "The incident was handled another way." : "The asker no longer needs an answer.";
     case "expired":
       // A Worker's question, and the owner's override of one, expires when its request finishes (autonomy design §A.3, §B.7).
@@ -321,15 +361,16 @@ function decisionDetails(card: ChatCard, seed: DecisionSeed, decision: Decision 
   const proposal = proposalOf(decision);
   if (proposal !== null) lines.push(`${SUGGESTS_MARKS[proposal.by]}: ${proposal.optionKey} at ${proposal.at}`);
   if (decision.answer !== null) {
-    if (decision.answer.by === "orchestrator") lines.push("Answered by: the Orchestrator");
-    if (decision.answer.by === "precedent") lines.push(`Answered by: your precedent ${decision.answer.precedentId ?? ""}`.trimEnd());
-    if (decision.answer.by === "policy" || decision.answer.by === "main") {
-      const predictor = policyPredictorOf(decision);
+    const by = answeredBy(decision.answer);
+    if (by === "orchestrator") lines.push("Answered by: the Orchestrator");
+    if (by === "precedent") lines.push(`Answered by: your precedent ${decision.answer.precedentId ?? ""}`.trimEnd());
+    if (by === "policy" || by === "main") {
+      const predictor: string | null = policyPredictorOf(decision);
       const cls = decision.answer.class ?? decisionClassOf(decision);
       lines.push(`Answered by: ${policyAnswererOf(decision)} (${predictor === "recommended" ? `recommended option, ${cls}` : cls})`);
     }
     lines.push(`Answer via: ${decision.answer.via}`);
-    // The Orchestrator's reason (bm_decide, change-004): in Details, never on the card's face.
+    // The answerer's reason: in Details, never on the card's face.
     if (decision.answer.reason !== undefined) lines.push(`Reason: ${decision.answer.reason}`);
   }
   if (decision.grant !== null) {
@@ -386,7 +427,6 @@ export function decisionCardView(input: DecisionViewInput): DecisionCardView {
     confirm: null,
     proposal: null,
     askBack: null,
-    held: false,
     details: decisionDetails(card, seed, decision),
   };
 
@@ -402,46 +442,45 @@ export function decisionCardView(input: DecisionViewInput): DecisionCardView {
     return { ...view, frame: { ...frame, body: [body] } };
   }
 
-  const chip = STATUS_CHIPS[decision.status];
-  const held = decisionKindOf(decision.id) === "held";
-  const heldTitle = held ? heldTitleOf(decision.question) : null;
+  // ADR-053: a retired mechanism's card is read-only; one still open reads withdrawn.
+  const retired = isRetiredDecision(decision);
+  const status: Decision["status"] = retired && isAnswerable(decision) ? "withdrawn" : decision.status;
+  const chip = STATUS_CHIPS[status];
+  const heldTitle = isHeldId(decision.id) ? heldTitleOf(decision.question) : null;
   // A decision that waits on the owner: its kind in the kind colour, the bar beside it; a settled one muted, no bar of its own.
-  const waiting = isAnswerable(decision);
-  const kindTone = waiting ? (held ? ("danger" as const) : ("warning" as const)) : ("muted" as const);
+  const waiting = status === "open" || status === "needs-confirmation";
+  const kindTone = waiting ? ("warning" as const) : ("muted" as const);
   const labelled: CardFrameView = {
     ...frame,
     label: { text: decisionKindLabel(decision), tone: kindTone },
     ...(heldTitle === null ? {} : { title: heldTitle.title }),
-    // The mockup's lock: an action held at the boundary, not a question.
-    ...(held ? { icon: "Lock" } : {}),
     ...(waiting ? { bar: kindTone } : {}),
   };
-  switch (decision.status) {
+  const askBack = (confirming: boolean) => (retired ? null : askBackOf(decision, ui, confirming, input.thread ?? null, input.ask ?? ASK_UI_IDLE));
+  switch (status) {
     case "open": {
       const controls = answerControls(decision, ui);
       return {
         ...view,
         ...controls,
-        held,
-        askBack: askBackOf(decision, ui, controls.confirm !== null, input.thread ?? null, input.ask ?? ASK_UI_IDLE),
+        askBack: askBack(controls.confirm !== null),
         frame: {
           ...labelled,
           // The kind label says it waits on the owner; the effects are in each option's label aloud and in Details.
           chip: null,
-          body: decisionKindOf(decision.id) === "override" ? [OVERRIDE_CARD_LINE] : held ? [...(heldTitle === null ? [] : [heldTitle.why]), HELD_CARD_LINE] : [],
+          body: decisionKindOf(decision.id) === "override" ? [OVERRIDE_CARD_LINE] : [],
         },
       };
     }
     case "needs-confirmation": {
       // Still answerable: the options stay, and closing it as answered in the chat is one more choice beside them.
-      const where = decision.needsConfirmation === null ? "a chat" : CHAT_WORDS[decision.needsConfirmation.via];
+      const where = decision.needsConfirmation === null ? "a chat" : chatWords(decision.needsConfirmation.via);
       const at = decision.needsConfirmation === null ? "" : ` at ${localTimeText(new Date(decision.needsConfirmation.at), now)}`;
       const controls = answerControls(decision, ui);
       return {
         ...view,
         ...controls,
-        held,
-        askBack: askBackOf(decision, ui, controls.confirm !== null, input.thread ?? null, input.ask ?? ASK_UI_IDLE),
+        askBack: askBack(controls.confirm !== null),
         frame: {
           ...labelled,
           chip,
@@ -452,18 +491,19 @@ export function decisionCardView(input: DecisionViewInput): DecisionCardView {
     }
     case "answered": {
       const answer = decision.answer!;
-      // Settled either way, so no answer buttons: the Orchestrator's answer (bm_decide) is as final as the owner's.
+      // Settled either way, so no answer buttons. A stored answer of a retired answerer reads as it was.
+      const answerer = answeredBy(answer);
       const by =
-        answer.by === "orchestrator"
+        answerer === "orchestrator"
           ? "answered by the Orchestrator"
-          : answer.by === "precedent"
+          : answerer === "precedent"
             ? "answered by your precedent"
-            : answer.by === "policy" || answer.by === "main"
+            : answerer === "policy" || answerer === "main"
               ? `decided for you by ${policyAnswererOf(decision)}`
-              : `answered by you${VIA_WHERE[answer.via]}`;
+              : `answered by you${viaWhere(answer.via)}`;
       return {
         ...view,
-        askBack: askBackOf(decision, ui, false, input.thread ?? null, input.ask ?? ASK_UI_IDLE),
+        askBack: askBack(false),
         frame: {
           ...labelled,
           chip,
@@ -476,41 +516,32 @@ export function decisionCardView(input: DecisionViewInput): DecisionCardView {
     default:
       return {
         ...view,
-        askBack: askBackOf(decision, ui, false, input.thread ?? null, input.ask ?? ASK_UI_IDLE),
-        frame: { ...labelled, chip, body: [settledLine(decision) ?? ""].filter((line) => line !== "") },
+        askBack: askBack(false),
+        frame: { ...labelled, chip, body: [(retired ? RETIRED_CARD_LINE : settledLine(decision)) ?? ""].filter((line) => line !== "") },
       };
   }
 }
 
 /** The mark at the right of the asker's recommended option (drawn in capitals). */
 export const RECOMMENDED_MARK = "Recommended";
-/** Who proposed the option a card puts first: the request's Main, or the Orchestrator on an older record. */
-export type Proposer = "main" | "orchestrator";
+/** Who proposed the option a card puts first: the request's Main. */
+export type Proposer = "main";
 
-/** The proposer's name, as the card's lines say it. */
-const PROPOSER_WORDS: Readonly<Record<Proposer, string>> = { main: "Main", orchestrator: "Orchestrator" };
-
-/** The mark at the right of the option proposed (Co-pilot and up, ADR-025), by who proposed it. */
-export const SUGGESTS_MARKS: Readonly<Record<Proposer, string>> = {
-  main: `${PROPOSER_WORDS.main} suggests`,
-  orchestrator: `${PROPOSER_WORDS.orchestrator} suggests`,
-};
+/** The mark at the right of the option the Main proposed. */
+export const SUGGESTS_MARKS: Readonly<Record<Proposer, string>> = { main: "Main suggests" };
 
 /**
- * The proposal on a decision that can still be answered, when it names one
- * of the options; null otherwise: the request's Main's (`prediction.main`,
- * its recommendation in a `shadow` cell, missions design §8) when present,
- * else an older record's Orchestrator's (`prediction.orchestrator`, returned
- * only at a level of 1 or more; `bm_predict` retired on 2026-10-10).
+ * The request's Main's proposal (`prediction.main`, missions design §8) on a
+ * decision that can still be answered, when it names one of the options;
+ * null otherwise. A retired Orchestrator's prediction is never shown
+ * (ADR-053 decision 1).
  */
 export function proposalOf(decision: Decision): { by: Proposer; optionKey: string; reason: string; at: string } | null {
-  if (!isAnswerable(decision)) return null;
-  const main = decision.prediction?.main ?? null;
-  const by: Proposer = main === null ? "orchestrator" : "main";
-  const predicted = main ?? decision.prediction?.orchestrator ?? null;
+  if (!isAnswerable(decision) || isRetiredDecision(decision)) return null;
+  const predicted = decision.prediction?.main ?? null;
   if (predicted === null) return null;
   return decision.options.some((option) => option.key === predicted.optionKey)
-    ? { by, optionKey: predicted.optionKey, reason: predicted.reason, at: predicted.at }
+    ? { by: "main", optionKey: predicted.optionKey, reason: predicted.reason, at: predicted.at }
     : null;
 }
 
@@ -518,7 +549,6 @@ export function proposalOf(decision: Decision): { by: Proposer; optionKey: strin
 function answerControls(decision: Decision, ui: DecisionUi): Pick<DecisionCardView, "options" | "ownWords" | "confirm" | "proposal"> {
   const proposal = proposalOf(decision);
   const suggestsMark = proposal === null ? null : SUGGESTS_MARKS[proposal.by];
-  const held = decisionKindOf(decision.id) === "held";
   const options = decision.options.map(
     (option): DecisionButton => {
       const effects = realEffects(option.effects);
@@ -529,9 +559,8 @@ function answerControls(decision: Decision, ui: DecisionUi): Pick<DecisionCardVi
         key: option.key,
         label: option.label,
         mark: marks.length === 0 ? null : marks.join(" · "),
-        // The proposal (the Main's, or an older record's Orchestrator's) is the primary action; the asker's recommendation keeps its mark but is secondary when they differ.
-        // A held request recommends nothing: Allow once is its primary button, Deny beside it (§D.2).
-        primary: held ? option.key === "allow" : proposal === null ? option.recommended : suggested,
+        // The Main's proposal is the primary action; the asker's recommendation keeps its mark but is secondary when they differ.
+        primary: proposal === null ? option.recommended : suggested,
         confirm: needsOwnerConfirmation(effects),
         accessibilityLabel: `Answer: ${option.label}${why.length === 0 ? "" : ` (${why.join("; ")})`}${effects.length === 0 ? "" : `; allows ${effectWords(effects)}`}`,
       };
@@ -552,28 +581,22 @@ function answerControls(decision: Decision, ui: DecisionUi): Pick<DecisionCardVi
   const shown = confirm === null && ui.words === null;
   return {
     options: shown ? options : [],
-    // A held request is allowed or denied, never answered in words (§D.2).
-    ownWords: confirm === null && decisionKindOf(decision.id) !== "held",
+    ownWords: confirm === null,
     confirm,
-    proposal: shown && proposal !== null ? `${PROPOSER_WORDS[proposal.by]}: ${shorten(proposal.reason, 200)}` : null,
+    proposal: shown && proposal !== null ? `Main: ${shorten(proposal.reason, 200)}` : null,
   };
 }
 
-/** Who the asker of an askable decision is, in the card's words. */
-function askerWord(decision: Decision): "Worker" | "Orchestrator" {
-  return askableKindOf(decision.id) === "orchestrator" ? "Orchestrator" : "Worker";
-}
-
 /**
- * Ask back (change-014 outcome 3): the conversation of a `q:` or `o:`
- * decision, oldest first, and — while it can still be answered — the button,
- * the box, and the line under them. Null for a held request, a fallback
- * incident or an override (no asker to ask), and for a settled decision
+ * Ask back (change-014 outcome 3): the conversation of a Worker's question
+ * (`q:`), oldest first, and — while it can still be answered — the button,
+ * the box, and the line under them. Null for a fallback incident, an
+ * override or a mission card (no asker to ask), and for a settled decision
  * nobody asked about.
  */
 function askBackOf(decision: Decision, ui: DecisionUi, confirming: boolean, thread: DecisionThread | null, ask: AskUi): AskBackView | null {
-  if (askableKindOf(decision.id) === null) return null;
-  const asker = askerWord(decision);
+  if (!canAskBack(decision.id)) return null;
+  const asker = "Worker";
   const entries = thread?.entries ?? [];
   const conversation = entries.map((entry, index) => ({ key: `${index}:${entry.at}`, who: entry.by === "owner" ? "You" : asker, text: entry.text }));
   const accessibilityLabel = `Ask the ${asker} a question before you decide`;

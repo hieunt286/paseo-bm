@@ -162,7 +162,7 @@ export function ensureRolesLine(
       button: "Set up again",
     };
   }
-  // Names only the roles created: a machine updated from 0.4.x gets just the Orchestrator.
+  // Names only the roles created: a machine that already had some gets just the missing ones.
   const text = rolesCreatedSentence(result, "Agents");
   if (text === null) return null;
   return { tone: "success", text, dismissable: true, button: null };
@@ -331,7 +331,7 @@ export function cleanupWarning(status: SetupStatus): string {
       ? ", and turns Paseo's agent tools back off (paseo-bm turned them on)"
       : "";
   return (
-    `This removes every bm-* provider and agent profile from Paseo (the four roles and their fallbacks)${alsoSwitch}. ` +
+    `This removes every bm-* provider and agent profile from Paseo (the three roles and their fallbacks)${alsoSwitch}. ` +
     "Agents already running on these roles will fail on their next turn: archive them first. Skills, br and bv stay."
   );
 }

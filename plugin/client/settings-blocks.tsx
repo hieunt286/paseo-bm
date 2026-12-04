@@ -81,7 +81,6 @@ import {
   roleDraftOf,
   roleFormView,
   reviewerFamilyNote,
-  roleBoundaryNote,
   roleRows,
   rowOptionProviders,
   saveErrorText,
@@ -748,7 +747,6 @@ export function RolesSection({ compact = false, styles, theme }: { compact?: boo
                 </View>
                 {row.role === "reviewer" ? <ReviewerFamilyNoteView note={familyNote} styles={styles} theme={theme} /> : null}
                 {shown ? <RoleInstructionsView role={row.role} label={row.label} compact={compact} styles={styles} theme={theme} /> : null}
-                <ReviewerFamilyNoteView note={roleBoundaryNote(row.setting)} styles={styles} theme={theme} />
                 {notes?.role === row.role
                   ? notes.lines.map((line, index) => (
                       <ToneText key={`${index}:${line.text}`} tone={line.tone} styles={styles} theme={theme}>

@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createBindingStore } from "../plugin/server/agent-bindings";
 import { createNoticeQueue } from "../plugin/server/notice-queue";
 import { isPluginNotice } from "../plugin/server/notices";
-import { childFactLine, childFactLines, notifyChildFactChange, settingsNotice, type SettingsPaseo } from "../plugin/server/settings-notices";
+import { childFactLine, notifyChildFactChange, settingsNotice, type SettingsPaseo } from "../plugin/server/settings-notices";
 import { reviewCallsOf } from "../plugin/server/traces";
 import type { TraceRecord } from "../plugin/shared/contracts";
 import { fakePaseo } from "./helpers/fake-paseo";
@@ -127,17 +127,13 @@ describe("notifyChildFactChange", () => {
     expect(fake.list).not.toHaveBeenCalled();
   });
 
-  it("does nothing for an Orchestrator save, and never tells an Orchestrator agent about another role's line (orchestrator design §3.2)", async () => {
+  it("never tells an Orchestrator agent left from an earlier version about a role's line (ADR-053)", async () => {
     const orchestrators: Agent[] = [
       { id: "o-labelled", provider: "bm-orchestrator", labels: { "bm.role": "orchestrator" }, status: "idle" },
       { id: "o-plain", provider: "bm-orchestrator/claude-opus-5", status: "idle" },
     ];
     const enqueue = vi.fn(async () => "sent" as const);
     const fake = daemonWith([...MANAGERS, ...WORKERS, ...orchestrators]);
-    expect(await childFactLine("orchestrator", fake.paseo)).toBeNull();
-    expect(await notifyChildFactChange("orchestrator", "", "Orchestrator mode: `auto`", fake.paseo, { enqueue })).toBe(0);
-    expect(fake.list).not.toHaveBeenCalled();
-    expect(enqueue).not.toHaveBeenCalled();
     // A Worker or Reviewer line reaches its creators only.
     await notifyChildFactChange("worker", WORKER_LINE, NEW_WORKER_LINE, fake.paseo, { enqueue });
     await notifyChildFactChange("reviewer", "", REVIEWER_LINE, fake.paseo, { enqueue });
@@ -188,11 +184,11 @@ describe("notifyChildFactChange", () => {
 });
 
 /**
- * Live check 2026-10-01 F4: after the Worker moved from Claude to Codex, the
- * Manager of a project whose action boundary is on was told `full-access`.
- * Each creator is told the line of its own project (change-010 C5).
+ * ADR-053 decision 4: there is no action boundary, so every creator is told
+ * the same child line, whatever its project and whatever an older build's
+ * stored switch says (live check 2026-10-01 F4 had one line per side).
  */
-describe("the BM-SETTINGS line follows the creator's project boundary (live check 2026-10-01 F4)", () => {
+describe("one BM-SETTINGS line for every creator (ADR-053 decision 4)", () => {
   const CODEX_MODES = [
     { id: "auto", label: "Auto", colorTier: "moderate" },
     { id: "auto-review", label: "Auto review", colorTier: "moderate" },
@@ -204,49 +200,21 @@ describe("the BM-SETTINGS line follows the creator's project boundary (live chec
       config: { agentProfiles: [], providers: { "bm-worker": { extends: "codex" }, "bm-reviewer": { extends: "codex" } } },
     }).paseo;
   const workerLine = (mode: string) => `Worker mode: \`${mode}\` — pass it as \`settings.modeId\` when you create a Worker.`;
-  const reviewerLine = (mode: string) => `Reviewer mode: \`${mode}\` — pass it as \`settings.modeId\` when you create a Reviewer.`;
 
-  it("childFactLine is the boundary mode in a project whose boundary is on, today's mode elsewhere", async () => {
-    const paseo = codex();
-    expect(await childFactLine("worker", paseo, undefined, "on")).toBe(workerLine("auto"));
-    expect(await childFactLine("worker", paseo, undefined, "off")).toBe(workerLine("full-access"));
-    expect(await childFactLine("worker", paseo)).toBe(workerLine("full-access"));
-    expect(await childFactLines("reviewer", paseo)).toEqual({ on: reviewerLine("auto"), off: reviewerLine("auto") });
-    expect(await childFactLines("manager", paseo)).toBeNull();
-  });
-
-  it("the live case: the Manager of the on project is told auto, the Manager of the off project full-access", async () => {
+  it("the Worker moved from Claude to Codex: every Manager, in any project or none, is told full-access", async () => {
     const queue = createNoticeQueue({ log: () => {} });
     const fake = daemonWith([
       { id: "m-on", provider: "bm-manager", labels: { "bm.role": "manager" }, status: "idle", workspaceId: "wks-on" },
       { id: "m-off", provider: "bm-manager", labels: { "bm.role": "manager" }, status: "idle", workspaceId: "wks-off" },
       { id: "m-nowhere", provider: "bm-manager", labels: { "bm.role": "manager" }, status: "idle", workspaceId: null },
     ]);
-    // Before the save the Worker was Claude: `default` under the boundary, `bypassPermissions` elsewhere.
-    const before = { on: workerLine("default"), off: workerLine("bypassPermissions") };
-    const after = await childFactLines("worker", codex());
-    const boundaryOn = vi.fn((workspaceId: string) => workspaceId === "wks-on");
-    expect(await notifyChildFactChange("worker", before, after, fake.paseo, { enqueue: queue.enqueue, boundaryOn })).toBe(3);
+    const after = await childFactLine("worker", codex());
+    expect(after).toBe(workerLine("full-access"));
+    expect(await notifyChildFactChange("worker", workerLine("bypassPermissions"), after, fake.paseo, { enqueue: queue.enqueue })).toBe(3);
     expect(fake.sends).toEqual([
-      { id: "m-on", text: settingsNotice(workerLine("auto")) },
+      { id: "m-on", text: settingsNotice(workerLine("full-access")) },
       { id: "m-off", text: settingsNotice(workerLine("full-access")) },
       { id: "m-nowhere", text: settingsNotice(workerLine("full-access")) },
     ]);
-  });
-
-  it("tells only the side whose line changed, and reads no policy when both sides say the same", async () => {
-    const enqueue = vi.fn(async () => "sent" as const);
-    const fake = daemonWith([
-      { id: "m-on", provider: "bm-manager", labels: { "bm.role": "manager" }, status: "idle", workspaceId: "wks-on" },
-      { id: "m-off", provider: "bm-manager", labels: { "bm.role": "manager" }, status: "idle", workspaceId: "wks-off" },
-    ]);
-    const boundaryOn = vi.fn((workspaceId: string) => workspaceId === "wks-on");
-    const before = { on: workerLine("auto"), off: workerLine("bypassPermissions") };
-    expect(await notifyChildFactChange("worker", before, { on: workerLine("auto"), off: workerLine("full-access") }, fake.paseo, { enqueue, boundaryOn })).toBe(1);
-    expect(enqueue.mock.calls.map((call) => (call as unknown[])[0])).toEqual(["m-off"]);
-    const same = vi.fn(() => true);
-    await notifyChildFactChange("worker", { on: WORKER_LINE, off: WORKER_LINE }, { on: NEW_WORKER_LINE, off: NEW_WORKER_LINE }, fake.paseo, { enqueue, boundaryOn: same });
-    expect(same).not.toHaveBeenCalled();
-    expect(await notifyChildFactChange("worker", before, before, fake.paseo, { enqueue, boundaryOn })).toBe(0);
   });
 });

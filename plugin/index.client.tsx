@@ -9,7 +9,7 @@ import { NEW_REQUEST_MARKER } from "./shared/new-request";
 import { ManagerLauncherSurface } from "./client/launcher";
 import { AGENT_TREE_ICON, AGENT_TREE_PANEL_ID } from "./client/agent-tree";
 import { AgentTreePanel } from "./client/tree";
-import { BEADS_TAB_PANEL_ID, launcherNotices, openNewMissionFromCommandCenter, selectProjectFromCommandCenter, selectSectionFromCommandCenter } from "./client/surface-view";
+import { BEADS_TAB_PANEL_ID, launcherNotices, openNewMissionFromCommandCenter, selectMissionFromCommandCenter, selectSectionFromCommandCenter } from "./client/surface-view";
 import { DashboardSettingsScreen, SETTINGS_ICON, SETTINGS_SCREEN_ID } from "./client/settings";
 import { CHAT_CARD_KIND, CHAT_CARD_VERSION, chatCardSchema, toChatCards } from "./client/chat-card-parse";
 import { ChatCardView } from "./client/chat-card";
@@ -125,18 +125,20 @@ async function runWorkerStopAll(context: WorkspaceCommand): Promise<void> {
 /**
  * Client entry of the paseo-bm plugin (Technical Design §8).
  *
- * It registers the "Beads Manager" surface — Inbox · Work · Insights ·
- * Settings (autonomy design §A.12) — with its sidebar item and three Command
- * Center items: "Open Beads Manager" opens the workspace's Manager through
- * `manager.ensure` (WP-113), "Open Beads project" opens the workspace's project
- * page in Work, and "Open Beads Inbox" opens the Inbox; plus a plugin settings
- * screen for the trace-store warning threshold. It also registers the
- * read-only "Beads agents" workspace panel (agent tree + role configuration).
+ * It registers the "Beads Manager" surface — Inbox · Missions · Settings,
+ * Tools & skills being a section of Settings (ADR-053 decision 8) — with its
+ * sidebar item and four
+ * Command Center items: "Open Beads Manager" opens the workspace's Manager
+ * through `manager.ensure` (WP-113), "Open Beads mission" opens the page of
+ * the mission that owns the workspace, "Open Beads Inbox" opens the Inbox and
+ * "New mission" the New mission form; plus a plugin settings screen for the
+ * trace-store warning threshold. It also registers the read-only "Beads
+ * agents" workspace panel (agent tree + role configuration).
  *
  * It also turns paseo-bm's messages into chat cards (cards v2, autonomy design
  * §A.12), registers the two slash commands of delta 20260917e §4.4, and adds
  * the "Beads" tab that Paseo lists in the "+" menu of every workspace (delta
- * 20260918e §4.1): the workspace's project page.
+ * 20260918e §4.1): the beads and requests of the workspace's mission.
  *
  * This entry must never import from `server/`: that is a compile error.
  *
@@ -159,14 +161,14 @@ export default function contribute(client: PluginClientContext): () => void {
       context: "workspace",
       onSelect: (context) => selectFromCommandCenter(context),
     }),
-    // Autonomy design §A.12, change-014 outcome 5: this workspace's project page in Projects, on its Overview.
+    // ADR-053 decision 8: the page of the mission that owns this workspace (its requests and beads), else the Missions list.
     client.addCommandCenterItem({
-      id: "open-beads-project",
-      title: "Open Beads project",
-      icon: "LayoutDashboard",
-      keywords: ["beads", "projects", "project", "overview", "requests", "paseo-bm"],
+      id: "open-beads-mission",
+      title: "Open Beads mission",
+      icon: "Target",
+      keywords: ["beads", "mission", "requests", "paseo-bm"],
       context: "workspace",
-      onSelect: (context) => selectProjectFromCommandCenter(context, LAUNCHER_SURFACE_ID),
+      onSelect: (context) => selectMissionFromCommandCenter(context, LAUNCHER_SURFACE_ID),
     }),
     // Autonomy design §A.12: the surface opens on a section through a slot,
     // since a surface takes no parameter. From anywhere: the Inbox is global.
@@ -208,8 +210,9 @@ export default function contribute(client: PluginClientContext): () => void {
       Component: DashboardSettingsScreen,
     }),
     // paseo-bm's messages as cards v2 (autonomy design §A.12): decisions live
-    // from the store, reports, verdicts, briefs, delivered commands, and
-    // notices as compact lines. Only paseo-bm's own messages are changed.
+    // from the store, reports, verdicts, briefs, and notices as compact
+    // lines. Only paseo-bm's own messages are changed; the retired
+    // Orchestrator's blocks stay plain text (ADR-053 decision 1).
     client.addTimelineTransformer({
       id: "bm-chat-received",
       query: { itemType: "user_message" },

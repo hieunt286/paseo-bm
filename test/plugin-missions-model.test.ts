@@ -1,25 +1,23 @@
 import { describe, expect, it, vi } from "vitest";
-import type { MemoryListOutput, MissionGetOutput, MissionSignal, MissionSummary } from "../plugin/shared/contracts";
-import { MISSION_LEVELS, MISSION_LEVEL_CLASSES, levelNeedsConfirmation } from "../plugin/shared/autonomy";
-import { GOVERNOR_FIGURES } from "../plugin/server/governor-figures";
+import type { BeadRow, BeadStats, MemoryListOutput, MissionGetOutput, MissionSummary } from "../plugin/shared/contracts";
+import { ANSWER_SWITCHES } from "../plugin/shared/autonomy";
 import {
+  ANSWER_SWITCH_LABELS,
+  ANSWER_SWITCH_SENTENCES,
+  ANSWER_SWITCH_SHORT,
   EMPTY_MISSION_DRAFT,
-  FIGURE_WORDS,
+  READY_SHOWN,
+  REQUESTS_SHOWN,
   MAIN_STATE_CHIPS,
-  MISSION_CLASS_SHORT,
-  MISSION_CLASS_WORDS,
-  MISSION_LEVEL_SENTENCES,
   addableReposOf,
-  classWordsOf,
+  answersConfirmDialog,
+  answersNeedConfirmation,
+  beadsSourcesOf,
   closeMissionDialog,
   codeAsTyped,
   createInputOf,
-  figureSentenceOf,
-  governorLinesOf,
+  draftAnswersOf,
   laneRowOf,
-  levelConfirmDialog,
-  levelLineOf,
-  levelSentenceOf,
   memorySourceOf,
   memoryViewOf,
   missionCardOf,
@@ -28,13 +26,17 @@ import {
   missionPageOf,
   mrNumberOf,
   renameInputOf,
+  repoBeadsOf,
   repositoriesOf,
+  requestRowsOf,
+  requestTimeOf,
   revokeIntegrationDialog,
   revokeLocalMergeDialog,
   toggleRepo,
   waitingRowOf,
   type MissionDraft,
 } from "../plugin/client/missions-model";
+import { localTimeText } from "../plugin/client/format";
 import { allNodes, pressables, renderTree, textOf, texts, type RNode } from "./helpers/element-tree";
 
 /**
@@ -48,17 +50,17 @@ import { allNodes, pressables, renderTree, textOf, texts, type RNode } from "./h
 
 // The root tsconfig has no `jsx`, so the .tsx modules load through non-literal specifiers.
 const missionsPath = "../plugin/client/missions.tsx";
-const workPath = "../plugin/client/work.tsx";
 type Component = (props: Record<string, unknown>) => unknown;
-const { MissionCard, MissionList, MissionPageBody, NewMissionForm, MemoryTable, PAGE_UI_IDLE } = (await import(missionsPath)) as {
+const { MissionCard, MissionList, MissionPageBody, NewMissionForm, MemoryTable, RequestsCard, BeadsCard, PAGE_UI_IDLE } = (await import(missionsPath)) as {
   MissionCard: Component;
   MissionList: Component;
   MissionPageBody: Component;
   NewMissionForm: Component;
   MemoryTable: Component;
+  RequestsCard: Component;
+  BeadsCard: Component;
   PAGE_UI_IDLE: Record<string, unknown>;
 };
-const { ProjectHeader } = (await import(workPath)) as { ProjectHeader: Component };
 
 const styles = new Proxy({}, { get: (_target, key) => ({ name: String(key) }) });
 const theme = { colors: new Proxy({}, { get: (_target, key) => `#${String(key)}` }) };
@@ -68,19 +70,9 @@ const flat = (style: unknown) => [style].flat(Infinity).reduce<Record<string, un
 // Local times, so the "HH:MM" of the journal and the contracts read the same in every time zone.
 const NOW = new Date(2026, 9, 10, 9, 45);
 const at = (hours: number, minutes: number) => new Date(2026, 9, 10, hours, minutes).toISOString();
-const minutesFromNow = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000).toISOString();
 
 const UI = { workspaceId: "ws-ui", name: "xspace-ai-assistant" };
 const BE = { workspaceId: "ws-be", name: "ai-assistant" };
-
-const MESS: MissionSignal = {
-  family: "mess",
-  step: 2,
-  crossed: [{ id: "writersOnOneFile", value: 4, threshold: 2, op: ">=", crossed: true, detail: "ws-ui: docs/01-prd.md" }],
-  lastAction: { kind: "nudge", at: minutesFromNow(-12) },
-  replanDueAt: minutesFromNow(18),
-};
-const quiet = (family: MissionSignal["family"]): MissionSignal => ({ family, step: 0, crossed: [], lastAction: null, replanDueAt: null });
 
 const AIX: MissionSummary = {
   missionId: "mis-0123456789",
@@ -92,12 +84,12 @@ const AIX: MissionSummary = {
   main: { agentId: "main-aix-0001", state: "idle" },
   level: 2,
   delegated: ["proceed", "staffing"],
+  answers: "technical",
   repos: [UI, BE],
   liveWorkers: 3,
   requests: 7,
   criteria: { met: 5, total: 11 },
   questions: 2,
-  signals: [MESS],
 };
 const ORA: MissionSummary = {
   ...AIX,
@@ -110,7 +102,6 @@ const ORA: MissionSummary = {
   requests: 1,
   criteria: { met: 2, total: 3 },
   questions: 0,
-  signals: [],
 };
 const PRD1: MissionSummary = {
   ...AIX,
@@ -123,7 +114,6 @@ const PRD1: MissionSummary = {
   repos: [UI],
   liveWorkers: 0,
   questions: 0,
-  signals: [],
 };
 
 const criterion = (id: string, text: string, status: "open" | "met" | "dropped" = "open") => ({ id, text, status, at: status === "open" ? null : at(8, 0) });
@@ -142,7 +132,6 @@ const PAGE: MissionGetOutput = {
     ],
     budget: { requests: null, workers: 4, reviewCalls: null, days: null },
   },
-  governor: [MESS, quiet("overengineering"), quiet("drift"), quiet("stuck"), quiet("budget")],
   rows: [
     { repo: UI, requestId: "req-20261009T042844Z", topic: "N10–N25 platform UI", workerId: "0545c7a1234", phase: "working", ownerQuestions: [], links: [{ repo: BE, messages: 3 }] },
     { repo: UI, requestId: "req-20261009T061148Z", topic: "13 English keys", workerId: "0989dc4abcd", phase: "finished", ownerQuestions: [], links: [] },
@@ -182,31 +171,16 @@ const pressByLabel = (nodes: Array<RNode | string>, label: string) => {
 };
 
 describe("the words of the Missions screen (missions design §10.3)", () => {
-  it("names each mission class in full and in the list card's short words", () => {
-    expect(MISSION_CLASS_WORDS).toEqual({
-      proceed: "going on to the next step",
-      staffing: "creating Workers",
-      "scope-repo": "adding a repository",
-      "answer-technical": "Workers' technical questions your repos keep for you",
-      "answer-effects": "Workers' questions with effects your repos keep for you",
-      split: "splitting the mission",
+  it("names the switch's three positions (ADR-053 decision 3): the cells, one sentence each, the list card's short words", () => {
+    expect(ANSWER_SWITCH_LABELS).toEqual({ owner: "You", technical: "Main: technical", effects: "Main: technical + effects" });
+    expect(ANSWER_SWITCH_SENTENCES).toEqual({
+      owner: "You answer every Worker question.",
+      technical: "The Main answers scope inside the goal, preference and reversible-technical questions, with a choice that has no effect; you answer the rest.",
+      effects: "The Main also answers security, data, release, cost, dependency and environment questions, only with a choice that has no effect. Choices with effects stay yours.",
     });
-    expect(MISSION_CLASS_SHORT).toEqual({ proceed: "proceed", staffing: "staffing", "scope-repo": "scope", "answer-technical": "answers", "answer-effects": "effects", split: "split" });
-    // Both answer classes on one side read as one phrase (the artboard's "Yours:").
-    expect(classWordsOf(["scope-repo", "answer-technical", "answer-effects", "split"])).toBe("adding a repository · Workers' questions your repos keep for you · splitting the mission");
-    expect(classWordsOf(["answer-technical"])).toBe("Workers' technical questions your repos keep for you");
-  });
-
-  it("has one sentence per level, the form's with its number", () => {
-    expect(MISSION_LEVEL_SENTENCES[0]).toBe("The Main asks you before each step.");
-    expect(MISSION_LEVEL_SENTENCES[1]).toBe("The Main goes on to next steps by itself.");
-    expect(MISSION_LEVEL_SENTENCES[2]).toBe("The Main goes on to next steps and creates Workers by itself.");
-    expect(MISSION_LEVEL_SENTENCES[3]).toMatch(/decides Workers' technical questions/);
-    expect(MISSION_LEVEL_SENTENCES[4]).toMatch(/adds repositories, decides questions with effects and lets the governor split the mission\.$/);
-    expect(levelSentenceOf(2)).toBe("Level 2: the Main goes on to next steps and creates Workers by itself.");
-    expect(levelLineOf({ level: 2, delegated: [...MISSION_LEVEL_CLASSES[2]] })).toBe("level 2 · proceed, staffing");
-    expect(levelLineOf({ level: 4, delegated: [...MISSION_LEVEL_CLASSES[4]] })).toBe("level 4 · proceed, staffing, scope, answers, effects, split");
-    expect(levelLineOf({ level: 0, delegated: [] })).toBe("level 0 · nothing delegated");
+    expect(ANSWER_SWITCH_SHORT).toEqual({ owner: "You answer all", technical: "Main answers technical", effects: "Main answers technical + effects" });
+    // No level words left.
+    for (const answers of ANSWER_SWITCHES) expect(`${ANSWER_SWITCH_LABELS[answers]} ${ANSWER_SWITCH_SENTENCES[answers]}`).not.toMatch(/level/i);
   });
 
   it("says the Main's state as a chip: idle success, working accent, stopped danger, none muted", () => {
@@ -217,46 +191,17 @@ describe("the words of the Missions screen (missions design §10.3)", () => {
       none: { text: "No Main", tone: "muted" },
     });
   });
-
-  it("has a sentence for every governor figure, built from its value, threshold and detail", () => {
-    expect(Object.keys(FIGURE_WORDS)).toEqual(Object.keys(GOVERNOR_FIGURES));
-    const nameOf = (id: string) => (id === "ws-be" ? "ai-assistant" : null);
-    for (const id of Object.keys(GOVERNOR_FIGURES)) {
-      const sentence = figureSentenceOf({ id, value: 7, threshold: 5, op: ">", crossed: true, detail: null }, nameOf);
-      expect(sentence, id).toMatch(/7/);
-      expect(sentence, id).toMatch(/\(threshold 5\)$/);
-      // Words, not the id the fallback shows.
-      expect(sentence, id).not.toBe(`${id} 7 (threshold 5)`);
-    }
-    expect(figureSentenceOf(MESS.crossed[0]!, nameOf)).toBe("4 Workers wrote docs/01-prd.md today (threshold 2)");
-    expect(figureSentenceOf({ id: "workersInOneRepo", value: 4, threshold: 3, op: ">", crossed: true, detail: "ws-be" }, nameOf)).toBe("4 Workers at work in ai-assistant (threshold 3)");
-    expect(figureSentenceOf({ id: "outsideCharter", value: 1, threshold: 1, op: ">=", crossed: true, detail: "ws-be" }, nameOf)).toBe("1 request or link outside the charter: ai-assistant (threshold 1)");
-    expect(figureSentenceOf({ id: "workersBudget", value: 100, threshold: 100, op: ">=", crossed: true, detail: "4 of 4" }, nameOf)).toBe("100% of the Workers budget used (4 of 4) (threshold 100)");
-    // A figure of a newer server still reads.
-    expect(figureSentenceOf({ id: "somethingNew", value: 2, threshold: 1, op: ">=", crossed: true, detail: null }, nameOf)).toBe("somethingNew 2 (threshold 1)");
-  });
-
-  it("writes the governor's lines: each family at step 1 or more with its action, the quiet ones as one line", () => {
-    const { lines, quiet: rest } = governorLinesOf(PAGE.governor, NOW, () => null);
-    expect(lines).toEqual([{ label: "Mess:", text: "4 Workers wrote docs/01-prd.md today (threshold 2) — Main nudged 12 min ago, re-plan due in 18 min", tone: "warning" }]);
-    expect(rest).toEqual({ label: "Overengineering, drift, stuck, budget:", text: "within the charter", tone: "success" });
-    const calm = governorLinesOf([quiet("mess")], NOW, () => null);
-    expect(calm.lines).toEqual([]);
-    expect(calm.quiet?.label).toBe("Mess, overengineering, drift, stuck, budget:");
-    const stopping = governorLinesOf([{ ...MESS, step: 4, lastAction: { kind: "replan", at: minutesFromNow(-3) }, replanDueAt: null }], NOW, () => null);
-    expect(stopping.lines[0]).toEqual({ label: "Mess:", text: "4 Workers wrote docs/01-prd.md today (threshold 2) — Main asked to re-plan 3 min ago", tone: "danger" });
-  });
 });
 
 describe("the list card (artboards A and C; §10.2)", () => {
-  it("shows the code, name, Main, level, repositories, Workers, progress, questions and governor of an open mission", () => {
-    const card = missionCardOf(AIX, NOW);
+  it("shows the code, name, Main, who answers, repositories, Workers, progress and questions of an open mission", () => {
+    const card = missionCardOf(AIX);
     expect(card).toMatchObject({
       code: "AIX",
       name: "AI Assistant ↔ xOne",
       open: true,
       main: { text: "Main idle", tone: "success" },
-      level: "level 2 · proceed, staffing",
+      answers: "Main answers technical",
       repos: ["xspace-ai-assistant", "ai-assistant"],
       counts: "3 live Workers · 7 requests",
       criteria: "Done criteria 5 of 11",
@@ -265,29 +210,25 @@ describe("the list card (artboards A and C; §10.2)", () => {
       phoneLine: "2 repositories · 3 live Workers · Main idle",
     });
     expect(card.progress).toBeCloseTo(5 / 11);
-    expect(card.attention).toEqual([
-      { text: "2 questions for you", tone: "warning" },
-      { text: "Governor: 4 Workers on one area — nudged 12 min ago", tone: "warning" },
-    ]);
+    expect(card.attention).toEqual([{ text: "2 questions for you", tone: "warning" }]);
     expect(card.phoneParts).toEqual([
       { text: "Done 5 of 11", tone: "plain" },
       { text: "2 questions", tone: "warning" },
-      { text: "1 signal", tone: "warning" },
     ]);
   });
 
-  it("says No questions · no signals when there is neither, in the singular where it is one", () => {
-    const card = missionCardOf(ORA, NOW);
-    expect(card).toMatchObject({ main: { text: "Main working", tone: "info" }, counts: "1 live Worker · 1 request", quiet: "No questions · no signals", attention: [], phoneLine: "1 repository · 1 live Worker · Main working" });
+  it("says No questions when there is none, in the singular where it is one", () => {
+    const card = missionCardOf(ORA);
+    expect(card).toMatchObject({ main: { text: "Main working", tone: "info" }, counts: "1 live Worker · 1 request", quiet: "No questions", attention: [], phoneLine: "1 repository · 1 live Worker · Main working" });
     expect(card.phoneParts).toEqual([{ text: "Done 2 of 3", tone: "plain" }]);
   });
 
   it("shows a closed mission as closed <date> · <repos>, and lists the open missions first", () => {
-    expect(missionCardOf(PRD1, NOW)).toMatchObject({ open: false, closedLine: "closed 2026-10-08 · xspace-ai-assistant", main: { text: "No Main" } });
-    const list = missionListOf([AIX, ORA, PRD1], NOW);
+    expect(missionCardOf(PRD1)).toMatchObject({ open: false, closedLine: "closed 2026-10-08 · xspace-ai-assistant", main: { text: "No Main" } });
+    const list = missionListOf([AIX, ORA, PRD1]);
     expect(list.open.map((card) => card.code)).toEqual(["AIX", "ORA"]);
     expect(list.closed.map((card) => card.code)).toEqual(["PRD1"]);
-    expect(missionCardOf({ ...ORA, criteria: { met: 0, total: 0 } }, NOW).progress).toBe(0);
+    expect(missionCardOf({ ...ORA, criteria: { met: 0, total: 0 } }).progress).toBe(0);
   });
 });
 
@@ -321,30 +262,27 @@ describe("a mission's page (artboards B and D; §10.2)", () => {
     ]);
   });
 
-  it("shows who decides what at the mission's level, and the governor", () => {
-    expect(page.level).toEqual({
-      level: 2,
-      decides: "going on to the next step · creating Workers",
-      yours: "adding a repository · Workers' questions your repos keep for you · splitting the mission",
-      sentence: "The Main goes on to next steps and creates Workers by itself.",
-    });
-    expect(page.governor.lines.map((line) => `${line.label} ${line.text}`)).toEqual(["Mess: 4 Workers wrote docs/01-prd.md today (threshold 2) — Main nudged 12 min ago, re-plan due in 18 min"]);
-    expect(page.phoneGovernor.map((line) => `${line.label} ${line.text}`)).toEqual(["Mess: 4 Workers wrote docs/01-prd.md today — Main nudged"]);
-    const all = missionPageOf({ ...PAGE, summary: { ...AIX, level: 4, delegated: [...MISSION_LEVEL_CLASSES[4]] } }, NOW).level;
-    expect(all.yours).toBe("nothing — every class is the Main's");
-    expect(missionPageOf({ ...PAGE, summary: { ...AIX, level: 0, delegated: [] } }, NOW).level.decides).toBe("nothing on its own");
+  it("shows who answers Workers' questions (ADR-053 decision 3), and no governor (ADR-053 decision 1)", () => {
+    expect(page.answers).toEqual({ value: "technical", sentence: "The Main answers scope inside the goal, preference and reversible-technical questions, with a choice that has no effect; you answer the rest." });
+    expect(page).not.toHaveProperty("governor");
+    expect(page).not.toHaveProperty("phoneGovernor");
+    expect(missionPageOf({ ...PAGE, summary: { ...AIX, answers: "effects" } }, NOW).answers.value).toBe("effects");
+    expect(missionPageOf({ ...PAGE, summary: { ...AIX, answers: "owner" } }, NOW).answers.sentence).toBe("You answer every Worker question.");
   });
 
-  it("lists the Workers by repository: request, topic, Worker, phase with the owner's questions, links", () => {
-    expect(page.rows.map((row) => [row.repo, row.request, row.topic, row.worker, row.phase.text, row.phase.tone, row.links])).toEqual([
-      ["xspace-ai-assistant", "req-…042844Z", "N10–N25 platform UI", "0545c7a", "working", "info", "↔ ai-assistant · 3"],
-      ["xspace-ai-assistant", "req-…061148Z", "13 English keys", "0989dc4", "finished", "success", "—"],
-      ["ai-assistant", "req-…064157Z", "Backend for N10–N25", "733918b", "blocked · Q1 for you", "warning", "↔ xspace-ai-assistant · 3"],
+  it("lists the mission's requests newest first (ADR-053 decision 8): topic, repository, Worker, phase with the owner's questions, tier, time", () => {
+    const time = (iso: string) => localTimeText(new Date(iso), NOW);
+    expect(page.requests.map((row) => [row.repo, row.request, row.topic, row.worker, row.workerId, row.phase.text, row.phase.tone, row.tier, row.time, row.active])).toEqual([
+      ["ai-assistant", "req-…064157Z", "Backend for N10–N25", "733918b", "733918bffff", "blocked · Q1 for you", "warning", "—", time("2026-10-09T06:41:57Z"), true],
+      ["xspace-ai-assistant", "req-…061148Z", "13 English keys", "0989dc4", "0989dc4abcd", "finished", "success", "—", time("2026-10-09T06:11:48Z"), false],
+      ["xspace-ai-assistant", "req-…042844Z", "N10–N25 platform UI", "0545c7a", "0545c7a1234", "working", "info", "—", time("2026-10-09T04:28:44Z"), true],
     ]);
-    expect(page.restLine).toBe("+ 1 finished");
+    // The tier comes with the row (`mission.get`, from the request registry) once a report sized the request.
+    const sized = missionPageOf({ ...PAGE, rows: PAGE.rows.map((row, index) => (index === 0 ? { ...row, tier: "Medium" as const } : index === 1 ? { ...row, tier: null } : row)) }, NOW);
+    expect(sized.requests.map((row) => row.tier)).toEqual(["—", "—", "Medium"]);
     const stopped = missionPageOf({ ...PAGE, rows: [{ ...PAGE.rows[0]!, phase: "stopped" }] }, NOW);
-    expect(stopped.rows[0]!.phase).toEqual({ text: "stopped", tone: "muted" });
-    expect(stopped.restLine).toBe("+ 1 stopped");
+    expect(stopped.requests[0]!.phase).toEqual({ text: "stopped", tone: "muted" });
+    expect(stopped.requests[0]!.active).toBe(false);
   });
 
   it("shows the contracts, the journal as HH:MM text and the plan, read-only", () => {
@@ -370,10 +308,15 @@ describe("a mission's page (artboards B and D; §10.2)", () => {
 });
 
 describe("New mission and Rename (artboard E; §10.2)", () => {
-  const valid: MissionDraft = { name: "AI Assistant ↔ xOne", code: "AIX", goal: "", repos: ["ws-ui"], level: 2 };
+  const valid: MissionDraft = { name: "AI Assistant ↔ xOne", code: "AIX", goal: "", repos: ["ws-ui"], answers: null };
 
-  it("opens empty at level 2 and refuses a missing name, a bad code and no repository", () => {
-    expect(EMPTY_MISSION_DRAFT).toEqual({ name: "", code: "", goal: "", repos: [], level: 2 });
+  it("opens empty at where new missions start (ADR-053 decision 3) and refuses a missing name, a bad code and no repository", () => {
+    expect(EMPTY_MISSION_DRAFT).toEqual({ name: "", code: "", goal: "", repos: [], answers: null });
+    // The form shows the server's start until the owner chooses; technical from a server that does not say.
+    expect(draftAnswersOf(EMPTY_MISSION_DRAFT, "effects")).toBe("effects");
+    expect(draftAnswersOf(EMPTY_MISSION_DRAFT, "owner")).toBe("owner");
+    expect(draftAnswersOf(EMPTY_MISSION_DRAFT, undefined)).toBe("technical");
+    expect(draftAnswersOf({ answers: "owner" }, "effects")).toBe("owner");
     expect(missionDraftErrors(EMPTY_MISSION_DRAFT)).toEqual([
       "Name: 1 to 80 characters.",
       "Short code: a capital letter, then 1 to 7 capitals or digits (AIX, ORA2).",
@@ -392,16 +335,21 @@ describe("New mission and Rename (artboard E; §10.2)", () => {
     expect(codeAsTyped("abcdefghij")).toBe("ABCDEFGH");
     expect(createInputOf({ ...valid, name: "  AIX mission  " })).toEqual({ name: "AIX mission", code: "AIX", repos: ["ws-ui"] });
     expect(createInputOf({ ...valid, goal: " Chat through the backend. " })).toEqual({ name: "AI Assistant ↔ xOne", code: "AIX", repos: ["ws-ui"], goal: "Chat through the backend." });
+    // The switch only when the owner chose it: else the server starts the mission where new missions start. Effects was confirmed in the form.
+    expect(createInputOf({ ...valid, answers: "owner" })).toEqual({ name: "AI Assistant ↔ xOne", code: "AIX", repos: ["ws-ui"], answers: "owner" });
+    expect(createInputOf({ ...valid, answers: "effects" })).toEqual({ name: "AI Assistant ↔ xOne", code: "AIX", repos: ["ws-ui"], answers: "effects", confirmed: true });
     expect(toggleRepo(valid, "ws-be").repos).toEqual(["ws-ui", "ws-be"]);
     expect(toggleRepo(valid, "ws-ui").repos).toEqual([]);
   });
 
-  it("confirms levels 3 and 4 in place, Cancel first, and Close mission likewise", () => {
-    expect(MISSION_LEVELS.map((level) => levelNeedsConfirmation(level))).toEqual([false, false, false, true, true]);
-    const dialog = levelConfirmDialog(3, "AIX");
-    expect(dialog).toMatchObject({ title: "Set AIX to level 3?", confirmLabel: "Set level 3", cancelLabel: "Cancel", defaultAction: "cancel" });
-    expect(levelConfirmDialog(4, null).title).toBe("Use level 4?");
-    expect(levelConfirmDialog(4, null).body).toMatch(/with effects/);
+  it("confirms only effects in place, Cancel first, and Close mission likewise", () => {
+    expect(ANSWER_SWITCHES.map((answers) => answersNeedConfirmation(answers))).toEqual([false, false, true]);
+    const dialog = answersConfirmDialog("AIX");
+    expect(dialog).toMatchObject({ title: "Let the Main of AIX answer effect questions?", confirmLabel: "Let the Main answer", cancelLabel: "Cancel", defaultAction: "cancel" });
+    expect(answersConfirmDialog(null).title).toBe("Let the Main answer effect questions?");
+    // It never claims the Main makes an effect's choice for the owner.
+    expect(answersConfirmDialog(null).body).toMatch(/only with a choice that has no effect\. A choice with an effect, a push or a merge request stays yours\./);
+    expect(answersConfirmDialog(null).body).not.toMatch(/questions for you/);
     expect(closeMissionDialog("AIX")).toMatchObject({ title: "Close AIX?", confirmLabel: "Close mission", confirmKind: "danger", defaultAction: "cancel" });
   });
 
@@ -440,11 +388,12 @@ describe("a project's memory (artboard F; §10.2)", () => {
 describe("the hook-free pieces of the Missions screen (renderTree)", () => {
   it("draws an open list card with the accent bar, its chips and its progress, and opens the mission when pressed", () => {
     const onOpen = vi.fn();
-    const nodes = renderTree(MissionCard({ card: missionCardOf(AIX, NOW), compact: false, onOpen, styles, theme }));
+    const nodes = renderTree(MissionCard({ card: missionCardOf(AIX), compact: false, onOpen, styles, theme }));
     const shown = texts(nodes);
-    for (const text of ["AIX", "AI Assistant ↔ xOne", "Main idle", "level 2 · proceed, staffing", "xspace-ai-assistant", "ai-assistant", "3 live Workers · 7 requests", "Done criteria 5 of 11", "2 questions for you", "Governor: 4 Workers on one area — nudged 12 min ago"]) {
+    for (const text of ["AIX", "AI Assistant ↔ xOne", "Main idle", "Main answers technical", "xspace-ai-assistant", "ai-assistant", "3 live Workers · 7 requests", "Done criteria 5 of 11", "2 questions for you"]) {
       expect(shown, text).toContain(text);
     }
+    expect(shown.some((text) => /Governor/.test(text))).toBe(false);
     const all = allNodes(nodes);
     expect(all.some((node) => flat(node.props["style"])["width"] === 3 && flat(node.props["style"])["backgroundColor"] === "#accent")).toBe(true);
     expect(all.some((node) => flat(node.props["style"])["height"] === 4 && flat(node.props["style"])["width"] === "45%")).toBe(true);
@@ -455,17 +404,17 @@ describe("the hook-free pieces of the Missions screen (renderTree)", () => {
   });
 
   it("dims a closed card without the bar, and draws the phone card's lines", () => {
-    const closed = renderTree(MissionCard({ card: missionCardOf(PRD1, NOW), compact: false, onOpen: noop, styles, theme }));
+    const closed = renderTree(MissionCard({ card: missionCardOf(PRD1), compact: false, onOpen: noop, styles, theme }));
     expect(flat((closed[0] as RNode).props["style"])).toMatchObject({ opacity: 0.7 });
     expect(allNodes(closed).some((node) => flat(node.props["style"])["width"] === 3)).toBe(false);
     expect(texts(closed)).toContain("closed 2026-10-08 · xspace-ai-assistant");
-    const phone = texts(renderTree(MissionCard({ card: missionCardOf(AIX, NOW), compact: true, onOpen: noop, styles, theme })));
+    const phone = texts(renderTree(MissionCard({ card: missionCardOf(AIX), compact: true, onOpen: noop, styles, theme })));
     expect(phone).toContain("2 repositories · 3 live Workers · Main idle");
-    expect(phone).toContain("Done 5 of 11 · 2 questions · 1 signal");
+    expect(phone).toContain("Done 5 of 11 · 2 questions");
   });
 
   it("draws the list: the title, New mission, the intro, Open · n and Closed · n; the phone folds the closed ones", () => {
-    const list = missionListOf([AIX, ORA, PRD1], NOW);
+    const list = missionListOf([AIX, ORA, PRD1]);
     const onNew = vi.fn();
     const wide = renderTree(MissionList({ list, error: null, compact: false, closedShown: false, onToggleClosed: noop, onOpen: noop, onNew, styles, theme }));
     const shown = texts(wide);
@@ -482,7 +431,7 @@ describe("the hook-free pieces of the Missions screen (renderTree)", () => {
     expect(texts(renderTree(MissionList({ list: null, error: "E_X: down", compact: false, closedShown: false, onToggleClosed: noop, onOpen: noop, onNew: noop, styles, theme })))).toContain("Could not read the missions: E_X: down");
   });
 
-  const actions = () => ({ back: vi.fn(), openMain: vi.fn(), ui: vi.fn(), saveRename: vi.fn(), close: vi.fn(), addRepos: vi.fn(), level: vi.fn(), confirmLevel: vi.fn(), memory: vi.fn() });
+  const actions = () => ({ back: vi.fn(), openMain: vi.fn(), ui: vi.fn(), saveRename: vi.fn(), close: vi.fn(), addRepos: vi.fn(), answers: vi.fn(), confirmAnswers: vi.fn(), memory: vi.fn() });
   const SITE = { id: "ws-site", projectId: "p-site", name: "paseo-bm-site", path: "~/…/self/paseo-plugins/paseo-bm-site", rootPath: "/Users/me/work/self/paseo-plugins/paseo-bm-site", workspaceId: "ws-site" };
   const SHELL = { id: "project:p-shell", projectId: "p-shell", name: "xspace-shell", path: "~/…/dx/frontend/xspace/xspace-shell", rootPath: "/Users/me/work/dx/frontend/xspace/xspace-shell", workspaceId: null };
   const body = (ui: Record<string, unknown>, compact: boolean, on = actions(), view = missionPageOf(PAGE, NOW)) =>
@@ -497,24 +446,27 @@ describe("the hook-free pieces of the Missions screen (renderTree)", () => {
       "Done criteria", "5 / 11", "Live Workers", "budget 4", "Questions for you",
       "Charter · confirmed 2026-10-09", "Goal", "Repositories", "+ Add", "Not in this mission", "Shell registration (xspace-shell) · mobile layout",
       "D1 Chat UI talks to backend endpoint /api/chat", "D9 Direct xOne preview — dropped", "+ 7 more",
-      "Mission level", "The Main decides: going on to the next step · creating Workers", "Governor",
-      "Mess: 4 Workers wrote docs/01-prd.md today (threshold 2) — Main nudged 12 min ago, re-plan due in 18 min",
-      "Overengineering, drift, stuck, budget: within the charter",
-      "Workers by repository", "Repository", "Request · topic", "Worker", "Phase", "Links", "req-…042844Z", "0545c7a", "blocked · Q1 for you", "↔ ai-assistant · 3",
+      "Who answers Workers' questions", "The Main answers scope inside the goal, preference and reversible-technical questions, with a choice that has no effect; you answer the rest.",
+      "Requests", "3 · newest first", "Request", "Worker", "Phase", "Tier", "Time", "Backend for N10–N25", "ai-assistant · req-…064157Z", "0545c7a", "blocked · Q1 for you", "Beads", "Reading…",
       "Contracts between repositories", "C1 GET /api/greeting", "v2 · 09:41", "Journal", "09:41", "Plan", "updated 08:40 by the Main · read-only",
     ]) {
       expect(shown, text).toContain(text);
     }
+    // No links column: a request's links are the Main's business.
+    expect(shown).not.toContain("↔ ai-assistant · 3");
+    // No governor (ADR-053 decision 1).
+    expect(shown).not.toContain("Governor");
     expect(shown).not.toContain("D3 criterion D3");
     // Five journal lines on a wide page.
     expect(shown).not.toContain("08:30");
-    // The level cells: five, level 2 filled in the accent.
+    // The switch: three cells, technical filled in the accent.
     const cells = pressables(nodes).filter((node) => node.props["accessibilityRole"] === "radio");
-    expect(cells.map((cell) => textOf(cell))).toEqual(["0", "1", "2", "3", "4"]);
-    expect(cells.map((cell) => (cell.props["accessibilityState"] as { checked: boolean }).checked)).toEqual([false, false, true, false, false]);
-    expect(flat(cells[2]!.props["style"])).toMatchObject({ backgroundColor: "#accent" });
-    (cells[3]!.props["onPress"] as () => void)();
-    expect(on.level).toHaveBeenCalledWith(3);
+    expect(cells.map((cell) => textOf(cell))).toEqual(["You", "Main: technical", "Main: technical + effects"]);
+    expect(cells.map((cell) => (cell.props["accessibilityState"] as { checked: boolean }).checked)).toEqual([false, true, false]);
+    expect(flat(cells[1]!.props["style"])).toMatchObject({ backgroundColor: "#accent" });
+    (cells[2]!.props["onPress"] as () => void)();
+    expect(on.answers).toHaveBeenCalledWith("effects");
+    expect(shown).not.toContain("Mission level");
     pressByLabel(nodes, "Show 7 more done criteria");
     expect(on.ui).toHaveBeenCalledWith({ allCriteria: true });
     pressByLabel(nodes, "Open the Main of AIX");
@@ -555,7 +507,7 @@ describe("the hook-free pieces of the Missions screen (renderTree)", () => {
     expect(inputs.map((input) => input.props["value"])).toEqual(["AI Assistant", "A"]);
     expect(texts(renaming)).toContain("Short code: a capital letter, then 1 to 7 capitals or digits (AIX, ORA2).");
     expect(texts(body({ confirm: { kind: "close" } }, false))).toEqual(expect.arrayContaining(["Close AIX?", "Cancel"]));
-    expect(texts(body({ confirm: { kind: "level", level: 3 } }, false))).toContain("Set AIX to level 3?");
+    expect(texts(body({ confirm: { kind: "answers", answers: "effects" } }, false))).toContain("Let the Main of AIX answer effect questions?");
     expect(texts(body({ error: "Could not close the mission: E_MISSION_INVALID: a Worker runs" }, false))).toContain("Could not close the mission: E_MISSION_INVALID: a Worker runs");
   });
 
@@ -563,11 +515,12 @@ describe("the hook-free pieces of the Missions screen (renderTree)", () => {
     const on = actions();
     const nodes = body({}, true, on);
     const shown = texts(nodes);
-    for (const text of ["Missions ›", "Open Main", "⋯", "Done", "5/11", "Workers", "For you", "Charter", "Governor", "Mess: 4 Workers wrote docs/01-prd.md today — Main nudged", "Mission level", "The Main goes on to next steps and creates Workers by itself.", "Contracts · 2", "Journal", "Plan", "Project memory", "+ 1 finished"]) {
+    for (const text of ["Missions ›", "Open Main", "⋯", "Done", "5/11", "Workers", "For you", "Charter", "Who answers Workers' questions", "The Main answers scope inside the goal, preference and reversible-technical questions, with a choice that has no effect; you answer the rest.", "Contracts · 2", "Journal", "Plan", "Project memory", "Requests", "blocked · Q1 for you", "Beads"]) {
       expect(shown, text).toContain(text);
     }
     expect(shown).not.toContain("Rename");
     expect(shown).not.toContain("+ Add");
+    expect(shown).not.toContain("Governor");
     pressByLabel(nodes, "More actions: Rename, Close mission");
     expect(on.ui).toHaveBeenCalledWith({ menu: true });
     expect(texts(body({ menu: true }, true))).toEqual(expect.arrayContaining(["Rename", "Close mission"]));
@@ -603,18 +556,19 @@ describe("the hook-free pieces of the Missions screen (renderTree)", () => {
     const onCreate = vi.fn();
     const onFilter = vi.fn();
     const props = {
-      draft: { name: "AI Assistant ↔ xOne", code: "AIX", goal: "", repos: ["ws-ui", "ws-be"], level: 2 },
+      draft: { name: "AI Assistant ↔ xOne", code: "AIX", goal: "", repos: ["ws-ui", "ws-be"], answers: "technical" as const },
       errors: [],
       projects: PROJECTS,
       filter: "",
       onFilter,
       confirming: null,
+      start: null,
       busy: false,
       error: null,
       onDraft,
-      onLevel: noop,
-      onConfirmLevel: noop,
-      onCancelLevel: noop,
+      onAnswers: noop,
+      onConfirmAnswers: noop,
+      onCancelAnswers: noop,
       onCancel: noop,
       onCreate,
       compact: false,
@@ -627,14 +581,14 @@ describe("the hook-free pieces of the Missions screen (renderTree)", () => {
       "New mission", "Name", "Short code", "Goal (the Main can draft the rest of the charter with you)",
       "Projects · the repositories this mission works in", "2 chosen",
       "xspace-ai-assistant", "~/…/dx/frontend/xspace/xspace-ai-assistant", "ai-assistant", "xspace-shell", "paseo-bm", "paseo-bm-site", "~/…/self/paseo-plugins/paseo-bm-site",
-      FOOTNOTE, "Mission level", "Level 2: the Main goes on to next steps and creates Workers by itself.", "Cancel", "Create and open Main",
+      FOOTNOTE, "Who answers Workers' questions", "The Main answers scope inside the goal, preference and reversible-technical questions, with a choice that has no effect; you answer the rest.", "Cancel", "Create and open Main",
     ]) {
       expect(shown, text).toContain(text);
     }
-    // The mockup's order: the header, the rows, the footnote, then Mission level.
+    // The mockup's order: the header, the rows, the footnote, then who answers.
     expect(shown.indexOf("Projects · the repositories this mission works in")).toBeLessThan(shown.indexOf("xspace-ai-assistant"));
     expect(shown.indexOf("paseo-bm-site")).toBeLessThan(shown.indexOf(FOOTNOTE));
-    expect(shown.indexOf(FOOTNOTE)).toBeLessThan(shown.indexOf("Mission level"));
+    expect(shown.indexOf(FOOTNOTE)).toBeLessThan(shown.indexOf("Who answers Workers' questions"));
     expect(shown).not.toContain("Repositories");
     // "2 chosen" in the accent; the name bold, the folder mono and muted.
     const chosen = allNodes(nodes).find((node) => node.type === "Text" && textOf(node) === "2 chosen")!;
@@ -662,14 +616,18 @@ describe("the hook-free pieces of the Missions screen (renderTree)", () => {
     expect(onDraft).toHaveBeenCalledWith(expect.objectContaining({ code: "ORA2" }));
     pressByLabel(nodes, "Create and open Main");
     expect(onCreate).toHaveBeenCalled();
-    const confirming = texts(renderTree(NewMissionForm({ ...props, confirming: 3, errors: ["Projects: choose at least one."] })));
-    expect(confirming).toEqual(expect.arrayContaining(["Use level 3?", "Set level 3", "Projects: choose at least one."]));
-    // Review U1: Create waits while a level 3 or 4 waits for its confirmation.
+    const confirming = texts(renderTree(NewMissionForm({ ...props, confirming: "effects", errors: ["Projects: choose at least one."] })));
+    expect(confirming).toEqual(expect.arrayContaining(["Let the Main answer effect questions?", "Let the Main answer", "Projects: choose at least one."]));
+    // Review U1: Create waits while effects waits for its confirmation.
     const create = (form: Record<string, unknown>) => pressables(renderTree(NewMissionForm({ ...props, ...form }))).find((node) => textOf(node) === "Create and open Main")!;
-    expect(create({ confirming: 3 }).props["disabled"]).toBe(true);
-    expect(create({ confirming: 3 }).props["accessibilityState"]).toMatchObject({ disabled: true });
+    expect(create({ confirming: "effects" }).props["disabled"]).toBe(true);
+    expect(create({ confirming: "effects" }).props["accessibilityState"]).toMatchObject({ disabled: true });
     expect(create({}).props["disabled"]).toBe(false);
     expect(texts(renderTree(NewMissionForm({ ...props, busy: true })))).toContain("Creating…");
+    // ADR-053 decision 3: before the owner chooses, the switch shows where new missions start.
+    const started = renderTree(NewMissionForm({ ...props, draft: { ...props.draft, answers: null }, start: "effects" }));
+    expect(texts(started)).toContain("The Main also answers security, data, release, cost, dependency and environment questions, only with a choice that has no effect. Choices with effects stay yours.");
+    expect(texts(renderTree(NewMissionForm({ ...props, draft: { ...props.draft, answers: "owner" }, start: "effects" })))).toContain("You answer every Worker question.");
     expect(texts(renderTree(NewMissionForm({ ...props, projects: [] })))).toContain("No project is listed yet.");
 
     // More than six projects: "Find a project…", filtering by name and folder as typed.
@@ -686,7 +644,7 @@ describe("the hook-free pieces of the Missions screen (renderTree)", () => {
 
   it("draws New mission on a phone as artboard M: Projects, N chosen, the first four rows, then + N more", () => {
     const nodes = renderTree(
-      NewMissionForm({ draft: { ...EMPTY_MISSION_DRAFT, repos: ["ws-ui", "ws-be"] }, errors: [], projects: PROJECTS, filter: "", onFilter: noop, confirming: null, busy: false, error: null, onDraft: noop, onLevel: noop, onConfirmLevel: noop, onCancelLevel: noop, onCancel: noop, onCreate: noop, compact: true, styles, theme }),
+      NewMissionForm({ draft: { ...EMPTY_MISSION_DRAFT, repos: ["ws-ui", "ws-be"] }, errors: [], projects: PROJECTS, filter: "", onFilter: noop, confirming: null, busy: false, error: null, onDraft: noop, onAnswers: noop, onConfirmAnswers: noop, onCancelAnswers: noop, onCancel: noop, onCreate: noop, compact: true, styles, theme }),
     );
     const shown = texts(nodes);
     for (const text of ["Projects", "2 chosen", "xspace-ai-assistant", "ai-assistant", "xspace-shell", "paseo-bm", "+ 1 more · type to find it", FOOTNOTE]) expect(shown, text).toContain(text);
@@ -705,14 +663,159 @@ describe("the hook-free pieces of the Missions screen (renderTree)", () => {
     expect(texts(renderTree(MemoryTable({ view: memoryViewOf({ ...MEMORY, total: 0, entries: [] }), compact: false, theme })))).toContain("Nothing in this project's memory yet.");
   });
 
-  it("gives a project's page a Memory action only when it can show the memory (§10.1)", () => {
-    const onMemory = vi.fn();
+});
+
+describe("the mission page's requests and beads (ADR-053 decision 8)", () => {
+  const bead = (id: string, over: Partial<BeadRow> = {}): BeadRow => ({
+    id,
+    title: `Bead ${id}`,
+    status: "open",
+    issueType: "task",
+    priority: 2,
+    labels: [],
+    createdAt: null,
+    updatedAt: null,
+    closedAt: null,
+    ready: true,
+    parentId: null,
+    work: null,
+    ...over,
+  });
+  const stats = (over: Partial<BeadStats> = {}): BeadStats => ({ total: 20, open: 6, inProgress: 2, blocked: 1, closed: 12, ready: 5, readAt: "2026-10-10T09:40:00.000Z", source: "/repo/.beads/issues.jsonl", skippedLines: 0, present: true, ...over });
+  const BE_SOURCE = { repo: "ws-be", name: "ai-assistant" };
+  const on = () => ({ back: vi.fn(), openMain: vi.fn(), ui: vi.fn(), saveRename: vi.fn(), close: vi.fn(), addRepos: vi.fn(), answers: vi.fn(), confirmAnswers: vi.fn(), memory: vi.fn(), openAgent: vi.fn() });
+
+  it("reads a request's start from its id, and none from another shape", () => {
+    expect(requestTimeOf("req-20261009T042844Z")?.toISOString()).toBe("2026-10-09T04:28:44.000Z");
+    expect(requestTimeOf("req-1")).toBeNull();
+    expect(requestRowsOf([{ ...PAGE.rows[0]!, requestId: "req-legacy" }], NOW)[0]!.time).toBe("—");
+  });
+
+  it("takes each request's phase and tier from mission.get's row, with no read of its own; an older server's row reads —", () => {
+    const [row] = requestRowsOf([{ ...PAGE.rows[2]!, tier: "Large" }], NOW);
+    expect([row!.phase.text, row!.tier]).toEqual(["blocked · Q1 for you", "Large"]);
+    expect(requestRowsOf([{ ...PAGE.rows[2]!, tier: null }], NOW)[0]!.tier).toBe("—");
+    expect(requestRowsOf([PAGE.rows[2]!], NOW)[0]!.tier).toBe("—");
+  });
+
+  it("reads the beads on the mission branch: lane 1 of a repo with a worktree, else the repo", () => {
+    const repos = [
+      { ...UI, placement: { lanes: [{ lane: 2, workspaceId: "ws-ui-lane-2" }, { lane: 1, workspaceId: "ws-ui-lane-1" }] } },
+      { ...BE, placement: { lanes: [{ lane: 1, workspaceId: null }] } },
+      { workspaceId: "ws-site", name: "paseo-bm-site" },
+    ] as unknown as MissionSummary["repos"];
+    expect(beadsSourcesOf(repos)).toEqual([
+      { repo: "ws-ui", name: "xspace-ai-assistant", workspaceId: "ws-ui-lane-1" },
+      { repo: "ws-be", name: "ai-assistant", workspaceId: "ws-be" },
+      { repo: "ws-site", name: "paseo-bm-site", workspaceId: "ws-site" },
+    ]);
+  });
+
+  it("counts a repository's beads and lists the ready ones, most urgent first, then + N more ready", () => {
+    const beads = [
+      bead("bm-1", { priority: 3 }),
+      bead("bm-2", { priority: 0 }),
+      bead("bm-3", { status: "in_progress", ready: false }),
+      bead("bm-4", { status: "closed", ready: false }),
+      bead("bm-5", { ready: false }),
+      bead("bm-6", { priority: 1 }),
+      bead("bm-7"),
+      bead("bm-8", { title: null }),
+      bead("bm-9", { priority: null }),
+    ];
+    expect(READY_SHOWN).toBe(5);
+    expect(repoBeadsOf(BE_SOURCE, { data: { beads, stats: stats() }, error: null })).toEqual({
+      repo: "ws-be",
+      name: "ai-assistant",
+      counts: "6 open · 2 in progress · 12 closed",
+      readyLabel: "Ready · 6",
+      ready: [
+        { id: "bm-2", title: "Bead bm-2" },
+        { id: "bm-6", title: "Bead bm-6" },
+        { id: "bm-7", title: "Bead bm-7" },
+        { id: "bm-8", title: "" },
+        { id: "bm-1", title: "Bead bm-1" },
+      ],
+      more: "+ 1 more ready",
+      note: null,
+    });
+  });
+
+  it("says what stands instead of the counts: reading, the failure, no bead store, no beads yet; and Nothing ready", () => {
+    expect(repoBeadsOf(BE_SOURCE, { data: undefined, error: null })).toMatchObject({ counts: null, readyLabel: null, ready: [], note: { text: "Reading…", tone: "muted" } });
+    expect(repoBeadsOf(BE_SOURCE, { data: undefined, error: "E_X: down" }).note).toEqual({ text: "Could not read the beads: E_X: down", tone: "danger" });
+    expect(repoBeadsOf(BE_SOURCE, { data: { beads: [], stats: stats({ present: false, total: 0 }) }, error: null }).note).toEqual({ text: "No beads in this repository.", tone: "muted" });
+    expect(repoBeadsOf(BE_SOURCE, { data: { beads: [], stats: stats({ total: 0 }) }, error: null }).note).toEqual({ text: "No beads yet.", tone: "muted" });
+    expect(repoBeadsOf(BE_SOURCE, { data: { beads: [bead("bm-1", { ready: false })], stats: stats() }, error: null })).toMatchObject({ readyLabel: "Nothing ready", ready: [], more: null, note: null });
+  });
+
+  const many = requestRowsOf(
+    Array.from({ length: REQUESTS_SHOWN + 2 }, (_, index) => ({ repo: BE, requestId: `req-20261009T0${index}0000Z`, topic: `Request ${index}`, workerId: `w${index}aaaaaaaa`, phase: "working" as const, tier: index === 9 ? ("Large" as const) : null, ownerQuestions: [], links: [] })),
+    NOW,
+  );
+
+  it("draws the Requests card: the newest first, + N more, each Worker opening its chat", () => {
+    const openAgent = vi.fn();
+    const onToggleAll = vi.fn();
+    const nodes = renderTree(RequestsCard({ requests: many, all: false, onToggleAll, compact: false, openAgent, styles, theme }));
+    const shown = texts(nodes);
+    for (const text of ["Requests", "10 · newest first", "Request", "Worker", "Phase", "Tier", "Time", "Request 9", "ai-assistant · req-…090000Z", "w9aaaaa", "working", "Large", "Request 2", "+ 2 more"]) expect(shown, text).toContain(text);
+    expect(shown.indexOf("Request 9")).toBeLessThan(shown.indexOf("Request 8"));
+    for (const hidden of ["Request 1", "Request 0"]) expect(shown).not.toContain(hidden);
+    pressByLabel(nodes, "Show 2 more requests");
+    expect(onToggleAll).toHaveBeenCalledOnce();
+    pressByLabel(nodes, "Open Worker w9aaaaa");
+    expect(openAgent).toHaveBeenCalledWith("w9aaaaaaaa");
+    const all = texts(renderTree(RequestsCard({ requests: many, all: true, onToggleAll, compact: false, styles, theme })));
+    expect(all).toEqual(expect.arrayContaining(["Request 0", "Show fewer"]));
+    expect(texts(renderTree(RequestsCard({ requests: [], all: false, onToggleAll, compact: false, styles, theme })))).toContain("No requests yet.");
+  });
+
+  it("draws the Requests card on a phone: the topic, then phase, tier and time with the Worker, then where", () => {
+    const openAgent = vi.fn();
+    const nodes = renderTree(RequestsCard({ requests: many, all: false, onToggleAll: noop, compact: true, openAgent, styles, theme }));
+    const shown = texts(nodes);
+    for (const text of ["Requests", "Request 9", "working", `Large · ${many[0]!.time}`, "ai-assistant · req-…090000Z", "+ 2 more"]) expect(shown, text).toContain(text);
+    pressByLabel(nodes, "Open Worker w9aaaaa");
+    expect(openAgent).toHaveBeenCalledWith("w9aaaaaaaa");
+  });
+
+  it("draws the Beads card: each repository's counts and ready beads, Reading… until the first answer", () => {
+    const beads = [
+      repoBeadsOf({ repo: "ws-ui", name: "xspace-ai-assistant" }, { data: undefined, error: null }),
+      repoBeadsOf(BE_SOURCE, { data: { beads: [bead("bm-2", { priority: 0, title: "Greeting endpoint" })], stats: stats() }, error: null }),
+    ];
     for (const compact of [false, true]) {
-      const nodes = renderTree(ProjectHeader({ label: "xspace", tab: "overview", onTab: noop, chatBusy: false, onMemory, compact, theme }));
-      pressByLabel(nodes, "The project memory of xspace");
-      expect(texts(renderTree(ProjectHeader({ label: "xspace", tab: "overview", onTab: noop, chatBusy: false, compact, theme })))).not.toContain("Memory");
+      const shown = texts(renderTree(BeadsCard({ beads, compact, styles, theme })));
+      for (const text of ["Beads", "xspace-ai-assistant", "Reading…", "ai-assistant", "6 open · 2 in progress · 12 closed", "Ready · 1", "bm-2", "bm-2  Greeting endpoint"]) expect(shown, `${compact}: ${text}`).toContain(text);
     }
-    expect(onMemory).toHaveBeenCalledTimes(2);
+    expect(texts(renderTree(BeadsCard({ beads: null, compact: false, styles, theme })))).toEqual(["Beads", "Reading…"]);
+  });
+
+  it("opens a Beads button's part in place: the mission, its beads and its requests, with ‹ back to the whole page", () => {
+    for (const compact of [false, true]) {
+      const actions = on();
+      const beads = [repoBeadsOf(BE_SOURCE, { data: { beads: [bead("bm-2")], stats: stats() }, error: null })];
+      const nodes = renderTree(MissionPageBody({ page: missionPageOf(PAGE, NOW), beads, ui: { ...PAGE_UI_IDLE, part: "beads" }, addable: [], compact, on: actions, styles, theme }));
+      const shown = texts(nodes);
+      for (const text of ["‹ AIX", "AIX", "AI Assistant ↔ xOne", "Beads", "Ready · 1", "Requests", "Backend for N10–N25"]) expect(shown, `${compact}: ${text}`).toContain(text);
+      expect(shown.indexOf("Beads")).toBeLessThan(shown.indexOf("Requests"));
+      for (const gone of ["Open Main", "Done criteria", "Who answers Workers' questions", "Journal"]) expect(shown, `${compact}: ${gone}`).not.toContain(gone);
+      pressByLabel(nodes, "Back to AIX");
+      expect(actions.ui).toHaveBeenCalledWith({ part: null });
+      pressByLabel(nodes, "Open Worker 733918b");
+      expect(actions.openAgent).toHaveBeenCalledWith("733918bffff");
+    }
+  });
+
+  it("keeps the newest REQUESTS_SHOWN on the whole page until + N more, kept in the page's state", () => {
+    const actions = on();
+    const page = { ...missionPageOf(PAGE, NOW), requests: many };
+    const nodes = renderTree(MissionPageBody({ page, ui: PAGE_UI_IDLE, addable: [], compact: false, on: actions, styles, theme }));
+    expect(texts(nodes)).not.toContain("Request 0");
+    pressByLabel(nodes, "Show 2 more requests");
+    expect(actions.ui).toHaveBeenCalledWith({ allRequests: true });
+    expect(texts(renderTree(MissionPageBody({ page, ui: { ...PAGE_UI_IDLE, allRequests: true }, addable: [], compact: false, on: actions, styles, theme })))).toContain("Request 0");
   });
 });
 
@@ -739,7 +842,6 @@ describe("the mission page's Main card and In flight card (mission runtime desig
     ],
     links: [{ linkId: "link-1", route: "mission", kind: "worker", direction: "out", partner: "0545c7a ↔ 733918b", state: "waiting", waitingSince: at(9, 31), gist: "the catalogue endpoint's shape" }],
     owner: [],
-    governor: [],
     journal: [],
     unknown: [],
   };
@@ -757,7 +859,7 @@ describe("the mission page's Main card and In flight card (mission runtime desig
       count: "3 Mains since 2026-10-10 08:12",
       shortCount: "3 Mains",
       rows: [
-        { agentId: "c41e2a0aa", short: "c41e2a0", from: "10:02", until: "now", why: "handoff — its context was full; this Main carries on", shortWhy: "handoff", current: true },
+        { agentId: "c41e2a0aa", short: "c41e2a0", from: "10:02", until: "now", why: "handed over — outdated instructions, or a full context in an older build; this Main carries on", shortWhy: "handoff", current: true },
         { agentId: "7f3a9b1aa", short: "7f3a9b1", from: "09:12", until: "10:02", why: "replaced", shortWhy: "replaced", current: false },
         { agentId: "2b8d0e4aa", short: "2b8d0e4", from: "08:12", until: "09:12", why: "created with the mission", shortWhy: "created", current: false },
       ],
@@ -786,7 +888,7 @@ describe("the mission page's Main card and In flight card (mission runtime desig
     expect(flight.links).toEqual([{ id: "link-1", who: "waiting 44 min", text: "0545c7a ↔ 733918b · the catalogue endpoint's shape" }]);
   });
 
-  const actions = () => ({ back: vi.fn(), openMain: vi.fn(), ui: vi.fn(), saveRename: vi.fn(), close: vi.fn(), addRepos: vi.fn(), level: vi.fn(), confirmLevel: vi.fn(), memory: vi.fn(), openAgent: vi.fn(), openInbox: vi.fn() });
+  const actions = () => ({ back: vi.fn(), openMain: vi.fn(), ui: vi.fn(), saveRename: vi.fn(), close: vi.fn(), addRepos: vi.fn(), answers: vi.fn(), confirmAnswers: vi.fn(), memory: vi.fn(), openAgent: vi.fn(), openInbox: vi.fn() });
   const body = (compact: boolean, on = actions()) => renderTree(MissionPageBody({ page: view, ui: PAGE_UI_IDLE, addable: [], compact, on, styles, theme }));
 
   // Delivery line design §2.7 (mockup delivery-line.html, artboards I and J): a request chain in In flight.
@@ -829,15 +931,15 @@ describe("the mission page's Main card and In flight card (mission runtime desig
     const nodes = body(false, on);
     const shown = texts(nodes);
     for (const text of [
-      "Main", "3 Mains since", "Why it changed", "c41e2a0", "idle", "now", "handoff — its context was full; this Main carries on", "7f3a9b1", "replaced",
+      "Main", "3 Mains since", "Why it changed", "c41e2a0", "idle", "now", "handed over — outdated instructions, or a full context in an older build; this Main carries on", "7f3a9b1", "replaced",
       "A previous Main is kept, never archived; its chat is read-only for mission work — its tools that write are refused.",
       "In flight", "what the Main knows · read 10:14", "Request · topic", "State", "Last report", "G14 platform screens", "waiting for you · Q1", "waiting for req-…010000Z", "implementing · 10:05",
       "Questions", "you decide", "the Main decides", "The Main asked you", "open", "Commit .env.serve.local?", "Links", "waiting 44 min", "0545c7a ↔ 733918b · the catalogue endpoint's shape",
     ]) {
       expect(shown.some((entry) => entry.includes(text)), text).toBe(true);
     }
-    // Order: title, Main, stats, …, Workers, In flight, Contracts.
-    const order = ["Open Main", "Why it changed", "Done criteria", "Workers by repository", "In flight", "Contracts between repositories"].map((text) => shown.findIndex((entry) => entry === text));
+    // Order: title, Main, stats, …, Requests, In flight, Contracts.
+    const order = ["Open Main", "Why it changed", "Done criteria", "Requests", "In flight", "Contracts between repositories"].map((text) => shown.findIndex((entry) => entry === text));
     expect(order).toEqual([...order].sort((a, b) => a - b));
     pressByLabel(nodes, "Open the previous Main 7f3a9b1");
     expect(on.openAgent).toHaveBeenCalledWith("7f3a9b1aa");
@@ -900,7 +1002,6 @@ describe("the mission page's Repositories card (delivery line design §4.9; mock
       asks: [],
       links: [],
       owner: [],
-      governor: [],
       journal: [],
       unknown: [],
     },
@@ -976,12 +1077,12 @@ describe("the mission page's Repositories card (delivery line design §4.9; mock
     expect(texts(draw(false))).toContain("finished · committed a1b2c3d · 11:58");
   });
 
-  const actions = () => ({ back: vi.fn(), openMain: vi.fn(), ui: vi.fn(), saveRename: vi.fn(), close: vi.fn(), addRepos: vi.fn(), level: vi.fn(), confirmLevel: vi.fn(), memory: vi.fn(), openAgent: vi.fn(), openInbox: vi.fn(), revoke: vi.fn(), askAgain: vi.fn() });
+  const actions = () => ({ back: vi.fn(), openMain: vi.fn(), ui: vi.fn(), saveRename: vi.fn(), close: vi.fn(), addRepos: vi.fn(), answers: vi.fn(), confirmAnswers: vi.fn(), memory: vi.fn(), openAgent: vi.fn(), openInbox: vi.fn(), revoke: vi.fn(), askAgain: vi.fn() });
   const draw = (compact: boolean, on = actions(), ui: Record<string, unknown> = {}) => renderTree(MissionPageBody({ page: view, ui: { ...PAGE_UI_IDLE, ...ui }, addable: [], compact, on, styles, theme }));
   const byLabel = (nodes: Array<RNode | string>, label: string) => allNodes(nodes).find((node) => node.props["accessibilityLabel"] === label);
 
   // Mockup mission-lanes.html artboard Q replaced artboard I's columns: the table reads as Q's, here without lanes (an older server).
-  it("draws artboard Q's table without lanes: between the Workers and In flight; Revoke asks first, Answer opens the Inbox", () => {
+  it("draws artboard Q's table without lanes: between the Requests and In flight; Revoke asks first, Answer opens the Inbox", () => {
     const on = actions();
     const nodes = draw(false, on);
     const shown = texts(nodes);
@@ -996,7 +1097,7 @@ describe("the mission page's Repositories card (delivery line design §4.9; mock
     // Artboard Q's repo row has no last-commit line, no separate push column and no "Branch → integration".
     for (const gone of ["last commit 11:52", "Push & merge request", "Branch → integration"]) expect(shown, gone).not.toContain(gone);
     // The charter's own "Repositories" label comes first: the card is found by its meta.
-    const order = ["Workers by repository", "each mission writes on its own branch · read 12:40", "In flight"].map((text) => shown.indexOf(text));
+    const order = ["Requests", "each mission writes on its own branch · read 12:40", "In flight"].map((text) => shown.indexOf(text));
     expect(order).toEqual([...order].sort((a, b) => a - b));
     pressByLabel(nodes, "Revoke push and merge request for xspace-ai-assistant");
     expect(on.ui).toHaveBeenCalledWith({ confirm: { kind: "revoke", repo: "ws-ui" }, menu: false, rename: null });
@@ -1195,7 +1296,6 @@ describe("the mission page's lanes and Waiting part (delivery line design §19.8
       asks: [],
       links: [],
       owner: [],
-      governor: [],
       journal: [],
       unknown: [],
     },
@@ -1215,7 +1315,7 @@ describe("the mission page's lanes and Waiting part (delivery line design §19.8
     ],
   };
   const view = missionPageOf(LANES_PAGE, READ);
-  const actions = () => ({ back: vi.fn(), openMain: vi.fn(), ui: vi.fn(), saveRename: vi.fn(), close: vi.fn(), addRepos: vi.fn(), level: vi.fn(), confirmLevel: vi.fn(), memory: vi.fn(), openAgent: vi.fn(), openInbox: vi.fn(), revoke: vi.fn(), askAgain: vi.fn() });
+  const actions = () => ({ back: vi.fn(), openMain: vi.fn(), ui: vi.fn(), saveRename: vi.fn(), close: vi.fn(), addRepos: vi.fn(), answers: vi.fn(), confirmAnswers: vi.fn(), memory: vi.fn(), openAgent: vi.fn(), openInbox: vi.fn(), revoke: vi.fn(), askAgain: vi.fn() });
   const draw = (compact: boolean, on = actions()) => renderTree(MissionPageBody({ page: view, ui: PAGE_UI_IDLE, addable: [], compact, on, styles, theme }));
 
   it("reads each repo's lanes: n of 7, the work and its Workers, state and age, a free lane's merge, the overlap", () => {

@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AuthorityFacts } from "../plugin/shared/authority";
 import { MISSION_STATE_MAX_CHARS, renderMissionState, requestStateOf } from "../plugin/shared/mission-state";
 import { clearDecisionStoreCache, createDecisionStore } from "../plugin/server/decision-store";
-import { createGovernorStore } from "../plugin/server/governor-store";
 import { createMissionDecisionStore } from "../plugin/server/mission-decisions";
 import { clearRequestIndexCache, createMissionRoster, noteFollowUp, noteRosterReport } from "../plugin/server/mission-roster";
 import { createAlertStore } from "../plugin/server/alert-store";
@@ -40,11 +39,10 @@ const NOW = new Date("2026-10-10T05:00:00.000Z");
 let root: string;
 let home: string;
 
-/** Every class delegated in the front repo, none in the back; the mission level delegates nothing; review caps of 2. */
+/** The mission's switch at effects (ADR-053 decision 3): the Main answers every class of its Workers' questions but a push. */
 const FACTS: AuthorityFacts = {
-  modeOf: (workspaceId) => (workspaceId === FRONT ? "delegate" : "owner"),
   missionOf: (requestId) => (requestId === null ? null : MISSION),
-  missionDelegates: () => false,
+  answersOf: () => "effects",
 };
 
 beforeEach(() => {
@@ -121,7 +119,7 @@ describe("requestStateOf (design §2.1)", () => {
 });
 
 describe("missionStateOf (design §2.1)", () => {
-  it("composes the requests with their real state, questions with their decider, asks, links, the owner's exchange, the governor and the journal", async () => {
+  it("composes the requests with their real state, questions with their decider, asks, links, the owner's exchange and the journal", async () => {
     roster().add(MISSION, { requestId: REQ_A, workspaceId: BACK, topic: "Push and add routes", workerId: "w-back" });
     roster().add(MISSION, { requestId: REQ_B, workspaceId: FRONT, topic: "G14 tools", workerId: "w-front" });
     roster().add(MISSION, { requestId: REQ_C, workspaceId: BACK, topic: "Coverage review", workerId: "w-cov" });
@@ -136,7 +134,6 @@ describe("missionStateOf (design §2.1)", () => {
     createPeerLinkStore(home, { newId: () => "peer-000000000001", now: () => NOW }).createLink({ kind: "question", from: { workspaceId: FRONT, requestId: REQ_B, agentId: "w-front", role: "worker" }, to: { workspaceId: "wks_shell", managerId: null }, text: "Register the remote?" });
     await appendRecord({ tracesDir: join(home, "traces") }, turn({ workspaceId: HOME_WS, agentId: MAIN, at: NOW.toISOString(), sent: [{ agentId: MAIN, at: "2026-10-10T04:30:00.000Z", text: "làm theo để xuất đi", truncated: false, origin: "user" }], received: [{ agentId: MAIN, at: "2026-10-10T04:30:20.000Z", text: "Mình đã chuyển lời bạn.\n\nChi tiết…", truncated: false, origin: "agent" }] }) as never);
     clearTraceStoreCache();
-    createGovernorStore(home).put(MISSION, { stuck: { step: 2, since: "2026-10-10T04:20:00.000Z", figures: [{ family: "stuck", id: "stalled", value: 1, threshold: 1, op: ">=", crossed: true, detail: REQ_A }], lastAction: null, mainTurnsAt: null } });
 
     const found = state();
     expect(found.requests.map((request) => [request.requestId, request.state])).toEqual([
@@ -151,7 +148,6 @@ describe("missionStateOf (design §2.1)", () => {
       { at: "2026-10-10T04:30:00.000Z", from: "owner", text: "làm theo để xuất đi" },
       { at: "2026-10-10T04:30:20.000Z", from: "main", text: "Mình đã chuyển lời bạn." },
     ]);
-    expect(found.governor).toEqual([expect.objectContaining({ family: "stuck", step: 2 })]);
     expect(found.unknown).toEqual([]);
 
     const text = renderMissionState(found);
@@ -342,7 +338,7 @@ describe("contracts and each link's latest message (delivery line design §9.3)"
     expect(text.length).toBeLessThanOrEqual(MISSION_STATE_MAX_CHARS);
   });
 
-  it("drops Recently, Governor and the owner's words first, then Contracts (agreed before proposed), then Links", () => {
+  it("drops Recently and the owner's words first, then Contracts (agreed before proposed), then Links", () => {
     const base = state();
     const filled = {
       ...base,

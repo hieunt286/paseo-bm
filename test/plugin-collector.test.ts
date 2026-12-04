@@ -24,13 +24,13 @@ import { TRACE_STORE_SCHEMA_VERSION, evidenceSchema, traceRecordSchema, traceRun
 import { PLUGIN_VERSION } from "../plugin/shared/version";
 import { createOutbox } from "../plugin/server/outbox";
 import { parseReports } from "../plugin/server/bm-report";
-import { mainTriggerOf, type MainTrigger } from "../plugin/shared/eval-metrics/mains";
+import { mainTriggerOf } from "../scripts/eval/eval-metrics/mains";
+import type { MainTrigger } from "../plugin/shared/turn-trigger";
 import type { TurnTrigger } from "../plugin/shared/contracts";
-import { freshInputTokensOf, inputIncludesCached, turnTokensOf } from "../plugin/shared/eval-metrics";
-import { orchestratorTokensOf } from "../plugin/shared/eval-metrics/orchestrator";
+import { freshInputTokensOf, inputIncludesCached, turnTokensOf } from "../plugin/shared/turn-tokens";
+import { orchestratorTokensOf } from "../scripts/eval/eval-metrics/orchestrator";
 import { requestTokensReadOf } from "../plugin/shared/handoff";
 import { summariseUsage } from "../plugin/server/trace-usage";
-import { closingTurnUsage } from "../plugin/server/event-bus";
 
 /**
  * WP-205: the turn collector.
@@ -497,12 +497,10 @@ describe("what the agent ran on (delta 20260918 §4.2)", () => {
     expect(record.runtime).toEqual({ model: null, thinkingOptionId: null, modeId: null, provider: null });
   });
 
-  it("records whether the agent ran under the action boundary from its bm.boundary label, for the replay's split (autonomy design §D.2, change-010 C9)", async () => {
-    expect((await recordWith({ currentModeId: "default", labels: { "bm.boundary": "on" } })).runtime).toMatchObject({ modeId: "default", boundary: "on" });
-    expect((await recordWith({ labels: { "bm.boundary": "off" } })).runtime?.boundary).toBe("off");
-    // No label, or one that is neither: nothing recorded (the replay reads unknown).
+  it("ignores a bm.boundary label an older build left: no boundary is recorded (ADR-053 decision 4)", async () => {
+    expect((await recordWith({ currentModeId: "default", labels: { "bm.boundary": "on" } })).runtime).toEqual({ model: null, thinkingOptionId: null, modeId: "default", provider: null });
+    expect((await recordWith({ labels: { "bm.boundary": "off" } })).runtime).not.toHaveProperty("boundary");
     expect((await recordWith({ labels: {} })).runtime).not.toHaveProperty("boundary");
-    expect((await recordWith({ labels: { "bm.boundary": "maybe" } })).runtime).not.toHaveProperty("boundary");
   });
 });
 
@@ -1710,9 +1708,7 @@ describe("tokens read per provider's usage shape: Codex's input already holds it
     expect(freshInputTokensOf(built)).toBe(325);
   });
 
-  it("marks an Orchestrator wake's Codex usage, so A-8 counts its cache once; a Claude wake and an older one stay input + cached", async () => {
-    expect(await closingTurnUsage("orch", paseoOf(CODEX))).toEqual({ inputTokens: 262_000, cachedInputTokens: 250_000, outputTokens: 900, includesCached: true });
-    expect(await closingTurnUsage("orch", paseoOf(CLAUDE))).toEqual({ inputTokens: 40, cachedInputTokens: 520_000, outputTokens: 2_000 });
+  it("A-8 counts the cache of an Orchestrator wake an earlier build stored with Codex usage once; a Claude wake and an older one stay input + cached", () => {
     const wake = (usage: unknown) => ({ orchestratorId: "orch", at: "2026-10-23T00:00:00.000Z", endedAt: "2026-10-23T00:01:00.000Z", workspaceIds: ["wks_1"], events: 1, usage }) as never;
     const tokens = (usage: unknown) => orchestratorTokensOf([wake(usage)], true, { since: null, until: null }, 0).tokens;
     expect(tokens({ inputTokens: 262_000, cachedInputTokens: 250_000, outputTokens: 900, includesCached: true })).toBe(262_900);

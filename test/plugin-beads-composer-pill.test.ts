@@ -8,11 +8,13 @@ import {
   registerBeadsComposerPills,
   type ListedAgent,
 } from "../plugin/client/beads-composer-pill";
+import { missionRequests } from "../plugin/client/surface-view";
 
 /**
  * The "Beads" pill above every bm-* agent's composer (owner decision
  * 2026-10-25): Paseo 0.12's mobile workspace header draws no plugin header
- * buttons, so this is how a phone opens the Beads tab.
+ * buttons, so this is how a phone opens the beads of the workspace's mission
+ * (ADR-053 decision 8).
  */
 
 /** The module as the phone runs it: Hermes, where a loop's closures share its last binding (see the header button's test). */
@@ -55,13 +57,13 @@ describe("planning the composer pills", () => {
     });
   });
 
-  it("is a labelled action pill with the Beads tab's icon", () => {
-    const openTab = vi.fn();
-    const pill = beadsComposerPill(openTab);
-    expect(pill).toMatchObject({ icon: "ListChecks", label: "Beads", title: "Open the Beads tab: this workspace's requests, beads and agents" });
+  it("is a labelled action pill with the Beads icon", () => {
+    const open = vi.fn();
+    const pill = beadsComposerPill(open);
+    expect(pill).toMatchObject({ icon: "ListChecks", label: "Beads", title: "Open the beads and requests of this workspace's mission" });
     expect(pill.behavior.kind).toBe("action");
     if (pill.behavior.kind === "action") void pill.behavior.onPress();
-    expect(openTab).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -96,14 +98,14 @@ describe("following the bm-* agents", () => {
         added.push(entry);
         return { remove: entry.remove, update: vi.fn() };
       }),
-      openPanel: vi.fn(),
+      openSurface: vi.fn(),
     };
     return { client, added, update: () => onUpdate?.(), unsubscribe };
   }
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-  it("adds one pill per live bm-* agent, each opening its own workspace's Beads tab", async () => {
+  it("adds one pill per live bm-* agent, each opening the surface on its own workspace's mission's beads", async () => {
     const fake = fakeClient([[agent("w1", "wks_a"), agent("w2", "wks_b"), agent("mine", "wks_b", { provider: "codex" })]]);
     stop = registerBeadsComposerPills(fake.client as never);
     await settle();
@@ -114,24 +116,22 @@ describe("following the bm-* agents", () => {
     ]);
     const second = fake.added[1]!.button.behavior;
     if (second.kind === "action") void second.onPress();
-    expect(fake.client.openPanel).toHaveBeenCalledWith("bm-beads", { workspaceId: "wks_b" });
+    expect(fake.client.openSurface).toHaveBeenCalledWith("beads-manager");
+    expect(missionRequests.take()).toEqual({ workspaceId: "wks_b", part: "beads" });
   });
 
   it("gives each pill its own workspace on the phone too, where a loop's closures share its last binding", async () => {
     const onHermes = await moduleOnHermes();
     const fake = fakeClient([[agent("w1", "wks_a"), agent("w2", "wks_b"), agent("w3", "wks_c")]]);
-    stop = onHermes.registerBeadsComposerPills(fake.client as never);
+    const open = vi.fn();
+    stop = onHermes.registerBeadsComposerPills(fake.client as never, open);
     await settle();
 
     expect(fake.added.map((entry) => entry.workspaceId)).toEqual(["wks_a", "wks_b", "wks_c"]);
     for (const entry of fake.added) {
       if (entry.button.behavior.kind === "action") void entry.button.behavior.onPress();
     }
-    expect(fake.client.openPanel.mock.calls).toEqual([
-      ["bm-beads", { workspaceId: "wks_a" }],
-      ["bm-beads", { workspaceId: "wks_b" }],
-      ["bm-beads", { workspaceId: "wks_c" }],
-    ]);
+    expect(open.mock.calls).toEqual([["wks_a"], ["wks_b"], ["wks_c"]]);
   });
 
   it("removes the pill of an agent that was archived, keeps the pills when a read fails, and removes all on cleanup", async () => {
@@ -162,12 +162,12 @@ describe("following the bm-* agents", () => {
   });
 
   it("adds nothing on a host without composer pills, and does not break a client that cannot list agents", async () => {
-    const older = { paseo: { agents: { list: vi.fn() } }, openPanel: vi.fn() };
+    const older = { paseo: { agents: { list: vi.fn() } }, openSurface: vi.fn() };
     stop = registerBeadsComposerPills(older as never);
     await settle();
     expect(older.paseo.agents.list).not.toHaveBeenCalled();
     stop();
-    const broken = { addComposerPill: vi.fn(), openPanel: vi.fn() };
+    const broken = { addComposerPill: vi.fn(), openSurface: vi.fn() };
     stop = registerBeadsComposerPills(broken as never);
     await settle();
     expect(broken.addComposerPill).not.toHaveBeenCalled();

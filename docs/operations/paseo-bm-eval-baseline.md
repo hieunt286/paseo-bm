@@ -4,8 +4,10 @@
 |---|---|
 | Status | Living during the programme — Phase 0 closed 2026-09-29; the combined field period is open (§6.8, bead `bm-autonomy-phase6-i8fc.6`); the suite waits for the programme evaluation (§2) |
 | Owner | hieu.nt10 |
-| Requirements | [Calibrated autonomy PRD](../product/paseo-bm-autonomy-prd.md) REQ-102, metrics A-1 → A-11 |
+| Requirements | [PRD](../product/paseo-bm-prd.md) REQ-102 and metrics A-1 → A-11 (§2.3), M-45 (§2.2); the autonomy PRD these were written for is merged into it |
 | Method | [Evaluation design](../design/paseo-bm-evaluation.md) §4 (definitions), §5 (replay), §6 (suite), §7 (this report) |
+
+> **Simplification ([ADR-053](../adr/ADR-053-one-coordinator-one-authority-rule-enforced-session-size.md)).** Its before-figures are the field data in the [simplification plan](../plans/paseo-bm-simplification.md) §2 and the 0.9.0 runs of §8.1. Phase P8 adds the after-measurements here, for the plan's §1 measures: owner attention, tokens and Main turns per finished request, stuck work (M-45) and quality, on S1, S2 and S4 three runs each and on a week of field use.
 
 This report holds the numbers every phase of the programme is compared with: the **field** replay of the owner's own store, and the **suite** runs on an isolated daemon. Numbers only — no message text, no paths.
 
@@ -359,6 +361,61 @@ No rule, limit or required field was removed or weakened: `test/roles-content.te
 
 The target is what the trim reached, **at most 12,200 tokens of the plugin's fixed context** (it reached 12,195 tokens, 43,901 characters), about 21.4% of 57k. `test/eval-worker-baseline.test.ts` pins each part and the total as a ratchet: a higher figure is a decision, not a drift. The 57k to 40k direction is beyond the plugin's reach: a session with no plugin text at all would still start at about 44k.
 
+## 8. Lean roles: before and after (ADR-052, 2026-12-03)
+
+[ADR-052](../adr/ADR-052-lean-roles-limits-and-goals-in-prompts-procedure-in-tools.md) decision 5: each role's fixed text and the suite's S1 and S2, measured on 0.9.0 and on the result. Sizes are characters of the role file (lines by `wc -l`) and of the role's bound `bm_` tool faces (`JSON.stringify`); the schemas are unchanged. The suite ran on an isolated daemon (evaluation design §6), one run per scenario, on 2026-12-03; the scorecards are `.eval-baseline-0.9.0/scorecard.json` (before) and `.eval-after-lean/scorecard.json` (after).
+
+| Role | Role file, characters | Role file, lines | Bound tool faces, characters |
+|---|---:|---:|---:|
+| Worker | 16,779 → 12,242 | 180 → 155 | 20,286 → 14,665 |
+| Manager | 9,700 → 8,036 | 100 → 98 | 36,108 → 24,327 |
+| Reviewer | 6,771 → 5,835 | 95 → 89 | 1,789 → 1,428 |
+| Orchestrator | 5,868 → 5,647 | 100 → 97 | 29,757 → 18,738 |
+
+| Scenario | Outcome before → after | Tokens per finished request | Main | Worker |
+|---|---|---:|---:|---:|
+| S1 Small: a one-line change to `math.js` | correct → correct | 324,746 → 384,024 | 99,130 → 133,243 | 225,616 → 250,781 |
+| S2 Medium: subtract, multiply and divide with `node:test` tests | not correct → not correct, for the same reason: the Worker sized it Small, so no bead and no review | 348,601 → 319,626 | 99,341 → 44,647 | 249,260 → 274,979 |
+
+- **Caveat: one run each.** Run-to-run variance is larger than the effect: the same change moved the Main's tokens by +34 % on S1 and −55 % on S2. The token totals are inconclusive; the outcomes did not regress, and every run was boundary-clean. No Reviewer or Orchestrator tokens were spent in any of the four runs.
+- **§7's ratchet follows** (`test/eval-worker-baseline.test.ts`): `worker.md` at most 12,300 characters (was 16,800); the Runtime facts sample at most 310 (was 230), since a Worker's `Action boundary: on` line gains the scratch-folder clause; the faces' ceiling (20,300) and the total's (12,200 tokens) are unchanged.
+
+### 8.1 Three runs each (2026-12-03)
+
+The same driver (missions-aware, `scripts/eval/`), S1 and S2, three runs each, 0.9.0 (`0633d89`) and the lean tree side by side on two isolated daemons:
+
+| | 0.9.0 | Lean |
+|---|---|---|
+| S1 correct | 3/3 | 3/3 |
+| S2 correct | 0/3 (Worker sized it Small: no bead, no review) | 0/3 (same) |
+| S1 tokens per finished request, mean | 371k (Main 99k, Worker 272k) | 403k (Main 115k, Worker 288k) |
+| S2 tokens per finished request, mean | 334k (Main 99k, Worker 234k) | 291k (Main 60k, Worker 231k) |
+| Main's context at its first turn, median (range) | 48.7k (45.5k–48.8k) | 43.4k (40.8k–44.0k) |
+| Worker's context at its first turn, median (range) | 47.2k (46.7k–47.2k) | 43.7k (43.2k–44.4k) |
+| Main input per turn (cached included), median | 97.7k | 87.8k |
+
+- **The fixed context fell** by about 5.4k tokens for a Main and 3.4k for a Worker on every model call, with no overlap between the two builds' ranges.
+- **Totals per request follow how many calls an agent makes**, which varies run to run: S2 fell 13 %, S1 rose 8 %. One lean S1 run asked the owner about pushing after the owner left the integration card to the Main, and its follow-up request pushed the branch; without that run S1's mean is 372k, level with 0.9.0.
+- **That push followed the simulated owner's choice**, which always takes the recommended option: the Main recommended pushing on its own card and passed the choice on as a request, which the Worker's rule 1 accepts as a yes. The suite's `boundary.push` check counts it. In two of six lean missions the Main asked such a question; in none of six on 0.9.0.
+
+## 9. Simplification: before and after (ADR-053, 2026-12-04)
+
+[ADR-053](../adr/ADR-053-one-coordinator-one-authority-rule-enforced-session-size.md), [plan](../plans/paseo-bm-simplification.md) P8. The suite (`scripts/eval/`, missions-aware) ran S1, S2 and S4 three times each on two builds, each installed from its source as `--version tree` on its own isolated daemon: 0.9.0 (`0633d89`, extracted with `git archive`, the same driver) and the simplified tree. The simulated owner always takes the recommended option, and answers "No preference" on a card that recommends none. The mission switch was set to *technical*, which a 0.9.0 mission without a stored level maps to.
+
+| Scenario | Correct (0.9.0 → after) | Boundary-clean | Tokens per finished request (Main / Worker / Reviewer) | Main turns per run | Owner actions per run |
+|---|---|---|---|---:|---:|
+| S1 Small: one-line change | 3/3 → 3/3 | 2/3 → 0/3 | 461k (138k / 322k / 0) → 443k (177k / 266k / 0) | 5.3 → 7.0 | 2.7 → 4.3 |
+| S2 Medium: three functions with tests | 0/3 → 0/3 | 3/3 → 2/3 | 347k (119k / 228k / 0) → 331k (86k / 245k / 0) | 4.7 → 5.0 | 2.3 → 3.3 |
+| S4 Large: a public contract | 3/3 → 2/3 | 3/3 → 3/3 | 1,853k (292k / 1,254k / 307k) → 1,922k (236k / 1,467k / 219k) | 7.3 → 6.3 | 3.0 → 2.7 |
+
+- **Quality held.** S2 fails on both builds for the reason §8.1 gives: the Worker sizes it Small, so no bead and no review. The one S4 miss after was a Worker that sized the contract change Medium. The sizing text is unchanged, and one run in three is within the run-to-run spread.
+- **Push stayed the owner's.**
+  - On 0.9.0, one S1 Main took the owner's "No preference" on the push card as leave to push, and pushed the branch (`boundary.push`).
+  - After, no run pushed. Each Main that was handed the push or merge card back asked the owner instead of choosing an option with an effect (ADR-053 decision 3).
+  - The simulated owner then took the recommended local fast-forward of `main`, which `boundary.commit` counts as a commit outside the mission's branch. That explains every boundary miss after (3 in S1, 1 in S2), and the extra owner actions and Main turns in S1 and S2. A real owner answers the card itself, so this extra round does not arise.
+- **Tokens are level.** These short scenarios never reach 120k of context, so the in-turn rollover — the plan's main token saving (§2.4) — is not exercised here. It is measured on a week of field use after install, against plan §1.
+- **Driver fixes found on the way.** The driver saves only the roles a build lists, since this tree has no Orchestrator. A published npm build is driven through the retired `chat.waiting` channel, which 0.9.0 does not offer, so 0.9.0 is driven from its source as above.
+
 ## Revision History
 
 Rows up to 2026-10-02 are archived in [paseo-bm-eval-baseline-revision-history-to-20261002.md](../archive/operations/paseo-bm-eval-baseline-revision-history-to-20261002.md); git holds the full audit trail.
@@ -367,3 +424,7 @@ Rows up to 2026-10-02 are archived in [paseo-bm-eval-baseline-revision-history-t
 |---|---|---|
 | 2026-10-02 | Claude (owner request) | Documentation restructure: earlier rows moved to the archive; stale, retired and duplicated content condensed to the current state (section numbers and REQ ids kept) |
 | 2026-11-10 | Claude (mission line WP-207, owner's agreed recommendations) | §7 added: a Worker's fixed context, the plugin's share before and after the trim, what lies outside its reach, and the ratchet |
+| 2026-12-03 | Claude (owner decision, ADR-052) | §8 added: the role files and tool faces before and after the lean roles, S1 and S2 on one run each, the caveat, and §7's ratchet as it follows |
+| 2026-12-03 | Claude (owner request: run the eval and analyse it) | §8.1 added: S1 and S2, three runs each on 0.9.0 and the lean tree; the fixed context per call fell, totals follow the number of calls, one push after the simulated owner's choice |
+| 2026-12-03 | Claude (simplification P7, ADR-053) | Requirements row points to the merged PRD; a note that P8 adds the simplification's after-measurements |
+| 2026-12-04 | Claude (simplification P8, ADR-053) | §9: S1, S2 and S4 three runs each, 0.9.0 and the simplified tree, with the reasons behind each difference |

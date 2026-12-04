@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | **Superseded** by [ADR-014](ADR-014-orchestrator-agent-proposes-owner-approves.md) (2026-09-28) — was Accepted 2026-09-28; built and tested, rejected by the owner before any release |
+| Status | **Superseded** by [ADR-014](ADR-014-orchestrator-agent-proposes-owner-approves.md) (2026-09-28); the Orchestrator itself retired by [ADR-053](ADR-053-one-coordinator-one-authority-rule-enforced-session-size.md) (2026-12-03) — was Accepted 2026-09-28; built and tested, rejected by the owner before any release |
 | Date | 2026-09-28 |
 | Owner | hieu.nt10 |
 | Related | [Orchestrator PRD](../archive/product/paseo-bm-orchestrator-prd.md) (REQ-075, REQ-078, REQ-079) · [Orchestrator Design](../design/paseo-bm-orchestrator.md) · [ADR-005](ADR-005-manager-as-agent.md) (agents belong to the user) · [ADR-007](ADR-007-dashboard-trace-store.md) (trace store) · [ADR-010](ADR-010-plugin-hosted-agent-tools.md) (MCP tools with no side effects — unchanged) · [ADR-012](ADR-012-plugin-is-the-product.md) (the plugin creates roles) |

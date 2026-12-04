@@ -1,6 +1,7 @@
 /**
  * Which view the Beads Manager surface shows, and the hand-offs that open it
- * on a section or a project (autonomy design §A.12; REQ-040a, REQ-040b).
+ * on a section or on a workspace's mission (autonomy design §A.12; ADR-053
+ * decision 8).
  *
  * A surface takes no parameter, and a Command Center context can open a
  * surface but cannot pass it anything, so the surface keeps its view as state
@@ -10,50 +11,32 @@
  * Pure: no React, no React Native, no JSX.
  */
 
-import type { ProjectTab } from "./work-model";
 import { createSlot, type Slot } from "./slot";
 
 /**
- * The views of the Beads Manager surface (autonomy design §A.12, change-014
- * outcome 5): the Inbox is the home; `missions` is the Missions section
- * (`missions.tsx`, missions design §10.1); `projects` is the list of projects, and
- * `project-overview`, `project-requests` and `project-beads` a project's page
- * opened on that tab (`work.tsx`); `settings` and `tools` are those sections.
- * Insights is no section any more: its figures are a project's Metrics tab.
+ * The views of the Beads Manager surface (ADR-053 decision 8): the Inbox is
+ * the home; `missions` is the Missions section (`missions.tsx`, missions
+ * design §10.1), where a mission's page lists its requests and each
+ * repository's beads; `settings` is Settings, which holds Tools & skills as
+ * one of its sections.
  */
-export type SurfaceView = "inbox" | "missions" | "projects" | "project-overview" | "project-requests" | "project-beads" | "settings" | "tools";
+export type SurfaceView = "inbox" | "missions" | "settings";
 
 /** Where the surface opens: the Inbox (experience concept §3). */
 export const SURFACE_HOME_VIEW: SurfaceView = "inbox";
 
-/** The five sections, always in this order, with the view each one opens on (Missions between Inbox and Projects, missions design §10.1). */
+/** The sections, always in this order, with the view each one opens on. */
 export const SURFACE_SECTIONS = [
   { key: "inbox", label: "Inbox", home: "inbox" },
   { key: "missions", label: "Missions", home: "missions" },
-  { key: "projects", label: "Projects", home: "projects" },
   { key: "settings", label: "Settings", home: "settings" },
-  { key: "tools", label: "Tools & skills", home: "tools" },
 ] as const satisfies ReadonlyArray<{ key: string; label: string; home: SurfaceView }>;
 
 export type SurfaceSection = (typeof SURFACE_SECTIONS)[number]["key"];
 
-/** The section a view belongs to: the one its tab shows as selected. */
+/** The section a view belongs to: the one its tab shows as selected. Every view is its section's own screen. */
 export function sectionOf(view: SurfaceView): SurfaceSection {
-  switch (view) {
-    case "inbox":
-      return "inbox";
-    case "missions":
-      return "missions";
-    case "projects":
-    case "project-overview":
-    case "project-requests":
-    case "project-beads":
-      return "projects";
-    case "settings":
-      return "settings";
-    case "tools":
-      return "tools";
-  }
+  return view;
 }
 
 /** The view a section's tab opens. */
@@ -61,42 +44,42 @@ export function sectionHomeOf(section: SurfaceSection): SurfaceView {
   return SURFACE_SECTIONS.find((entry) => entry.key === section)!.home;
 }
 
-/** The project page's tab a view opens on; null for a view that is not a project's page. */
-export function projectTabOf(view: SurfaceView): ProjectTab | null {
-  switch (view) {
-    case "project-overview":
-      return "overview";
-    case "project-requests":
-      return "requests";
-    case "project-beads":
-      return "beads";
-    default:
-      return null;
-  }
-}
+/** A section of Settings a hand-off can open Settings on: Tools & skills (`settings-section.tsx`). */
+export type SettingsPart = "tools";
 
-/** Where ← leads from a view; `null` on a section's own screen, which the tabs reach. */
-export function backOf(view: SurfaceView): SurfaceView | null {
-  return projectTabOf(view) === null ? null : "projects";
+/**
+ * What a hand-off may name: a section of today, or `tools`, the view of the
+ * retired Tools & skills screen (ADR-053 decision 8), which a hand-off queued
+ * before it went may still carry.
+ */
+export type SectionRequest = SurfaceSection | "tools";
+
+/** Where the surface opens for a hand-off: its view, and the part of Settings to bring into sight. */
+export interface SurfaceOpening {
+  view: SurfaceView;
+  settingsPart: SettingsPart | null;
 }
 
 /**
- * What each ← says to a screen reader: where it leads (delta 20260918f F4,
- * owner decision Q6 a). `null` where there is no ←.
+ * Where a hand-off or a tab opens the surface. A section opens on its own
+ * view; the retired `tools` view opens Settings on its Tools & skills section
+ * instead of breaking; any other name opens the home (the Inbox).
  */
-export function backLabelOf(view: SurfaceView): string | null {
-  return backOf(view) === "projects" ? "Back to Projects" : null;
+export function openingOf(request: string): SurfaceOpening {
+  if (request === "tools") return { view: "settings", settingsPart: "tools" };
+  const section = SURFACE_SECTIONS.find((entry) => entry.key === request);
+  return { view: section === undefined ? SURFACE_HOME_VIEW : section.home, settingsPart: null };
 }
 
-/** The section a Command Center item asked for; one per loaded client bundle, like `projectRequests`. */
-export const sectionRequests: Slot<SurfaceSection> = createSlot<SurfaceSection>();
+/** The section a Command Center item asked for; one per loaded client bundle. */
+export const sectionRequests: Slot<SectionRequest> = createSlot<SectionRequest>();
 
 /** Body of a Command Center item that opens the surface on one section (the Inbox). */
 export function selectSectionFromCommandCenter(
   context: { openSurface(id: string): void },
   surfaceId: string,
-  section: SurfaceSection,
-  requests: Slot<SurfaceSection> = sectionRequests,
+  section: SectionRequest,
+  requests: Slot<SectionRequest> = sectionRequests,
 ): void {
   requests.put(section);
   context.openSurface(surfaceId);
@@ -111,20 +94,83 @@ export function openNewMissionFromCommandCenter(context: { openSurface(id: strin
   selectSectionFromCommandCenter(context, surfaceId, "missions");
 }
 
-/** How often the per-workspace figures are refreshed while the Projects list shows. */
+/** How often the Inbox re-reads the per-workspace figures (`workspaces.overview`) while it is quiet. */
 export const OVERVIEW_POLL_MS = 10_000;
 
-/**
- * Whether the surface reads the per-workspace figures (`workspaces.overview`,
- * which touches every workspace's bead store) and how often. Only the Projects
- * list shows them (delta 20260918f F5).
- */
-export function overviewPolling(view: SurfaceView): { enabled: boolean; refetchInterval: number | false } {
-  return view === "projects" ? { enabled: true, refetchInterval: OVERVIEW_POLL_MS } : { enabled: false, refetchInterval: false };
+// ---------------------------------------------------------------------------
+// A workspace's mission (ADR-053 decision 8): the Beads header button, the
+// Beads composer pill and the Command Center's "Open Beads mission" open the
+// mission page of the mission that owns the workspace — on its beads, for the
+// first two —, or the Missions list when no mission does.
+// ---------------------------------------------------------------------------
+
+/** Which part of a mission's page a hand-off opens: its beads (and requests), or the whole page. */
+export type MissionPart = "beads" | null;
+
+/** A workspace whose mission was asked for. */
+export interface MissionRequest {
+  workspaceId: string;
+  part: MissionPart;
 }
 
-/** The workspace whose project page a Command Center item asked for; one per loaded client bundle, like `launchRequests`. */
-export const projectRequests: Slot<string> = createSlot<string>();
+/** The workspace whose mission a header button, a pill or a Command Center item asked for; one per loaded client bundle. */
+export const missionRequests: Slot<MissionRequest> = createSlot<MissionRequest>();
+
+/** Queues a workspace's mission and opens the Beads Manager surface, which resolves it (`missionOfWorkspace`). */
+export function openMissionOfWorkspace(
+  context: { openSurface(id: string): void },
+  surfaceId: string,
+  workspaceId: string,
+  part: MissionPart,
+  requests: Slot<MissionRequest> = missionRequests,
+): void {
+  requests.put({ workspaceId, part });
+  context.openSurface(surfaceId);
+}
+
+/** Body of the workspace Command Center item "Open Beads mission": the mission page of the workspace's mission. */
+export function selectMissionFromCommandCenter(
+  context: { workspace: { id: string }; openSurface(id: string): void },
+  surfaceId: string,
+  requests: Slot<MissionRequest> = missionRequests,
+): void {
+  openMissionOfWorkspace(context, surfaceId, context.workspace.id, null, requests);
+}
+
+/**
+ * What the Missions section opens once the surface resolved a request: a
+ * mission's page (on `part`), or the list when `missionId` is null. One per
+ * loaded client bundle; `missions.tsx` takes it, like `newMissionRequests`.
+ */
+export const missionPageRequests: Slot<{ missionId: string | null; part: MissionPart }> = createSlot<{ missionId: string | null; part: MissionPart }>();
+
+/** A mission as `missionOfWorkspace` reads it: `missions.list`'s summary, in the list's order. */
+export interface MissionOwner {
+  missionId: string;
+  state: "open" | "closed";
+  repos: ReadonlyArray<{ workspaceId: string }>;
+}
+
+/**
+ * The mission that owns a workspace; null when none does. In order:
+ * the mission's own workspace (its folder is `…/Mission-List/<missionId>`,
+ * missions design §3.1, ADR-034); then a mission whose repositories hold the
+ * workspace, or the repository a placement or lane nests under
+ * (`traces.workspaces`'s `placements`, delivery line design §3.1). An open
+ * mission comes before a closed one; among each, the list's order (newest
+ * first) decides. Pure.
+ */
+export function missionOfWorkspace(
+  workspaceId: string,
+  input: { missions: readonly MissionOwner[]; placements?: Readonly<Record<string, string>>; directory?: string | null },
+): string | null {
+  const folder = input.directory?.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
+  const own = input.missions.find((mission) => mission.missionId === folder);
+  if (own !== undefined) return own.missionId;
+  const repo = input.placements?.[workspaceId] ?? workspaceId;
+  const holding = input.missions.filter((mission) => mission.repos.some((entry) => entry.workspaceId === repo || entry.workspaceId === workspaceId));
+  return (holding.find((mission) => mission.state === "open") ?? holding[0])?.missionId ?? null;
+}
 
 /**
  * How a slash command says something back to the user.
@@ -141,90 +187,12 @@ export const projectRequests: Slot<string> = createSlot<string>();
  */
 export const launcherNotices: Slot<string> = createSlot<string>();
 
-/** Body of the workspace Command Center item "Open Beads project": the surface opens on this workspace's project page. */
-export function selectProjectFromCommandCenter(
-  context: { workspace: { id: string }; openSurface(id: string): void },
-  surfaceId: string,
-  requests: Slot<string> = projectRequests,
-): void {
-  requests.put(context.workspace.id);
-  context.openSurface(surfaceId);
-}
-
-/**
- * Title of a project's page. A workspace is usually named after its first
- * chat ("Build bva terminal UI…"), which does not say which repository the
- * beads come from, so the project is named too.
- */
-export function screenTitleOf(label: string, project: string): string {
-  return project === "" || project === label ? label : `${label} · ${project}`;
-}
-
-export interface StoredWorkspace {
-  workspaceId: string;
-  state: "live" | "archived" | "orphaned" | "unknown";
-  lastKnownName: string | null;
-  lastKnownDirectory: string | null;
-  lastSeenAt: string | null;
-  bytes: number;
-}
-
-/** A workspace Paseo no longer lists that still has request history. */
-export interface ClosedWorkspace {
-  workspaceId: string;
-  label: string;
-  detail: string;
-  /** `orphaned`: removed from Paseo, so its history can be moved onto a workspace that exists. */
-  state: StoredWorkspace["state"];
-}
-
-/**
- * Workspaces with trace history that Projects does not list any more — archived
- * or removed from Paseo — newest activity first. Their history stays on disk,
- * so this is how it is reached again; the project page of a closed workspace
- * offers to delete it, or, once the project is reopened (a new workspace id),
- * to move it onto the new workspace.
- */
-export function closedWorkspaces(stored: readonly StoredWorkspace[], listedIds: readonly string[]): ClosedWorkspace[] {
-  const listed = new Set(listedIds);
-  return stored
-    .filter((entry) => !listed.has(entry.workspaceId) && entry.state !== "unknown")
-    .sort((a, b) => ((a.lastSeenAt ?? "") < (b.lastSeenAt ?? "") ? 1 : -1))
-    .map((entry) => ({
-      workspaceId: entry.workspaceId,
-      label: entry.lastKnownName ?? entry.workspaceId,
-      detail: [
-        entry.state === "archived" ? "archived" : "no longer in Paseo",
-        entry.lastKnownDirectory,
-        entry.lastSeenAt === null ? null : `last active ${entry.lastSeenAt.slice(0, 10)}`,
-        `${Math.max(1, Math.round(entry.bytes / 1024))} KB of history`,
-      ]
-        .filter((part) => part !== null)
-        .join(" · "),
-      state: entry.state,
-    }));
-}
-
-/**
- * The workspace a project page shows, and whether Paseo still lists it: a
- * closed one (archived or removed) has history only, which its Requests tab
- * offers to delete or move (autonomy design §A.12, as built).
- */
-export interface SurfaceWorkspace {
-  id: string;
-  label: string;
-  /** Set for a workspace Paseo no longer lists. */
-  closed?: StoredWorkspace["state"];
-}
-
 // ---------------------------------------------------------------------------
 // The "Beads" tab of a workspace (delta 20260918e §4.1): one entry in the "+"
-// menu of the tab bar. It shows the workspace's project page (Projects), opened on
-// its Beads, since a workspace panel cannot open the surface.
+// menu of the tab bar. It shows the beads and requests of the workspace's
+// mission (ADR-053 decision 8), since a workspace panel cannot open the
+// surface.
 // ---------------------------------------------------------------------------
 
 /** Workspace panel id; Paseo lists every workspace panel in the "+" menu. */
 export const BEADS_TAB_PANEL_ID = "bm-beads";
-
-/** The project page's tab a new "Beads" tab opens on (owner decision Q2). */
-export const BEADS_TAB_INITIAL: ProjectTab = "beads";

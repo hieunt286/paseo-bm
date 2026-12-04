@@ -3,17 +3,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reconstructTraces, type AgentFacts } from "../plugin/server/traces";
-import { TIMING_BASIS, agentTiming, beadActionsOf, managerTurns, totalMsOf } from "../plugin/server/trace-timing";
-import { agentTokenFiguresOf, summariseUsage, usageOfTrace } from "../plugin/server/trace-usage";
-import { detail, paginate, skillsOf, subAgentTracesOf, summarise, userMessagesOf } from "../plugin/server/trace-views";
+import { beadActionsOf, totalMsOf } from "../plugin/server/trace-timing";
+import { summariseUsage, usageByModelOf, usageOfAgent, usageOfTrace } from "../plugin/server/trace-usage";
+import { paginate, summarise, userMessagesOf } from "../plugin/server/trace-views";
 import { priceUsage } from "../plugin/server/cost";
-import { handleTracesAgents, handleTracesGet, handleTracesList } from "../plugin/server/dashboard-rpc";
-import { createCompactionStore } from "../plugin/server/compaction-store";
+import { handleTracesList } from "../plugin/server/dashboard-rpc";
 import type { DashboardPaseo } from "../plugin/server/paseo-directory";
-import { appendRecord, clearTraceStoreCache, writeWorkspaceMeta } from "../plugin/server/trace-store";
+import { appendRecord, clearTraceStoreCache } from "../plugin/server/trace-store";
 import { clearBeadsCache } from "../plugin/server/beads-store";
-import { inferWorkflowSteps } from "../plugin/server/workflow-steps";
-import { CONTEXT_TREND_MAX, TRACE_STORE_SCHEMA_VERSION, tracesAgentsRpc, type TraceRecord } from "../plugin/shared/contracts";
+import { TRACE_STORE_SCHEMA_VERSION, type TraceRecord } from "../plugin/shared/contracts";
 import { fakePaseo } from "./helpers/fake-paseo";
 
 /**
@@ -133,46 +131,12 @@ describe("timing", () => {
   it("measures the total from the request to the last activity", () => {
     const { trace: built } = trace(baseRecords(), [agent({ id: "w1" })]);
     expect(totalMsOf(built)).toBe(600_000);
-    expect(TIMING_BASIS).toContain("waiting for you to answer");
   });
 
   it("returns null while anything is still running, instead of measuring against now", () => {
-    const { trace: built, agents } = trace(baseRecords(), [agent({ id: "w1", status: "running" })]);
+    const { trace: built } = trace(baseRecords(), [agent({ id: "w1", status: "running" })]);
     expect(built.state).toBe("running");
     expect(totalMsOf(built)).toBeNull();
-    expect(agentTiming("w1", "worker", built, agents).ms).toBeNull();
-  });
-
-  it("never turns a missing mark into zero", () => {
-    const { trace: built, agents } = trace(
-      [record({ sent: [msg("x")], startedAt: null, endedAt: "2026-09-16T10:00:20.000Z" })],
-      [],
-    );
-    const turns = managerTurns(built);
-    expect(turns[0]?.ms).toBe(20_000);
-    const orphanTiming = agentTiming("nobody", "worker", built, agents);
-    expect(orphanTiming.ms).toBeNull();
-    expect(orphanTiming.startedAt).toBeNull();
-  });
-
-  it("ends a Worker at its finished report and a Reviewer at its last review", () => {
-    const records = [
-      ...baseRecords(),
-      record({
-        agentId: "rev-1",
-        role: "reviewer",
-        turnId: "rev-turn",
-        at: "2026-09-16T10:08:00.000Z",
-        sent: [msg("review batch-1", "2026-09-16T10:06:00.000Z")],
-        reviews: [{ agentId: "rev-1", at: "2026-09-16T10:07:00.000Z", batchId: "batch-1", verdict: "approved", blockingCount: null }],
-      }),
-    ];
-    const { trace: built, agents } = trace(records, [
-      agent({ id: "w1" }),
-      agent({ id: "rev-1", role: "reviewer", parentAgentId: "w1", createdAt: "2026-09-16T10:05:00.000Z" }),
-    ]);
-    expect(agentTiming("w1", "worker", built, agents).ms).toBe(590_000);
-    expect(agentTiming("rev-1", "reviewer", built, agents).ms).toBe(120_000);
   });
 });
 
@@ -347,7 +311,7 @@ describe("bead actions and confidence", () => {
   });
 });
 
-describe("usage and sub-agents", () => {
+describe("usage", () => {
   it("sums tokens and leaves the price to WP-209", () => {
     const usage = { inputTokens: 10, cachedInputTokens: 5, outputTokens: 2, costUsd: null, costBasis: "unavailable" as const, model: "claude-opus-5", pricesUpdatedAt: null };
     const records = [
@@ -428,17 +392,12 @@ describe("usage and sub-agents", () => {
       expect(notice).toBe("Cost excludes 403000 tokens from models without a price: gpt-5.6-sol.");
     });
 
-    it("makes the total equal the sum of the per-agent costs the detail shows, and shows the notice", () => {
+    it("makes the total equal the sum of the per-agent costs, and the row shows the notice", () => {
       const { trace: built, agents } = mixed(true);
-      const shown = detail(built, {
-        agents,
-        workspaceState: "live",
-        reassignedFrom: null,
-        priceUsage,
-        lookupBeads: () => ({ found: [], missing: [] }),
-      });
-      const perAgent = shown.usageByAgent.reduce((sum, entry) => sum + (entry.usage.costUsd ?? 0), 0);
-      expect(shown.usageByAgent.length).toBeGreaterThanOrEqual(2);
+      const shown = summarise(built, { agents, workspaceState: "live", reassignedFrom: null, priceUsage });
+      const agentIds = [...new Set(built.records.map((entry) => entry.agentId))];
+      const perAgent = agentIds.reduce((sum, agentId) => sum + (usageOfAgent(built, agentId, priceUsage).costUsd ?? 0), 0);
+      expect(agentIds.length).toBeGreaterThanOrEqual(2);
       expect(shown.usage.costUsd).toBe(perAgent);
       expect(shown.notices).toContain("Cost excludes 403000 tokens from models without a price: gpt-5.6-sol.");
     });
@@ -490,7 +449,7 @@ describe("usage and sub-agents", () => {
     });
   });
 
-  describe("what each agent ran on, and tokens by model (delta 20260918 §4.3)", () => {
+  describe("tokens by model (delta 20260918 §4.3)", () => {
     const tokens = (model: string | null, inputTokens: number) => ({
       inputTokens,
       cachedInputTokens: 0,
@@ -503,58 +462,9 @@ describe("usage and sub-agents", () => {
     const ran = (model: string | null, thinkingOptionId: string | null, modeId: string | null) => ({ model, thinkingOptionId, modeId });
     const workerTurn = (n: number, overrides: Partial<TraceRecord>) =>
       record({ agentId: "w1", role: "worker", turnId: `w-${n}`, at: `2026-09-16T10:1${n}:00.000Z`, ...overrides });
-    const show = (records: TraceRecord[], agents: AgentFacts[] = [agent({ id: "w1" })]) => {
-      const built = trace(records, agents);
-      return detail(built.trace, {
-        agents: built.agents,
-        workspaceState: "live",
-        reassignedFrom: null,
-        priceUsage,
-        lookupBeads: () => ({ found: [], missing: [] }),
-      });
-    };
-    const rowsOf = (shown: ReturnType<typeof show>, agentId: string) =>
-      shown.usageByAgent.find((entry) => entry.agentId === agentId)?.runtime;
-
-    it("one row per combination, with its turns, in the order first seen", () => {
-      const shown = show([
-        record({ sent: [msg("x")] }),
-        workerTurn(1, { usage: tokens("claude-opus-5", 10), runtime: ran("claude-opus-5", null, "bypassPermissions") }),
-        workerTurn(2, { usage: tokens("claude-opus-5", 10), runtime: ran("claude-opus-5", "high", "bypassPermissions") }),
-        workerTurn(3, { usage: tokens("claude-opus-5", 10), runtime: ran("claude-opus-5", null, "bypassPermissions") }),
-        workerTurn(4, { usage: tokens("claude-opus-5", 10), runtime: ran("claude-opus-5", null, "bypassPermissions") }),
-      ]);
-
-      expect(rowsOf(shown, "w1")).toEqual([
-        { model: "claude-opus-5", thinkingOptionId: null, modeId: "bypassPermissions", recorded: true, turns: 3 },
-        { model: "claude-opus-5", thinkingOptionId: "high", modeId: "bypassPermissions", recorded: true, turns: 1 },
-      ]);
-    });
-
-    it("an old turn keeps the model it recorded; only thinking and mode are unknown", () => {
-      const shown = show([
-        record({ sent: [msg("x")] }),
-        workerTurn(1, { usage: tokens("claude-opus-5", 10) }),
-        workerTurn(2, { usage: tokens("claude-opus-5", 10) }),
-        workerTurn(3, {}),
-      ]);
-
-      expect(rowsOf(shown, "w1")).toEqual([
-        { model: "claude-opus-5", thinkingOptionId: null, modeId: null, recorded: false, turns: 2 },
-        { model: null, thinkingOptionId: null, modeId: null, recorded: false, turns: 1 },
-      ]);
-    });
-
-    it("the Manager gets its rows too", () => {
-      const shown = show([record({ sent: [msg("x")], usage: tokens("claude-opus-5", 5), runtime: ran("claude-opus-5", null, "bypassPermissions") })], []);
-
-      expect(rowsOf(shown, MANAGER)).toEqual([
-        { model: "claude-opus-5", thinkingOptionId: null, modeId: "bypassPermissions", recorded: true, turns: 1 },
-      ]);
-    });
 
     it("tokens by model add up to the request's tokens, and their money to its cost", () => {
-      const shown = show(
+      const built = trace(
         [
           record({ sent: [msg("x")], usage: tokens("claude-opus-5", 1_000_000), runtime: ran("claude-opus-5", null, "bypassPermissions") }),
           workerTurn(1, { usage: tokens("claude-opus-5", 1_000_000) }),
@@ -562,14 +472,15 @@ describe("usage and sub-agents", () => {
         ],
         [agent({ id: "w1" }), agent({ id: "r1", role: "reviewer", parentAgentId: "w1", batchIdLabel: "b1" })],
       );
+      const total = usageOfTrace(built.trace, priceUsage).usage;
 
-      const byModel = shown.usageByModel ?? [];
+      const byModel = usageByModelOf(built.trace, priceUsage);
       expect(byModel.map((entry) => entry.model)).toEqual(["claude-opus-5", "gpt-5.6-sol"]);
-      expect(byModel.reduce((sum, entry) => sum + entry.usage.inputTokens, 0)).toBe(shown.usage.inputTokens);
+      expect(byModel.reduce((sum, entry) => sum + entry.usage.inputTokens, 0)).toBe(total.inputTokens);
       expect(byModel[0]!.usage).toMatchObject({ costUsd: 10, costBasis: "estimated" });
       // No price for the Codex model: tokens only.
       expect(byModel[1]!.usage).toMatchObject({ inputTokens: 300_000, costUsd: null });
-      expect(shown.usage.costUsd).toBe(byModel.reduce((sum, entry) => sum + (entry.usage.costUsd ?? 0), 0));
+      expect(total.costUsd).toBe(byModel.reduce((sum, entry) => sum + (entry.usage.costUsd ?? 0), 0));
     });
 
     it("a summary splits its tokens by role and model, and the parts add up (REQ-058e)", () => {
@@ -600,28 +511,9 @@ describe("usage and sub-agents", () => {
       expect(notice).toBeNull();
     });
   });
-
-  it("counts provider sub-agent traces per agent", () => {
-    const records = [
-      record({ sent: [msg("x")] }),
-      record({
-        agentId: "w1",
-        role: "worker",
-        at: "2026-09-16T10:10:00.000Z",
-        evidence: [
-          { kind: "agent", detail: "general — review", agentId: "w1", at: "2026-09-16T10:09:00.000Z" },
-          { kind: "agent", detail: "general — review", agentId: "w1", at: "2026-09-16T10:09:30.000Z" },
-        ],
-      }),
-    ];
-    const { trace: built } = trace(records, [agent({ id: "w1" })]);
-    expect(subAgentTracesOf(built)).toEqual([
-      { agentId: "w1", subAgentType: "general", description: "review", count: 2 },
-    ]);
-  });
 });
 
-describe("summary and detail", () => {
+describe("summary", () => {
   it("builds a row with the excerpt, counts and workspace state", () => {
     const { trace: built, agents } = trace(baseRecords(), [agent({ id: "w1" })]);
     const summary = summarise(built, { agents, workspaceState: "archived", reassignedFrom: null });
@@ -637,62 +529,7 @@ describe("summary and detail", () => {
     expect(summary.durationMs).toBe(600_000);
   });
 
-  it("assembles detail with bead status, the timing basis and a missing-bead notice", () => {
-    const records = [
-      record({ sent: [msg("thêm màn hình báo cáo")] }),
-      record({
-        agentId: "w1",
-        role: "worker",
-        at: "2026-09-16T10:10:00.000Z",
-        sent: [msg("Your task\nrequestId: req-A", "2026-09-16T10:00:30.000Z")],
-        reports: [report({ beadsCreated: ["bm-here", "bm-gone"] })],
-      }),
-    ];
-    const { trace: built, agents } = trace(records, [agent({ id: "w1" })]);
-    const full = detail(built, {
-      agents,
-      workspaceState: "live",
-      reassignedFrom: null,
-      lookupBeads: (ids) => ({
-        found: ids.includes("bm-here") ? [{ id: "bm-here", title: "Here", status: "open" }] : [],
-        missing: ids.filter((id) => id !== "bm-here"),
-      }),
-    });
-    expect(full.beads).toEqual([
-      { id: "bm-here", title: "Here", statusNow: "open", action: "created", confidence: "exact", evidence: expect.any(Array) },
-      { id: "bm-gone", title: null, statusNow: null, action: "created", confidence: "exact", evidence: expect.any(Array) },
-    ]);
-    expect(full.notices.join(" ")).toContain("not in the workspace's bead store");
-    expect(full.timing.basis).toBe(TIMING_BASIS);
-    expect(full.sent.userRequest?.text).toBe("thêm màn hình báo cáo");
-    expect(full.sent.workerInitialPrompts[0]?.text).toContain("requestId: req-A");
-    expect(full.workflowSteps).toEqual([]);
-  });
-
-  it("does not take a plugin notice that opens a Worker turn for its initial prompt", () => {
-    const worker = (turnId: string, text: string, at: string) =>
-      record({ agentId: "w1", role: "worker", turnId, at, startedAt: at, endedAt: at, sent: [msg(text, at)] });
-    const records = [
-      record({ sent: [msg("thêm màn hình báo cáo")] }),
-      worker("turn-1", "Your task\nrequestId: req-A", "2026-09-16T10:00:30.000Z"),
-      worker(
-        "turn-2",
-        "BM-RESUME The provider is back; continue the request where you stopped.",
-        "2026-09-16T10:02:00.000Z",
-      ),
-      worker("turn-3", "BM-STOP The user asked every Beads Worker and Reviewer in this workspace to stop.", "2026-09-16T10:03:00.000Z"),
-    ];
-    const { trace: built, agents } = trace(records, [agent({ id: "w1" })]);
-    const full = detail(built, {
-      agents,
-      workspaceState: "live",
-      reassignedFrom: null,
-      lookupBeads: () => ({ found: [], missing: [] }),
-    });
-    expect(full.sent.workerInitialPrompts.map((message) => message.text)).toEqual(["Your task\nrequestId: req-A"]);
-  });
-
-  it("names a successor by its bm.handoffFrom label and holds it to its own checks, with no brief marker in its first message (autonomy design §G.6; live check F2)", () => {
+  it("holds a successor named by its bm.handoffFrom label to its own checks, with no brief marker in its first message (autonomy design §G.6; live check F2)", () => {
     const shell = (agentId: string, at: string) => ({ kind: "shell" as const, detail: "npm test", agentId, at, status: "completed", exitCode: 0 });
     const records = [
       record({ sent: [msg("thêm màn hình báo cáo")] }),
@@ -719,13 +556,11 @@ describe("summary and detail", () => {
     ];
     const facts = [agent({ id: "w1", replacedBy: "w2" }), agent({ id: "w2", createdAt: "2026-09-16T10:06:00.000Z", handoffFrom: "w1" })];
     const { trace: built, agents } = trace(records, facts);
-    const full = detail(built, { agents, workspaceState: "live", reassignedFrom: null, lookupBeads: () => ({ found: [], missing: [] }) });
-    expect(full.handoffs).toEqual([{ agentId: "w2", from: "w1" }]);
-    expect(full.verification).toMatchObject({ checks: "self-reported", unverified: true });
-    // Without the label the predecessor's run after the last edit counts, and the detail names no handoff.
+    const row = summarise(built, { agents, workspaceState: "live", reassignedFrom: null });
+    expect(row.verification).toMatchObject({ checks: "self-reported", unverified: true });
+    // Without the label the predecessor's run after the last edit counts.
     const plain = trace(records, [agent({ id: "w1" }), agent({ id: "w2", createdAt: "2026-09-16T10:06:00.000Z" })]);
-    const unlabelled = detail(plain.trace, { agents: plain.agents, workspaceState: "live", reassignedFrom: null, lookupBeads: () => ({ found: [], missing: [] }) });
-    expect(unlabelled.handoffs).toBeUndefined();
+    const unlabelled = summarise(plain.trace, { agents: plain.agents, workspaceState: "live", reassignedFrom: null });
     expect(unlabelled.verification).toMatchObject({ checks: "detected", unverified: false });
   });
 });
@@ -791,78 +626,6 @@ describe("read RPC handlers", () => {
     expect(result.traces.length).toBeLessThanOrEqual(50);
   });
 
-  it("gets one trace by id and fails a missing id with the coded error", async () => {
-    await seed();
-    const paseo = daemonWith([
-      { id: "w1", workspaceId: WS, status: "idle", createdAt: "2026-09-16T10:00:10.000Z", provider: "bm-worker", labels: { "bm.role": "worker", "bm.requestId": "req-A" } },
-    ]);
-    const listed = await handleTracesList({ workspaceId: WS }, paseo);
-    const traceId = listed.traces[0]!.traceId;
-
-    const got = await handleTracesGet({ workspaceId: WS, traceId }, paseo);
-    expect(got.trace.traceId).toBe(traceId);
-    expect(got.trace.timing.basis).toBe(TIMING_BASIS);
-
-    await expect(handleTracesGet({ workspaceId: WS, traceId: "req:nope" }, paseo)).rejects.toThrow(
-      /E_TRACE_NOT_FOUND/,
-    );
-  });
-
-  it("leaves the plugin's own /compact out of what the owner typed, read live from the Worker's timeline (autonomy design §G.5)", async () => {
-    await seed();
-    // The send log of the data folder the trace store lives in.
-    createCompactionStore(home, { now: () => new Date("2026-09-16T10:05:00.000Z") }).logSend("w1", "/compact", "cmp-1");
-    const typed = (text: string) => ({ type: "user_message", text, messageId: "m", clientMessageId: "c" });
-    const paseo = fakePaseo<DashboardPaseo>({
-      agents: [{ id: "w1", workspaceId: WS, status: "idle", createdAt: "2026-09-16T10:00:10.000Z", provider: "bm-worker", labels: { "bm.role": "worker", "bm.requestId": "req-A" } }],
-      workspaces: [{ id: WS, directory: workspace }],
-      timelines: {
-        w1: [
-          { item: typed("/compact"), timestamp: "2026-09-16T10:05:01.000Z" },
-          { item: typed("use the contract only"), timestamp: "2026-09-16T10:06:00.000Z" },
-        ],
-      },
-    }).paseo;
-    const traceId = (await handleTracesList({ workspaceId: WS }, paseo)).traces[0]!.traceId;
-    const { trace: got } = await handleTracesGet({ workspaceId: WS, traceId }, paseo);
-    expect(got.userMessages.map((message) => message.text)).toEqual(["use the contract only"]);
-  });
-
-  it("reads absolute file evidence against the workspace directory in the workflow table (delta 20260917-workflow-skills §5.5)", async () => {
-    const location = { tracesDir: join(home, "traces") };
-    const [manager, worker] = baseRecords();
-    await appendRecord(location, manager!);
-    await appendRecord(location, {
-      ...worker!,
-      evidence: [{ kind: "file", detail: join(workspace, "docs", "design", "x.md"), agentId: "w1", at: "2026-09-16T10:05:00.000Z" }],
-    });
-    clearTraceStoreCache();
-    const paseo = daemonWith([
-      { id: "w1", workspaceId: WS, status: "idle", createdAt: "2026-09-16T10:00:10.000Z", provider: "bm-worker", labels: { "bm.role": "worker", "bm.requestId": "req-A" } },
-    ]);
-    const traceId = (await handleTracesList({ workspaceId: WS }, paseo)).traces[0]!.traceId;
-    const steps = (await handleTracesGet({ workspaceId: WS, traceId }, paseo)).trace.workflowSteps;
-    expect(steps.find((row) => row.step === "design")).toMatchObject({ status: "done", confidence: "inferred" });
-    expect(steps.find((row) => row.step === "implement")?.status).not.toBe("done");
-  });
-
-  it("uses the store's last known directory for the workflow table when Paseo no longer lists the workspace (review bm-wp-220-nvk.1)", async () => {
-    const location = { tracesDir: join(home, "traces") };
-    const [manager, worker] = baseRecords();
-    await appendRecord(location, manager!);
-    await appendRecord(location, {
-      ...worker!,
-      evidence: [{ kind: "file", detail: join(workspace, "docs", "design", "x.md"), agentId: "w1", at: "2026-09-16T10:05:00.000Z" }],
-    });
-    writeWorkspaceMeta(location, WS, { lastKnownName: "repo", lastKnownDirectory: workspace, lastSeenAt: "2026-09-16T10:10:00.000Z" });
-    clearTraceStoreCache();
-    // The Worker is still listed; its workspace no longer is.
-    const gone = daemonWith([{ id: "w1", workspaceId: WS, status: "idle", createdAt: "2026-09-16T10:00:10.000Z", provider: "bm-worker", labels: { "bm.role": "worker", "bm.requestId": "req-A" } }], []);
-    const traceId = (await handleTracesList({ workspaceId: WS }, gone)).traces[0]!.traceId;
-    const steps = (await handleTracesGet({ workspaceId: WS, traceId }, gone)).trace.workflowSteps;
-    expect(steps.find((row) => row.step === "design")).toMatchObject({ status: "done", confidence: "inferred" });
-  });
-
   it("survives an agents.list failure by reporting no agents rather than throwing", async () => {
     await seed();
     const fake = fakePaseo<DashboardPaseo>({ workspaces: [{ id: WS, directory: workspace }] });
@@ -921,56 +684,19 @@ describe("a report belongs to the request it names", () => {
   });
 });
 
-/**
- * WP-214 F-3: the Worker reported `beadsUpdated: repo-cv6`, but the bead store
- * still showed repo-cv6's creation time, from before the request. The screen
- * must not repeat that claim as exact.
- */
-describe("a reported update the bead store contradicts", () => {
-  it("is downgraded to unknown and named in a notice", () => {
-    const records = [
-      record({ requestId: "req-A", sent: [msg("làm việc A")] }),
-      record({
-        agentId: "w1",
-        role: "worker",
-        at: "2026-09-16T10:10:00.000Z",
-        requestId: "req-A",
-        reports: [report({ requestId: "req-A", beadsUpdated: ["bm-old", "bm-new"] })],
-      }),
-    ];
-    const { trace: built, agents } = trace(records, [agent({ id: "w1" })]);
-    const full = detail(built, {
-      agents,
-      workspaceState: "live",
-      reassignedFrom: null,
-      lookupBeads: () => ({
-        found: [
-          { id: "bm-old", title: null, status: "open", updatedAt: "2026-09-15T00:00:00.000Z" },
-          { id: "bm-new", title: null, status: "open", updatedAt: "2026-09-16T10:05:00.000Z" },
-        ],
-        missing: [],
-      }),
-    });
-    const updated = full.beads.filter((bead) => bead.action === "updated");
-    expect(updated.find((bead) => bead.id === "bm-old")?.confidence).toBe("unknown");
-    expect(updated.find((bead) => bead.id === "bm-new")?.confidence).toBe("exact");
-    expect(full.notices.join(" ")).toContain("unchanged in the bead store since this request began: bm-old");
-  });
-});
-
-describe("the request shown in the detail", () => {
+describe("the request shown in the row", () => {
   it("is the request text, not a report that happens to come first", () => {
     const records = [
       record({ turnId: "t0", at: "2026-09-16T09:59:00.000Z", sent: [msg("BM-REPORT\nrequestId: req-A\nphase: received", "2026-09-16T09:59:00.000Z")] }),
       record({ turnId: "t1", sent: [msg("thêm docstring cho format_date")] }),
     ];
     const { trace: built, agents } = trace(records, []);
-    const full = detail(built, { agents, workspaceState: "live", reassignedFrom: null, lookupBeads: () => ({ found: [], missing: [] }) });
-    expect(full.sent.userRequest?.text).toBe("thêm docstring cho format_date");
+    const row = summarise(built, { agents, workspaceState: "live", reassignedFrom: null });
+    expect(row.excerpt).toBe("thêm docstring cho format_date");
   });
 });
 
-describe("user messages and skills in a trace", () => {
+describe("user messages in a trace", () => {
   it("lists only messages marked as the user's, never unmarked old ones", () => {
     const records = [
       record({ sent: [msg("x")] }),
@@ -988,207 +714,5 @@ describe("user messages and skills in a trace", () => {
     const { trace: built, agents } = trace(records, [agent({ id: "w1" })]);
     expect(userMessagesOf(built).map((message) => message.text)).toEqual(["typed by you"]);
     expect(summarise(built, { agents, workspaceState: "live", reassignedFrom: null }).userMessageCount).toBe(1);
-  });
-
-  it("lists each agent's skills once, oldest first", () => {
-    const skill = (detail: string, at: string) => ({ kind: "skill" as const, detail, agentId: "w1", at });
-    const records = [
-      record({ sent: [msg("x")] }),
-      record({
-        agentId: "w1",
-        role: "worker",
-        at: "2026-09-16T10:10:00.000Z",
-        evidence: [
-          skill("implementing-beads", "2026-09-16T10:05:00.000Z"),
-          skill("feature-workflow", "2026-09-16T10:01:00.000Z"),
-          skill("feature-workflow", "2026-09-16T10:06:00.000Z"),
-        ],
-      }),
-    ];
-    const { trace: built } = trace(records, [agent({ id: "w1" })]);
-    expect(skillsOf(built).map((entry) => entry.skill)).toEqual(["feature-workflow", "implementing-beads"]);
-    // Skill evidence is not a workflow step.
-    expect(inferWorkflowSteps(built).every((row) => row.evidence.every((entry) => entry.kind !== "skill"))).toBe(true);
-  });
-});
-
-/**
- * Autonomy design §G.2 Shown: `traces.agents` — each agent's tokens and
- * context, over one request or over its life, every turn read with the metric
- * module's `turnTokensOf` beside the agent's turn before it.
- */
-describe("tokens and context per agent (traces.agents)", () => {
-  const usage = (input: number, cached: number, extra: Partial<NonNullable<TraceRecord["usage"]>> = {}): NonNullable<TraceRecord["usage"]> => ({
-    inputTokens: input,
-    cachedInputTokens: cached,
-    outputTokens: 500,
-    costUsd: null,
-    costBasis: "unavailable",
-    model: null,
-    pricesUpdatedAt: null,
-    ...extra,
-  });
-  const claude = { model: "claude-opus-5", thinkingOptionId: null, modeId: "default" };
-  const codex = { model: "gpt-5.6-sol", thinkingOptionId: null, modeId: "full-access" };
-  const turn = (agentId: string, role: TraceRecord["role"], at: string, overrides: Partial<TraceRecord> = {}) =>
-    record({ agentId, role, turnId: `${agentId}-${at}`, at, startedAt: at, endedAt: at, ...overrides });
-
-  const manager1 = turn(MANAGER, "manager", "2026-09-16T10:00:00.000Z", {
-    runtime: claude,
-    usage: usage(1_000, 9_000, { contextUsed: 10_000, contextMax: 200_000 }),
-    toolCalls: 2,
-  });
-  const manager2 = turn(MANAGER, "manager", "2026-09-16T11:00:00.000Z", {
-    runtime: claude,
-    usage: usage(2_000, 18_000, { contextUsed: 30_000, contextMax: 200_000 }),
-    toolCalls: 1,
-  });
-  // Codex: its input holds its cached tokens, and it reports the last model call only.
-  const worker1 = turn("w1", "worker", "2026-09-16T10:05:00.000Z", { runtime: codex, usage: usage(50_000, 40_000), toolCalls: 3 });
-  const worker2 = turn("w1", "worker", "2026-09-16T10:09:00.000Z", {
-    runtime: codex,
-    usage: usage(70_000, 60_000),
-    toolCalls: 5,
-    evidence: [{ kind: "compaction", detail: "auto", agentId: "w1", at: "2026-09-16T10:08:00.000Z", trigger: "auto", preTokens: null }],
-  });
-  // Claude with its tool calls counted: the context is an estimate, tokens read ÷ (tool calls + 1).
-  const worker3 = turn("w2", "worker", "2026-09-16T11:05:00.000Z", { runtime: claude, usage: usage(1_000, 99_000), toolCalls: 4 });
-  const reviewer = turn("r1", "reviewer", "2026-09-16T10:07:00.000Z");
-
-  it("reads each turn by its provider: Codex's input alone and a lower bound, a reported context, an estimate, a turn without usage", () => {
-    const all = [worker3, reviewer, worker2, manager2, manager1, worker1];
-    expect(agentTokenFiguresOf(all)).toEqual([
-      {
-        agentId: MANAGER,
-        role: "manager",
-        turns: 2,
-        turnsWithUsage: 2,
-        tokensRead: 30_000,
-        lastCallTurns: 0,
-        contextTrend: [10_000, 30_000],
-        contextTurns: 2,
-        contextEstimated: 0,
-        contextPeak: 30_000,
-        contextMax: 200_000,
-        compactions: 0,
-      },
-      {
-        agentId: "w1",
-        role: "worker",
-        turns: 2,
-        turnsWithUsage: 2,
-        tokensRead: 120_000,
-        lastCallTurns: 2,
-        contextTrend: [50_000, 70_000],
-        contextTurns: 2,
-        contextEstimated: 2,
-        contextPeak: 70_000,
-        contextMax: null,
-        compactions: 1,
-      },
-      {
-        agentId: "w2",
-        role: "worker",
-        turns: 1,
-        turnsWithUsage: 1,
-        tokensRead: 100_000,
-        lastCallTurns: 0,
-        contextTrend: [20_000],
-        contextTurns: 1,
-        contextEstimated: 1,
-        contextPeak: 20_000,
-        contextMax: null,
-        compactions: 0,
-      },
-      {
-        agentId: "r1",
-        role: "reviewer",
-        turns: 1,
-        turnsWithUsage: 0,
-        tokensRead: 0,
-        lastCallTurns: 0,
-        contextTrend: [],
-        contextTurns: 0,
-        contextEstimated: 0,
-        contextPeak: null,
-        contextMax: null,
-        compactions: 0,
-      },
-    ]);
-  });
-
-  it("counts only the turns in scope and the agents kept, and takes the role from the agent list first", () => {
-    const all = [manager1, worker1, worker2, manager2, worker3];
-    const scoped = agentTokenFiguresOf(all, { scope: new Set([manager2, worker3]), roleOf: (id) => (id === "w2" ? "unknown" : undefined) });
-    expect(scoped.map((entry) => [entry.agentId, entry.role, entry.turns, entry.tokensRead, entry.contextTrend])).toEqual([
-      [MANAGER, "manager", 1, 20_000, [30_000]],
-      ["w2", "unknown", 1, 100_000, [20_000]],
-    ]);
-    expect(agentTokenFiguresOf(all, { keep: (id) => id === "w1" }).map((entry) => entry.agentId)).toEqual(["w1"]);
-  });
-
-  it("knows an OpenCode turn that repeated the counts of the agent's turn before it, even when that turn is out of scope", () => {
-    const opencode = { model: "openai/gpt-5", thinkingOptionId: null, modeId: null };
-    const first = turn("w3", "worker", "2026-09-16T12:00:00.000Z", { runtime: opencode, usage: usage(40_000, 10_000), toolCalls: 2 });
-    const repeated = turn("w3", "worker", "2026-09-16T12:05:00.000Z", { runtime: opencode, usage: usage(40_000, 10_000), toolCalls: 0 });
-    const [figures] = agentTokenFiguresOf([first, repeated], { scope: new Set([repeated]) });
-    expect(figures).toMatchObject({ turns: 1, turnsWithUsage: 1, tokensRead: 0, lastCallTurns: 1, contextTrend: [], contextTurns: 0 });
-  });
-
-  it("sends at most the newest points of a long trend, with its peak and count over the whole scope", () => {
-    const turns = Array.from({ length: CONTEXT_TREND_MAX + 6 }, (_, index) =>
-      turn(MANAGER, "manager", new Date(Date.parse("2026-09-16T10:00:00.000Z") + index * 60_000).toISOString(), {
-        runtime: claude,
-        usage: usage(1_000, 1_000, { contextUsed: index === 0 ? 150_000 : 1_000 * (index + 1), contextMax: 200_000 }),
-      }),
-    );
-    const [figures] = agentTokenFiguresOf(turns);
-    expect(figures!.contextTrend).toHaveLength(CONTEXT_TREND_MAX);
-    expect(figures!.contextTrend.at(-1)).toBe(30_000);
-    expect(figures!.contextTurns).toBe(CONTEXT_TREND_MAX + 6);
-    expect(figures!.contextPeak).toBe(150_000);
-    expect(tracesAgentsRpc.output.parse({ agents: [figures] }).agents).toHaveLength(1);
-  });
-
-  describe("the handler", () => {
-    const listed = (id: string, role: string, extra: Record<string, unknown> = {}) => ({
-      id,
-      workspaceId: WS,
-      status: "idle",
-      createdAt: "2026-09-16T10:00:10.000Z",
-      provider: `bm-${role}`,
-      labels: { "bm.role": role, ...(role === "manager" ? {} : { "bm.requestId": "req-A" }) },
-      ...extra,
-    });
-
-    async function seedTurns(): Promise<void> {
-      const location = { tracesDir: join(home, "traces") };
-      await appendRecord(location, { ...manager1, sent: [msg("add the report screen")] });
-      await appendRecord(location, { ...worker1, reports: [report({ phase: "received", at: worker1.at })] });
-      await appendRecord(location, { ...worker2, reports: [report({ at: worker2.at })] });
-      await appendRecord(location, { ...reviewer, requestId: "req-A" });
-      clearTraceStoreCache();
-    }
-
-    it("without a request: each agent Paseo lists and has not archived, over its life", async () => {
-      await seedTurns();
-      const paseo = daemonWith([listed(MANAGER, "manager"), listed("w1", "worker"), listed("r1", "reviewer", { archivedAt: "2026-09-17T00:00:00.000Z" })]);
-      const result = await handleTracesAgents({ workspaceId: WS }, paseo);
-      expect(result.agents.map((entry) => [entry.agentId, entry.role, entry.tokensRead])).toEqual([
-        [MANAGER, "manager", 10_000],
-        ["w1", "worker", 120_000],
-      ]);
-      expect(tracesAgentsRpc.output.parse(result).agents).toHaveLength(2);
-    });
-
-    it("with a request: every agent of it, listed or not; an unknown request fails with the coded error", async () => {
-      await seedTurns();
-      const paseo = daemonWith([listed("w1", "worker")]);
-      const traceId = (await handleTracesList({ workspaceId: WS }, paseo)).traces[0]!.traceId;
-      const result = await handleTracesAgents({ workspaceId: WS, traceId }, paseo);
-      expect(result.agents.map((entry) => entry.agentId)).toEqual(expect.arrayContaining([MANAGER, "w1"]));
-      expect(result.agents.find((entry) => entry.agentId === "w1")).toMatchObject({ turns: 2, lastCallTurns: 2, compactions: 1 });
-      await expect(handleTracesAgents({ workspaceId: WS, traceId: "req:nope" }, paseo)).rejects.toThrow(/E_TRACE_NOT_FOUND/);
-    });
   });
 });

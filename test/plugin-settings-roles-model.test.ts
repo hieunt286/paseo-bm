@@ -29,7 +29,6 @@ import {
   removeFallback,
   replaceFallback,
   reviewerFamilyNote,
-  roleBoundaryNote,
   roleDraftOf,
   roleFormView,
   roleRows,
@@ -40,6 +39,7 @@ import {
   saveSettingsInput,
   savedNotes,
   thinkingChoices,
+  type SetupRole,
 } from "../plugin/client/settings-roles-model";
 import { rolesSaveSettingsRpc } from "../plugin/shared/contracts";
 import type { FallbackSettings, RoleModelOption, RoleSetting, RolesOptions, RolesSettings } from "../plugin/shared/contracts";
@@ -50,8 +50,13 @@ import type { FallbackSettings, RoleModelOption, RoleSetting, RolesOptions, Role
  */
 
 describe("the roles Settings shows", () => {
-  it("are the four, each with its mark", () => {
-    expect(SETUP_ROLES.map((entry) => entry.mark)).toEqual(["request", "worker", "reviewer", "orchestrator"]);
+  it("are the three, each with its mark: no Orchestrator (ADR-053 decision 1)", () => {
+    expect(SETUP_ROLES.map((entry) => entry.mark)).toEqual(["request", "worker", "reviewer"]);
+    expect(SETUP_ROLES.map((entry) => [entry.role, entry.label])).toEqual([
+      ["manager", "Manager"],
+      ["worker", "Worker"],
+      ["reviewer", "Reviewer"],
+    ]);
   });
 });
 
@@ -120,7 +125,6 @@ describe("Roles & models", () => {
       setting({ role: "manager", thinkingOptionId: "high", modeId: "bypassPermissions" }),
       setting({ role: "worker", thinkingOptionId: "high" }),
       setting({ role: "reviewer", baseProvider: "codex", model: "gpt-5.6-sol", modeId: "auto" }),
-      setting({ role: "orchestrator", modeId: "default" }),
     ],
     fallback: null,
     warnings: ["Manager and Worker share the claude plan: if the Worker hits its limit, the Manager stops too."],
@@ -135,39 +139,33 @@ describe("Roles & models", () => {
         ["manager", "Manager", "request"],
         ["worker", "Worker", "worker"],
         ["reviewer", "Reviewer", "reviewer"],
-        ["orchestrator", "Orchestrator", "orchestrator"],
       ]);
       expect(rows.map((row) => row.text)).toEqual([
         "Claude · Opus 5 · thinking high · mode Bypass",
         "Claude · Opus 5 · thinking high",
         "Codex · GPT-5.6-Sol · thinking provider default · mode Auto",
-        "Claude · Opus 5 · thinking provider default · mode Default",
       ]);
       // Whatever order the server sends is the order shown.
       const reversed = { ...settings, roles: [...settings.roles].reverse() };
-      expect(roleRows(reversed, byProvider).map((row) => row.role)).toEqual(["orchestrator", "reviewer", "worker", "manager"]);
+      expect(roleRows(reversed, byProvider).map((row) => row.role)).toEqual(["reviewer", "worker", "manager"]);
     });
 
-    it("give the Orchestrator a fourth card with its own model, thinking and mode, and no fallback (orchestrator design §3.1)", () => {
+    it("leave out the retired Orchestrator an older server still lists, and keep each role's chain (ADR-053 decision 1)", () => {
       const worker: FallbackSettings = { role: "worker", policy: "ask", entries: [], patternsFromFile: false };
-      const withChains: RolesSettings = { ...settings, fallback: { manager: { ...worker, role: "manager" }, worker, reviewer: { ...worker, role: "reviewer" } } };
-      const rows = roleRows(withChains, byProvider);
-      expect(rows).toHaveLength(4);
-      // The three older roles keep their chains; the Orchestrator's row has none, so no "Add fallback" button.
+      // Written as a string: the shared role union may no longer name it.
+      const orchestrator = { ...setting({ role: "worker", modeId: "default" }), role: "orchestrator" as string, providerId: "bm-orchestrator" as string } as unknown as RoleSetting;
+      const older: RolesSettings = {
+        ...settings,
+        roles: [...settings.roles, orchestrator],
+        fallback: { manager: { ...worker, role: "manager" }, worker, reviewer: { ...worker, role: "reviewer" } },
+      };
+      const rows = roleRows(older, byProvider);
       expect(rows.map((row) => [row.role, row.fallback?.role ?? null])).toEqual([
         ["manager", "manager"],
         ["worker", "worker"],
         ["reviewer", "reviewer"],
-        ["orchestrator", null],
       ]);
-      expect(fallbackBlocks(withChains).map((block) => block.role)).toEqual(["manager", "worker", "reviewer"]);
-      // Its card is listed with the others.
-      expect(SETUP_ROLES.map((entry) => [entry.role, entry.label])).toEqual([
-        ["manager", "Manager"],
-        ["worker", "Worker"],
-        ["reviewer", "Reviewer"],
-        ["orchestrator", "Orchestrator"],
-      ]);
+      expect(fallbackBlocks(older).map((block) => block.role)).toEqual(["manager", "worker", "reviewer"]);
     });
 
     it("saves every card's settings through the existing RPC; the additional instructions are retired (autonomy design §B.8)", () => {
@@ -238,7 +236,7 @@ describe("Roles & models", () => {
   });
 
   describe("Edit form", () => {
-    const form = (role: RoleSetting["role"], draft: Partial<ReturnType<typeof roleDraftOf>> = {}, options: RolesOptions | undefined = claude) => {
+    const form = (role: SetupRole, draft: Partial<ReturnType<typeof roleDraftOf>> = {}, options: RolesOptions | undefined = claude) => {
       const saved = settings.roles.find((entry) => entry.role === role)!;
       return roleFormView({ role, setting: saved, available: settings.providers, draft: { ...roleDraftOf(saved), ...draft }, options });
     };
@@ -281,30 +279,6 @@ describe("Roles & models", () => {
       const reviewer = form("reviewer", { baseProvider: "claude", model: "claude-opus-5", modeId: "bypassPermissions" }, claude);
       expect(reviewer.modes.map((choice) => choice.id)).not.toContain("bypassPermissions");
       expect(reviewer.draft.modeId).toBeNull();
-    });
-
-    it("puts the Orchestrator under the Reviewer's mode rule, and edits its model and thinking like any role", () => {
-      const ids = (choices: ReturnType<typeof modeChoices>) => choices.map((choice) => choice.id);
-      expect(ids(modeChoices("orchestrator", claude))).toEqual([null, "default", "acceptEdits"]);
-      expect(ids(modeChoices("orchestrator", codex))).toEqual([null, "auto"]);
-      expect(ids(modeChoices("orchestrator", opencode))).toEqual([null, "build", "plan"]);
-      expect(modeChoices("orchestrator", pi)).toEqual([]);
-      const view = form("orchestrator", { modeId: "bypassPermissions" });
-      expect(view.models.map((model) => model.id)).toEqual(["claude-opus-5", "claude-haiku"]);
-      expect(view.thinking.map((choice) => choice.id)).toEqual([null, "medium", "high"]);
-      expect(view.modes.map((choice) => choice.id)).toEqual([null, "default", "acceptEdits"]);
-      expect(view.draft.modeId).toBeNull();
-      // Saved through roles.save-settings, like the other three.
-      const edited = form("orchestrator", { thinkingOptionId: "high", modeId: "acceptEdits" });
-      expect(edited.changed).toBe(true);
-      expect(saveSettingsInput(settings.revision, "orchestrator", edited.draft)).toEqual({
-        revision: "rev-1",
-        role: "orchestrator",
-        baseProvider: "claude",
-        model: "claude-opus-5",
-        thinkingOptionId: "high",
-        modeId: "acceptEdits",
-      });
     });
 
     it("hides Mode for a provider without modes (capability none)", () => {
@@ -396,7 +370,7 @@ describe("Roles & models", () => {
     it("puts the saved role and the new revision in place until roles.settings is refetched", () => {
       const next = applySavedRole(settings, { revision: "rev-2", role: saved });
       expect(next.revision).toBe("rev-2");
-      expect(next.roles.map((entry) => entry.role)).toEqual(["manager", "worker", "reviewer", "orchestrator"]);
+      expect(next.roles.map((entry) => entry.role)).toEqual(["manager", "worker", "reviewer"]);
       expect(next.roles[1]).toBe(saved);
       expect(next.roles[0]).toBe(settings.roles[0]);
       expect(next.providers).toBe(settings.providers);
@@ -441,9 +415,8 @@ describe("Roles & models", () => {
 
     it("says once that a chain saved with the retired Auto switch now asks, until that chain is saved again (ADR-022 decision 4)", () => {
       const retired: FallbackSettings = { ...chain([CODEX]), migratedFromAuto: true };
-      expect(FALLBACK_AUTO_RETIRED_NOTICE).toBe(
-        "Auto switch was retired: this role now asks you. Set the project to Cruise or above in Settings → Autonomy to let the Orchestrator answer it.",
-      );
+      // ADR-053 decision 3: no project level and no Orchestrator; a mission's Main answers as the mission's switch allows.
+      expect(FALLBACK_AUTO_RETIRED_NOTICE).toBe("Auto switch was retired: this role now asks you, or its mission's Main as the mission's answer switch allows.");
       expect(fallbackAutoRetiredNotice(retired)).toBe(FALLBACK_AUTO_RETIRED_NOTICE);
       expect(fallbackAutoRetiredNotice(chain([CODEX]))).toBeNull();
       expect(fallbackAutoRetiredNotice({ ...chain([CODEX]), migratedFromAuto: false })).toBeNull();
@@ -525,48 +498,12 @@ describe("Roles & models", () => {
   });
 });
 
-/**
- * Settings → Agents says per role whether the action boundary can apply
- * (autonomy design §D.2, §D.4, change-010 C6): off for a mode hand-set on the
- * profile and for a provider left on detection; a Claude or Codex Worker or
- * Reviewer in its boundary mode shows no off line, only where it is turned on.
- */
-describe("the action boundary per role (§D.2, §D.4)", () => {
-  const role = (overrides: Partial<RoleSetting> & Pick<RoleSetting, "role">): RoleSetting => ({
-    providerId: `bm-${overrides.role}` as RoleSetting["providerId"],
-    baseProvider: "claude",
-    label: null,
-    model: "claude-opus-5",
-    thinkingOptionId: null,
-    modeId: null,
-    featureValues: {},
-    capability: "tiered",
-    ...overrides,
-  });
-
-  it("a hand-set profile mode and a provider on detection show the off line, pointing to Settings → Autonomy", () => {
-    const handSet = roleBoundaryNote(role({ role: "worker", modeId: "acceptEdits" }))!;
-    expect(handSet.tone).toBe("warning");
-    expect(handSet.text).toMatch(/^Action boundary: off for this role — its mode is set by hand/);
-    expect(handSet.text).toContain("Settings → Autonomy");
-    for (const baseProvider of ["opencode", "pi", null]) {
-      const note = roleBoundaryNote(role({ role: "reviewer", baseProvider, capability: baseProvider === "pi" ? "none" : "untiered" }))!;
-      expect(note.tone, String(baseProvider)).toBe("warning");
-      expect(note.text, String(baseProvider)).toMatch(/^Action boundary: off for this role — (OpenCode|Pi|this provider) is only watched/);
-    }
-  });
-
-  it("a Claude or Codex Worker or Reviewer in its boundary mode shows no off line; the Manager and the Orchestrator none at all", () => {
-    for (const baseProvider of ["claude", "codex"]) {
-      for (const which of ["worker", "reviewer"] as const) {
-        const note = roleBoundaryNote(role({ role: which, baseProvider }))!;
-        expect(note.tone).toBe("muted");
-        expect(note.text).not.toMatch(/off for this role/);
-        expect(note.text).toContain("Settings → Autonomy");
-      }
-    }
-    expect(roleBoundaryNote(role({ role: "manager" }))).toBeNull();
-    expect(roleBoundaryNote(role({ role: "orchestrator" }))).toBeNull();
+/** ADR-053 decision 4: there is no action boundary, so Settings → Agents says nothing of it for any role. */
+describe("no action boundary note per role (ADR-053 decision 4)", () => {
+  it("the roles model exports no boundary note", async () => {
+    const model = (await import("../plugin/client/settings-roles-model")) as Record<string, unknown>;
+    expect(model).not.toHaveProperty("roleBoundaryNote");
+    expect(model).not.toHaveProperty("BOUNDARY_BASE_PROVIDERS");
   });
 });
 
@@ -582,14 +519,17 @@ describe("a role's instructions, read only (design §7.12, base PRD REQ-032 d)",
       expect(note.startsWith(`What a new ${label} is created with now: its role instructions`)).toBe(true);
       expect(note.endsWith("Running agents keep the instructions they started with.")).toBe(true);
     }
-    // Precedents go to the Manager and the Worker only; the boundary line to the Worker and the Reviewer only (runtimeFactsText).
-    expect(instructionsNote("manager", "Manager")).toContain("that project's precedents");
-    expect(instructionsNote("manager", "Manager")).not.toContain("action boundary");
-    expect(instructionsNote("worker", "Worker")).toContain("precedents and may get a line on its action boundary");
-    expect(instructionsNote("reviewer", "Reviewer")).not.toContain("precedents");
-    expect(instructionsNote("reviewer", "Reviewer")).toContain("action boundary");
-    expect(instructionsNote("orchestrator", "Orchestrator")).toBe(
-      "What a new Orchestrator is created with now: its role instructions. Running agents keep the instructions they started with.",
+    // Runtime facts go to the Manager and the Worker only (runtimeFactsText); no role gets precedents (ADR-053 decision 3) or a boundary line (ADR-053 decision 4).
+    expect(instructionsNote("manager", "Manager")).toBe(
+      "What a new Manager is created with now: its role instructions and its runtime facts. Running agents keep the instructions they started with.",
     );
+    expect(instructionsNote("worker", "Worker")).toContain("its runtime facts");
+    expect(instructionsNote("reviewer", "Reviewer")).toBe(
+      "What a new Reviewer is created with now: its role instructions. Running agents keep the instructions they started with.",
+    );
+    for (const { role, label } of SETUP_ROLES) {
+      expect(instructionsNote(role, label)).not.toContain("action boundary");
+      expect(instructionsNote(role, label)).not.toContain("precedents");
+    }
   });
 });

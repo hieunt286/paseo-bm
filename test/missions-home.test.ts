@@ -7,7 +7,6 @@ import { clearBindingCache, createBindingStore, type AgentBinder, type BindingRe
 import { binderOf } from "../plugin/server/agent-tools";
 import { clearJsonFileCache } from "../plugin/server/data-files";
 import { findMain } from "../plugin/server/manager";
-import { createAutonomyStore } from "../plugin/server/autonomy-store";
 import { createMissionAutonomyStore } from "../plugin/server/mission-autonomy-store";
 import { createMissionStore } from "../plugin/server/mission-store";
 import {
@@ -28,12 +27,11 @@ import {
   missionsHomeDirOf,
   missionsHomeIdOf,
   missionsPlaceOf,
-  missionsWorkspaceIdsOf,
   syncMainTitle,
   type MissionsPaseo,
 } from "../plugin/server/missions-home";
 import { registerRoleHook, type AgentCreateRequest } from "../plugin/server/role-hook";
-import { currentInstructions, runtimeFactsText } from "../plugin/server/role-instructions";
+import { MAIN_ANSWERS_LINES, currentInstructions, runtimeFactsText } from "../plugin/server/role-instructions";
 import { createTitleMarker, mainTitleOf, replacedMainTitleOf } from "../plugin/server/role-title";
 import { fakePaseo, type FakeAgent } from "./helpers/fake-paseo";
 import { fakeCli } from "./helpers/fake-cli";
@@ -215,6 +213,35 @@ describe("missions.create (§3.3)", () => {
     await handleMissionsCreate({ name: "Website", code: "WEB" }, fake.paseo, deps);
     await expect(handleMissionsCreate({ name: "Other", code: "WEB" }, fake.paseo, deps)).rejects.toThrow(/^E_MISSION_INVALID: code WEB is taken/);
     expect(fake.creates).toHaveLength(1);
+  });
+
+  it("starts the mission where new missions start — effects after an upgrade from five repositories at Full auto — unless the owner chose another (ADR-053 decision 3)", async () => {
+    const full = Object.fromEntries(["security", "data", "release", "cost", "dependency", "environment", "scope", "preference", "reversible-technical"].map((name) => [name, { mode: "delegate", at: "2026-11-01T00:00:00.000Z" }]));
+    mkdirSync(join(home, "autonomy"), { recursive: true });
+    const policy = JSON.stringify({ version: 1, projects: Object.fromEntries(["wks-1", "wks-2", "wks-3", "wks-4", "wks-5"].map((id) => [id, full])), challenger: {} });
+    writeFileSync(join(home, "autonomy", "policy.json"), policy);
+    const fake = daemon();
+    const deps = { home, binder: () => recordingBinder().binder, readInstructions };
+    const autonomy = createMissionAutonomyStore(home);
+    const started = await handleMissionsCreate({ name: "Website", code: "WEB" }, fake.paseo, deps);
+    expect(autonomy.switchOf(started.missionId!)).toBe("effects");
+    // The Main's facts name the switch it starts at.
+    expect(mainFactsOf(home, started.missionId!).answers).toBe("effects");
+    const chosen = await handleMissionsCreate({ name: "Docs", code: "DOC", answers: "owner" }, fake.paseo, deps);
+    expect(autonomy.switchOf(chosen.missionId!)).toBe("owner");
+    expect(readFileSync(join(home, "autonomy", "policy.json"), "utf8")).toBe(policy);
+  });
+
+  it("a fresh install starts a mission at technical; effects chosen in the form needs the owner's confirmation, else nothing is saved", async () => {
+    const fake = daemon();
+    const deps = { home, binder: () => recordingBinder().binder, readInstructions };
+    const autonomy = createMissionAutonomyStore(home);
+    const started = await handleMissionsCreate({ name: "Website", code: "WEB" }, fake.paseo, deps);
+    expect(autonomy.switchOf(started.missionId!)).toBe("technical");
+    await expect(handleMissionsCreate({ name: "Docs", code: "DOC", answers: "effects" }, fake.paseo, deps)).rejects.toThrow(/^E_MISSION_INVALID: the Main answering questions with effects needs your confirmation/);
+    expect(createMissionStore(home).list()).toHaveLength(1);
+    const confirmed = await handleMissionsCreate({ name: "Docs", code: "DOC", answers: "effects", confirmed: true }, fake.paseo, deps);
+    expect(autonomy.switchOf(confirmed.missionId!)).toBe("effects");
   });
 
   it("refuses a taken code before any write: no role set up, no home opened", async () => {
@@ -436,30 +463,37 @@ describe("a cleared conversation's successor, both ways (§3.3)", () => {
 describe("a Main's brief and Runtime facts (§3.5)", () => {
   const MISSION = "mis-0123456789";
 
-  it("a repo the charter names by a live id reads its key's level (ADR-047)", () => {
+  it("a repo's level is not in a Main's facts any more (ADR-053 decision 3)", () => {
     createMissionStore(home, { newId: () => MISSION }).create({ code: "WEB", name: "Website", goal: "", repos: ["wks-live"], createdBy: "owner" });
-    createMissionStore(home).update(MISSION, (current) => ({ ...current, repoAliases: { "wks-live": "wks-key" } }));
-    createAutonomyStore(home).setLevel({ workspaceId: "wks-key", level: 3, confirmed: true }, "2026-11-16T00:00:00.000Z");
-    expect(mainFactsOf(home, MISSION).repoLevels).toEqual([{ workspaceId: "wks-live", level: 3 }]);
+    // A repo level as 0.9.0 stored it (`autonomy/policy.json`), which nothing reads any more.
+    const at = "2026-11-16T00:00:00.000Z";
+    mkdirSync(join(home, "autonomy"), { recursive: true });
+    writeFileSync(
+      join(home, "autonomy", "policy.json"),
+      JSON.stringify({ version: 1, projects: { "wks-live": { preference: { mode: "delegate", at }, "reversible-technical": { mode: "delegate", at } } }, challenger: { "wks-live": true } }),
+    );
+    expect(mainFactsOf(home, MISSION)).toEqual({ mission: { missionId: MISSION, code: "WEB", name: "Website" }, answers: "technical" });
   });
 
-  it("mainFactsOf names the mission, its level's cells and its repos' levels; runtimeFactsText writes them first", () => {
+  it("mainFactsOf names the mission and its switch; runtimeFactsText writes them first, the switch in one line", () => {
     createMissionStore(home, { newId: () => MISSION }).create({ code: "WEB", name: "Website", goal: "", repos: ["wks-a"], createdBy: "owner" });
+    // A mission at level 1 reads as the owner answering all (the conversion, no write).
     createMissionAutonomyStore(home).setLevel(MISSION, 1);
     const facts = mainFactsOf(home, MISSION);
-    expect(facts).toEqual({
-      mission: { missionId: MISSION, code: "WEB", name: "Website" },
-      level: { level: 1, delegated: ["proceed"], owner: ["staffing", "scope-repo", "answer-technical", "answer-effects", "split"] },
-      repoLevels: [{ workspaceId: "wks-a", level: 0 }],
-    });
+    expect(facts).toEqual({ mission: { missionId: MISSION, code: "WEB", name: "Website" }, answers: "owner" });
     const text = runtimeFactsText("manager", { main: facts, bound: true });
-    expect(text.split("\n").slice(0, 5)).toEqual([
+    expect(text.split("\n").slice(0, 4)).toEqual([
       "## Runtime facts",
       "",
       `Mission: \`WEB\` Website (${MISSION}). Read it whole with \`bm_mission\`.`,
-      "Mission level: 1 — delegated: proceed; the owner's: staffing, scope-repo, answer-technical, answer-effects, split.",
-      "Repo levels: wks-a 0.",
+      "Workers' questions: the owner answers them all (switch: owner).",
     ]);
+    for (const [answers, line] of Object.entries(MAIN_ANSWERS_LINES)) {
+      expect(runtimeFactsText("manager", { main: { ...facts, answers: answers as keyof typeof MAIN_ANSWERS_LINES }, bound: true }).split("\n")[3]).toBe(line);
+    }
+    expect(MAIN_ANSWERS_LINES.technical).toBe("Workers' questions: you answer scope inside the mission's goal, preference and reversible-technical, only with an option without effects; the owner answers the rest (switch: technical).");
+    expect(MAIN_ANSWERS_LINES.effects).toMatch(/security, data, release, cost, dependency and environment, only with an option without effects; an option with an effect is the owner's/);
+    expect(runtimeFactsText("manager", { main: facts, bound: true })).not.toMatch(/Mission level|Repo levels/);
     expect(mainFactsOf(home, null)).toEqual({ mission: null });
     expect(runtimeFactsText("manager", { main: { mission: null }, bound: true })).toContain("Mission: none yet — you are an unassigned Main.");
   });
@@ -627,7 +661,8 @@ describe("one workspace per mission in the Mission-List project (ADR-034)", () =
     expect(missionsPlaceOf(legacyMissionsHomeDirOf(home), home)).toEqual({ kind: "legacy" });
     const result = await handleMissionsCreate({ name: "Website", code: "WEB", repos: [] }, fake.paseo, { home, readInstructions });
     const mission = createMissionStore(home).get(result.missionId!)!;
-    expect(missionsWorkspaceIdsOf(home)).toEqual(["wks-own", "wks-old-home", "wks-new-1"]);
+    expect(missionsPlaceOf("wks-own", home)).toEqual({ kind: "root" });
+    expect(missionsPlaceOf("wks-new-1", home)).toEqual({ kind: "mission", missionId: mission.missionId });
     expect(mainPlacesOf(home, mission)).toEqual(["wks-new-1", "wks-own", "wks-old-home"]);
     expect(mainPlacesOf(home, { ...mission, legacyWorkspaceId: "wks-a" })).toEqual(["wks-new-1", "wks-own", "wks-old-home", "wks-a"]);
   });

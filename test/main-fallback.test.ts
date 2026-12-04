@@ -3,7 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolCaller } from "../plugin/server/agent-bindings";
-import { createAutonomyStore } from "../plugin/server/autonomy-store";
+import { answerWithServerTools, retiredToolRefusalOf } from "../plugin/server/agent-tools";
+import { authorityFactsOf } from "../plugin/server/authority-facts";
+import { createMissionAutonomyStore } from "../plugin/server/mission-autonomy-store";
+import { deciderOf } from "../plugin/shared/authority";
 import { clearJsonFileCache } from "../plugin/server/data-files";
 import { clearDecisionStoreCache, createDecisionStore } from "../plugin/server/decision-store";
 import { fallbackDecisionOf, createFallbackDecisionDelivery, syncFallbackDecisions } from "../plugin/server/fallback-decisions";
@@ -16,7 +19,6 @@ import { clearRequestIndexCache, createMissionRoster } from "../plugin/server/mi
 import { createMissionStore } from "../plugin/server/mission-store";
 import { createMainFallbackRecovery, createMissionTools, tellMainOfQuestions } from "../plugin/server/mission-tools";
 import { handleMissionGet } from "../plugin/server/missions-rpc";
-import { bmDecide } from "../plugin/server/orchestrator-decide-tools";
 import { createOutbox, mainTargetOf } from "../plugin/server/outbox";
 import { createRequestRegistry } from "../plugin/server/request-registry";
 import { forgetModes } from "../plugin/server/role-mode";
@@ -39,6 +41,12 @@ const log = vi.fn();
 const now = () => NOW;
 const caller = (over: Partial<ToolCaller> = {}): ToolCaller => ({ agentId: MAIN, role: "manager", workspaceId: HOME_WS, requestId: null, parentId: null, batchId: null, missionId: MISSION, ...over });
 
+/** The repo's `environment` cell as an earlier build stored it in its repo policy; nothing reads that file any more (ADR-053 decision 3). */
+function oldRepoCell(mode: "owner" | "delegate"): void {
+  mkdirSync(join(home, "autonomy"), { recursive: true });
+  writeFileSync(join(home, "autonomy", "policy.json"), JSON.stringify({ version: 1, projects: { [WS]: { environment: { mode, at: NOW.toISOString() } } }, challenger: {} }));
+}
+
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "bm-main-fallback-"));
   home = join(root, "data");
@@ -49,7 +57,7 @@ beforeEach(() => {
   if (!made.ok) throw new Error(made.reasons.join("; "));
   createMissionRoster(home).add(MISSION, { requestId: REQ, workspaceId: WS, topic: "Finish beads", workerId: OLD });
   createRequestRegistry(home, { backfill: () => [] }).register(WS, REQ, { source: "tool", managerId: MAIN, workerId: OLD });
-  createAutonomyStore(home).set({ workspaceId: WS, class: "environment", mode: "delegate", confirmed: true }, NOW.toISOString());
+  oldRepoCell("delegate");
   log.mockReset();
 });
 
@@ -169,18 +177,31 @@ describe("Main provider recovery (ADR-040)", () => {
     expect(createRequestRegistry(home).get(WS, REQ)?.managerId).toBe("new-main");
   });
 
-  it("refuses an Orchestrator answer to an incident assigned to the Main before any delivery", async () => {
+  it("refuses the retired Orchestrator's bm_decide on an incident assigned to the Main: nothing is answered or delivered (ADR-053 decision 1)", async () => {
     const fake = daemon();
     const incident = await detect(fake);
     syncFallbackDecisions(home, { now, log });
     const decisionId = `f:${incident.id}`;
-    // This refusal precedes reads of the remaining Orchestrator context or any provider call.
-    await expect(bmDecide({ decisionId, optionKey: "switch", reason: "Use the configured fallback." }, { home, now: NOW, env: {} } as never, {})).rejects.toThrow("belongs to main");
+    const settle = vi.fn();
+    const tools = createMissionTools({ home: () => home, paseo: () => fake.paseo, now, log, onSettled: settle });
+    const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bm_decide", arguments: { decisionId, optionKey: "switch", reason: "Use the configured fallback." } } };
+    const reply = await answerWithServerTools("manager", call, tools, caller());
+    expect(reply).toMatchObject({ result: { isError: true, content: [{ type: "text", text: retiredToolRefusalOf("bm_decide") }] } });
     expect(createDecisionStore(home).get(decisionId)).toMatchObject({ status: "open", answer: null });
+    expect(settle).not.toHaveBeenCalled();
     expect(fake.creates).toHaveLength(0);
   });
 
-  it.each(["other-mission", "outdated-main", "undelegated", "owner-only", "invalid-option", "no-incident"])("refuses %s before recording an answer or running settlement", async (scenario) => {
+  it("is the Main's whatever the repo's environment cell and the mission's switch (ADR-053 decision 3)", async () => {
+    const fake = daemon();
+    const incident = await detect(fake);
+    const decision = fallbackDecisionOf(incident, NOW);
+    oldRepoCell("owner");
+    createMissionAutonomyStore(home).setSwitch(MISSION, "owner");
+    expect(deciderOf(decision, authorityFactsOf(home))).toMatchObject({ decider: "main", rule: "mission-fallback" });
+  });
+
+  it.each(["other-mission", "outdated-main", "owner-only", "invalid-option", "no-incident"])("refuses %s before recording an answer or running settlement", async (scenario) => {
     const fake = daemon();
     const incident = await detect(fake);
     const decision = fallbackDecisionOf(incident, NOW);
@@ -193,7 +214,6 @@ describe("Main provider recovery (ADR-040)", () => {
       who = caller({ agentId: "other-main", missionId: other.mission.missionId });
     }
     if (scenario === "outdated-main") createMissionStore(home).setMain(MISSION, "new-main", "handoff");
-    if (scenario === "undelegated") createAutonomyStore(home).set({ workspaceId: WS, class: "environment", mode: "owner" }, NOW.toISOString());
     if (scenario === "no-incident") writeFileSync(join(home, "role-fallback-state.json"), JSON.stringify({ version: 1, incidents: [] }));
     const settle = vi.fn();
     const tools = createMissionTools({ home: () => home, paseo: () => fake.paseo, now, log, onSettled: settle });

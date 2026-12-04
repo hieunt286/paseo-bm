@@ -120,16 +120,17 @@ export interface AgentSection {
 
 export type StatusTone = "success" | "accent" | "muted" | "warning" | "danger";
 
-const ROLE_LABELS: Record<AgentNode["role"], string> = {
+/** The roles a row names; any other role (an unknown one, or a retired Orchestrator still on record, ADR-053 decision 1) reads "Unknown role". */
+const ROLE_LABELS: Readonly<Record<string, string>> = {
   manager: "Manager",
   worker: "Worker",
   reviewer: "Reviewer",
-  orchestrator: "Orchestrator",
-  unknown: "Unknown role",
 };
 
+const UNKNOWN_ROLE = "Unknown role";
+
 export function roleLabel(role: string): string {
-  return role in ROLE_LABELS ? ROLE_LABELS[role as AgentNode["role"]] : ROLE_LABELS.unknown;
+  return Object.prototype.hasOwnProperty.call(ROLE_LABELS, role) ? ROLE_LABELS[role]! : UNKNOWN_ROLE;
 }
 
 /** Tone for a Paseo agent status (`initializing | idle | running | error | closed`). */

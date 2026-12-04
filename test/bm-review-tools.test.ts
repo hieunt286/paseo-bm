@@ -35,10 +35,8 @@ import {
 } from "../plugin/server/review-tools";
 import { overrunOf } from "../plugin/server/review-budget";
 import { createDecisionStore } from "../plugin/server/decision-store";
-import { resolveAtOpen } from "../plugin/server/policy-resolve";
-import { REVIEW_CAP_SUBJECT, whyIneligible } from "../plugin/shared/question-subjects";
-import { flagsOf } from "../plugin/shared/orchestrator-rules";
-import type { RuleReviewGrant } from "../plugin/shared/rule-input";
+import { CODE_SUBJECTS, REVIEW_CAP_SUBJECT } from "../plugin/shared/question-subjects";
+import { flagsOf, type RuleReviewGrant } from "../plugin/shared/review-cap";
 import { applyAgentTools, type AgentCreateRequest } from "../plugin/server/role-hook";
 import { forgetModes } from "../plugin/server/role-mode";
 import { appendRecord, clearTraceStoreCache } from "../plugin/server/trace-store";
@@ -580,11 +578,11 @@ describe("milestone batches (delivery line design §5.1)", () => {
 
 describe("convergence: bm_rereview asks no one while blocking findings fall (delivery line design §5.2)", () => {
   /** A batch b1 of a Large request with its first verdict, `blocking` findings. */
-  async function opened(blocking: number | null, options: { maxRereviews?: number } = {}) {
+  async function opened(blocking: number | null) {
     const context = setup({ tier: "Large" });
-    if (options.maxRereviews !== undefined) createCoordinationStore(context.home).set({ key: "review.maxRereviews", value: options.maxRereviews });
-    // A cap that never stops these cases (6 calls in one batch): the cap is not under test here.
-    createCoordinationStore(context.home).set({ key: "review.callsPerBatch", value: 6 });
+    // A cap that never stops these cases: one batch's 3 calls and a grant of 3 more (ADR-053 decision 8 fixed
+    // review.callsPerBatch at 3). The cap is not under test here.
+    expect(createRequestRegistry(context.home).addGrant(WS, REQ, { decisionId: `q:${REQ}:Q9`, calls: 3, untilCleanBatch: null })).toBe("added");
     expect((await context.tools.call("bm_create_reviewer", INPUT, WORKER_CALLER)).ok).toBe(true);
     context.verdict("b1", blocking);
     context.tick();
@@ -639,7 +637,7 @@ describe("convergence: bm_rereview asks no one while blocking findings fall (del
     expect((await rereview()).text).toBe(`Batch b1 stopped converging (blocking 3 → unknown). ${CONVERGENCE_STOP_TAIL}`);
   });
 
-  it("the K-th re-review is the last: review.maxRereviews, 3 by default, 1 to 6", async () => {
+  it("the K-th re-review is the last: the third, review.maxRereviews being the constant 3 (ADR-053 decision 8)", async () => {
     const { rereview, verdict, fake } = await opened(5);
     for (const blocking of [4, 3, 2]) {
       expect((await rereview()).ok).toBe(true);
@@ -648,10 +646,16 @@ describe("convergence: bm_rereview asks no one while blocking findings fall (del
     expect(await rereview()).toEqual({ ok: false, text: `Batch b1 had its 3 re-reviews. ${CONVERGENCE_STOP_TAIL}` });
     expect(fake.creates).toHaveLength(4);
 
-    const one = await opened(5, { maxRereviews: 1 });
+    // No longer the owner's: set() refuses the key, and a file that still stores 1 is ignored, so a second
+    // re-review still goes. The rule's own parameter is tested pure (convergenceRefusalOf, below).
+    const one = await opened(5);
+    expect(() => createCoordinationStore(one.home).set({ key: "review.maxRereviews", value: 1 })).toThrow("review.maxRereviews is no longer a setting: it is fixed at 3");
+    const stored = createCoordinationStore(one.home).path;
+    mkdirSync(dirname(stored), { recursive: true });
+    writeFileSync(stored, JSON.stringify({ version: 1, review: { maxRereviews: 1 } }));
     expect((await one.rereview()).ok).toBe(true);
     one.verdict("b1", 1);
-    expect((await one.rereview()).text).toBe(`Batch b1 had its 1 re-review. ${CONVERGENCE_STOP_TAIL}`);
+    expect((await one.rereview()).ok).toBe(true);
   });
 
   it("convergenceRefusalOf, pure: the order of the conditions", () => {
@@ -809,7 +813,6 @@ describe("bm_rereview on a batch a continuation adopted (ADR-045 decision 10)", 
 
   it("convergence counts the batch's earlier re-reviews, and a new batch of that id is refused", async () => {
     const { home, tools, tick, verdict } = setup({ tier: "Large" });
-    createCoordinationStore(home).set({ key: "review.callsPerBatch", value: 6 });
     adopt(home, adoptedBatch([5, 3, 2]));
     expect((await tools.call("bm_create_reviewer", INPUT, WORKER_CALLER)).text).toBe("Batch b1 already has a Reviewer: use bm_rereview for its re-review, or open a new batch. Nothing was created.");
     expect((await tools.call("bm_rereview", { batchId: "b1", fixed: "fixed" }, WORKER_CALLER)).ok).toBe(true);
@@ -969,7 +972,7 @@ describe("older review-budget grants (design §16.8; delivery line design §5.6)
     expect(over.text).toBe(reviewCapRefusalOf({ requestId: REQ, calls: 5, cap: 5, tier: "Small", milestones: 6, qn: "Q1" }));
     expect(fake.creates).toHaveLength(5);
 
-    // The Orchestrator's review.over-budget rule reads the same ceiling: 5 calls of a granted Small request are not flagged.
+    // The review.over-budget rule (the stall pass's) reads the same ceiling: 5 calls of a granted Small request are not flagged.
     const grant = ruleReviewGrantOf(createRequestRegistry(home).get(WS, REQ)!);
     expect(grant).toEqual({ calls: 2, milestones: 5 });
     expect(overBudgetState(5, grant)).toBeUndefined();
@@ -979,17 +982,19 @@ describe("older review-budget grants (design §16.8; delivery line design §5.6)
 
   it("an older untilClean grant exempts no call: the cap refuses at it, and the rule counts every call", async () => {
     const { tools, home, tick, verdict } = setup({ tier: "Small" });
-    // A Small cap of 2 (review.callsPerBatch 2), so the third call is past it.
-    createCoordinationStore(home).set({ key: "review.callsPerBatch", value: 2 });
+    // A Small cap of 3 (review.callsPerBatch, the constant 3: ADR-053 decision 8), so the fourth call is past it.
     await tools.call("bm_create_reviewer", INPUT, WORKER_CALLER);
     verdict("b1", 3);
     tick();
     await tools.call("bm_rereview", { batchId: "b1", fixed: "fix 1" }, WORKER_CALLER);
     verdict("b1", 2);
     tick();
+    expect((await tools.call("bm_rereview", { batchId: "b1", fixed: "fix 2" }, WORKER_CALLER)).ok).toBe(true);
+    verdict("b1", 1);
+    tick();
     createRequestRegistry(home).addGrant(WS, REQ, { decisionId: `q:${REQ}:Q1`, calls: null, untilCleanBatch: "b1" });
-    // Converging, but past the Small cap of 2: the untilClean grant lets nothing through.
-    expect((await tools.call("bm_rereview", { batchId: "b1", fixed: "fix 2" }, WORKER_CALLER)).text).toContain("Review cap reached");
+    // Converging, but past the Small cap of 3: the untilClean grant lets nothing through.
+    expect((await tools.call("bm_rereview", { batchId: "b1", fixed: "fix 3" }, WORKER_CALLER)).text).toContain("Review cap reached");
     expect(ruleReviewGrantOf(createRequestRegistry(home).get(WS, REQ)!)).toEqual({ calls: 0, milestones: 1 });
     expect(overBudgetState(4, ruleReviewGrantOf(createRequestRegistry(home).get(WS, REQ)!))).toBe("raised");
   });
@@ -1064,21 +1069,24 @@ describe("past the cap: one owner-only review-cap decision per request (delivery
     // b2's one review is no re-review: it did not stop. b1 is not the last batch, so a stays recommended.
     expect(decisionOf(home)!.options.map((option) => option.recommended)).toEqual([true, false, false]);
 
-    // A cap of 2: b1 stops converging (3 → 3) and is the last batch when b2 is asked for.
+    // At the Small cap of 3 (review.callsPerBatch, the constant 3: ADR-053 decision 8), b1 uses all three calls,
+    // stops converging (2 → 2) and is the last batch when b2 is asked for.
     const small = setup({ tier: "Small" });
-    createCoordinationStore(small.home).set({ key: "review.callsPerBatch", value: 2 });
     await small.tools.call("bm_create_reviewer", INPUT, WORKER_CALLER);
     small.verdict("b1", 3);
     small.tick();
     await small.tools.call("bm_rereview", { batchId: "b1", fixed: "fix 1" }, WORKER_CALLER);
-    small.verdict("b1", 3);
+    small.verdict("b1", 2);
     small.tick();
-    expect((await small.tools.call("bm_rereview", { batchId: "b1", fixed: "fix 2" }, WORKER_CALLER)).text).toContain("stopped converging (blocking 3 → 3)");
+    await small.tools.call("bm_rereview", { batchId: "b1", fixed: "fix 2" }, WORKER_CALLER);
+    small.verdict("b1", 2);
+    small.tick();
+    expect((await small.tools.call("bm_rereview", { batchId: "b1", fixed: "fix 3" }, WORKER_CALLER)).text).toContain("stopped converging (blocking 2 → 2)");
     expect((await small.tools.call("bm_create_reviewer", { ...INPUT, batchId: "b2" }, WORKER_CALLER)).text).toBe(
-      reviewCapRefusalOf({ requestId: REQ, calls: 2, cap: 2, tier: "Small", milestones: 2, qn: "Q1" }),
+      reviewCapRefusalOf({ requestId: REQ, calls: 3, cap: 3, tier: "Small", milestones: 2, qn: "Q1" }),
     );
     expect(decisionOf(small.home)!.options.map((option) => [option.key, option.recommended, option.grant ?? null])).toEqual([
-      ["a", false, { calls: 2 }],
+      ["a", false, { calls: 3 }],
       ["b", true, null],
       ["c", false, null],
     ]);
@@ -1152,9 +1160,8 @@ describe("past the cap: one owner-only review-cap decision per request (delivery
       const result = answerDecision(decision, input as Parameters<typeof answerDecision>[1]);
       expect(result.ok, who).toBe(false);
     }
-    // A precedent never stands for the subject, and none answers the decision as it opens.
-    expect(whyIneligible(REVIEW_CAP_SUBJECT)).toContain("no precedent answers it");
-    expect(resolveAtOpen(decision, { home, now: T0, log: () => {}, store: createDecisionStore(home) }).answered).toBeNull();
+    // A precedent never stands for the subject: it is paseo-bm's own.
+    expect(CODE_SUBJECTS[REVIEW_CAP_SUBJECT]).toMatchObject({ precedent: false, askedBy: "plugin" });
     // Should an answer by anyone else ever be stored, it grants nothing.
     for (const by of ["policy", "main", "precedent", "orchestrator"] as const) {
       const forged: Decision = { ...decision, status: "answered", answer: { by, via: "inbox", optionKey: "a", words: null, at, class: "cost", reason: "x" } as never };
@@ -1169,7 +1176,7 @@ describe("past the cap: one owner-only review-cap decision per request (delivery
 // One ceiling (design §16.8): the tools, the rule and the Manager's notice.
 // ---------------------------------------------------------------------------
 
-describe("one ceiling: the review tools, the Orchestrator's rule and the Manager's notice agree (design §16.8)", () => {
+describe("one ceiling: the review tools, the review.over-budget rule and the Manager's notice agree (design §16.8)", () => {
   /** `n` tool calls of batch `batchId` in the registry: a create, then re-reviews. */
   function callsOf(home: string, batchId: string, n: number): void {
     const registry = createRequestRegistry(home);

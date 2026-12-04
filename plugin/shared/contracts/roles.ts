@@ -1,7 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { modelPriceSchema } from "../prices";
-import { agentIdSchema, agentRoleSchema, bmRoleSchema, setupRoleWithOrchestratorSchema, workspaceIdSchema } from "./persisted";
+import { agentIdSchema, agentRoleSchema, bmRoleSchema, workspaceIdSchema } from "./persisted";
 
 /**
  * The roles and their agents: `manager.ensure`, the agent tree
@@ -147,7 +147,7 @@ export const agentsListRpc = defineRpc({
  * on-disk path.
  */
 export const roleDescriptorSchema = z.object({
-  role: setupRoleWithOrchestratorSchema,
+  role: bmRoleSchema,
   provider: z.string(),
   model: z.string(),
   paseoTools: z.boolean(),
@@ -190,8 +190,8 @@ export const providerCapabilitySchema = z.enum(["tiered", "untiered", "none", "u
  * (`featureValues`: `{}`); `capability` is that of `baseProvider`.
  */
 export const roleSettingSchema = z.object({
-  role: setupRoleWithOrchestratorSchema,
-  providerId: z.enum(["bm-manager", "bm-worker", "bm-reviewer", "bm-orchestrator"]),
+  role: bmRoleSchema,
+  providerId: z.enum(["bm-manager", "bm-worker", "bm-reviewer"]),
   baseProvider: z.string().nullable(),
   label: z.string().nullable(),
   model: z.string().nullable(),
@@ -239,8 +239,8 @@ export const fallbackSettingsSchema = z.object({
 });
 
 /**
- * `roles.settings` — the four roles, always in the order manager, worker,
- * reviewer, orchestrator. `revision` is what `roles.save-settings` must send back: sha256 of
+ * `roles.settings` — the three roles, always in the order manager, worker,
+ * reviewer. `revision` is what `roles.save-settings` must send back: sha256 of
  * the canonical JSON of every `bm-*` provider and the whole profile array
  * (§4.3.2). `fallback` holds the chain of each role whose chain is offered
  * (`FALLBACK_ROLES`, §4.4.3); `null` when none is.
@@ -276,9 +276,9 @@ export const rolesSettingsRpc = defineRpc({
  */
 export const rolesInstructionsRpc = defineRpc({
   name: "roles.instructions",
-  input: z.object({ role: setupRoleWithOrchestratorSchema, workspaceId: workspaceIdSchema.optional() }),
+  input: z.object({ role: bmRoleSchema, workspaceId: workspaceIdSchema.optional() }),
   output: z.object({
-    role: setupRoleWithOrchestratorSchema,
+    role: bmRoleSchema,
     text: z.string(),
     /** The project whose precedents are in `text`; `null` when only the global ones are. */
     workspaceId: workspaceIdSchema.nullable(),
@@ -329,7 +329,7 @@ export const rolesSaveSettingsRpc = defineRpc({
   name: "roles.save-settings",
   input: z.object({
     revision: z.string().min(1),
-    role: setupRoleWithOrchestratorSchema,
+    role: bmRoleSchema,
     baseProvider: z.string().min(1).max(200),
     model: z.string().min(1).max(200),
     thinkingOptionId: z.string().min(1).max(200).nullable(),

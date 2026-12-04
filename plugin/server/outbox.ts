@@ -50,13 +50,24 @@
  * which also tells the request's Main and opens the owner's `turn-replaced`
  * Inbox alert (`reportTurnReplaced`).
  *
- * **No turn** (delivery line design §9.1, ADR-045 decision 14): an `ack` or
- * `close` on a link, a `beads-done` report and a command's `copy: yes` block
- * are stored `delivered` with reason `no-turn` (`add` with `noTurn`) and never
- * enqueued, so neither the queue nor the wake gate sees them. Its target reads
- * one at the head of its next outbox delivery (`noTurnLeadOf`: every such
- * note no delivery carried yet; `shownAt` once one was sent) and in its
- * `BM-STATE`. `deliverRecord` asks the same question at every attempt: a
+ * **No turn** (delivery line design §9.1, ADR-045 decision 14, ADR-053
+ * decision 7): an `ack` or `close` on a link, a `received` or `beads-done`
+ * report and a line step's start are stored `delivered` with reason `no-turn`
+ * (`add` with `noTurn`) and never enqueued, so neither the queue nor the wake
+ * gate sees them. They survive a reload as every record does. Its target
+ * reads one at the head of its next notice, whatever it is (`enqueueNotice`
+ * takes them through `takeNoTurnLead`, which this module registers on the
+ * channel; a release takes them itself), and in its `BM-STATE`: every such
+ * note no notice carried yet, `shownAt` once one was sent. A note a queued
+ * notice carries goes with no other (`NOTE_CARRY_MS`); a notice the queue
+ * replaced hands its notes on (`main-channel.ts`). A `received` note is always
+ * shown; a `beads-done` note is superseded by a later report of its request;
+ * past `MAX_NO_TURN_NOTES` others, one line names the older ones
+ * (`noTurnLeadOf`). A Manager in a running turn has its notes steered in
+ * (`steerNotesInto`), never while its `/compact` runs: when one is stored,
+ * and when a turn the plugin did not start begins (`main-notes.ts`). A
+ * replaced Main's notes move to its successor (`mission-replace.ts`,
+ * `retargetNote`). `deliverRecord` asks the same question at every attempt: a
  * `message` of no open work whose target, as resolved now, rests is settled
  * as such a note (`settleAsNote`), with no alert and no drop. A record that
  * carries the owner's decision or words is never such a message, at a plugin
@@ -109,9 +120,10 @@ import { randomBytes } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { DELIVERY_KINDS, OUTBOX_RECORD_ID_PATTERN, PEER_DELIVERY_KINDS, deliveryLineOf, type DeliveryKind } from "../shared/notices";
+import { DELIVERY_KINDS, DELIVERY_NOTICE_MARKER, OUTBOX_RECORD_ID_PATTERN, PEER_DELIVERY_KINDS, deliveryLineOf, type DeliveryKind } from "../shared/notices";
 import { presenceOf } from "./agent-presence";
 import { createAlertStore } from "./alert-store";
+import { createCompactionStore, pendingCompactionOf } from "./compaction-store";
 import { redactText } from "./collector";
 import { capBy, createJsonFileStore, entriesOf, type JsonFileStore } from "./data-files";
 import { createMissionRoster, missionManagerOf, requestIndexOf } from "./mission-roster";
@@ -119,7 +131,8 @@ import { MISSION_ID_PATTERN, createMissionStore } from "./mission-store";
 import { createDecisionStore } from "./decision-store";
 import { tellFailedDelivery } from "./delivery-failure";
 import { enqueueNotice, type ChannelQueue } from "./main-channel";
-import { noticeQueue, type NoticeCallbacks, type NoticeOutcome, type NoticePaseo, type SteerResult } from "./notice-queue";
+import { useWakeLead, type TakenNotes } from "./wake-lead";
+import { noticeQueue, type NoticeCallbacks, type NoticeOutcome, type NoticePaseo, type NoticeQueue, type SteerResult } from "./notice-queue";
 import { isOwnerWords, reportTurnReplaced } from "./owner-words";
 import { createRequestRegistry } from "./request-registry";
 import { errorText } from "./rpc-kit";
@@ -185,7 +198,10 @@ export interface OutboxInit {
 
 /** The reason a record that starts no turn is stored with (delivery line design §9.1). */
 export const NO_TURN_REASON = "no-turn";
-/** The most no-turn notes one delivery carries at its head; the newest are kept. */
+/**
+ * The most no-turn notes one delivery carries at its head, a `received` not
+ * counted (it is always shown): the newest; one line names the older ones.
+ */
 export const MAX_NO_TURN_NOTES = 5;
 
 interface OutboxFile {
@@ -253,6 +269,14 @@ export interface Outbox {
   settleAsNote(workspaceId: string, id: string): { record: OutboxRecord; changed: boolean } | null;
   /** Writes a new target on a `pending` record (§7.17.4); returns it as it is now, or null when there is none. Throws when the file cannot be written. */
   retarget(workspaceId: string, id: string, to: string): OutboxRecord | null;
+  /**
+   * Writes a new target on a note no delivery carried yet (a no-turn record
+   * without `shownAt`): a replaced Main's notes go to its successor (ADR-053
+   * decision 7, missions design §3.4). Any other record is unchanged. Returns
+   * it as it is now, or null when there is none. Throws when the file cannot
+   * be written.
+   */
+  retargetNote(workspaceId: string, id: string, to: string): OutboxRecord | null;
   /**
    * Moves an open record to `held` (`held` true) or back to `pending`
    * (delivery line design §6.4); a settled record never changes. Returns it as
@@ -376,6 +400,18 @@ export function createOutbox(home: string, deps: OutboxDeps = {}): Outbox {
       });
       return result;
     },
+    retargetNote(workspaceId, id, to) {
+      requireWorkspace(workspaceId);
+      let result: OutboxRecord | null = null;
+      fileOf(workspaceId).update((current) => {
+        const index = current.records.findIndex((record) => record.id === id);
+        if (index === -1) return null;
+        const found = current.records[index]!;
+        result = isNoTurnRecord(found) && found.shownAt === undefined && found.to !== to ? { ...found, to } : found;
+        return result === found ? null : { records: current.records.map((record, at) => (at === index ? result! : record)) };
+      });
+      return result;
+    },
     hold(workspaceId, id, held) {
       requireWorkspace(workspaceId);
       let result: OutboxRecord | null = null;
@@ -451,22 +487,45 @@ export function isNoTurnRecord(record: Pick<OutboxRecord, "state" | "reason">): 
   return record.state === "delivered" && record.reason === NO_TURN_REASON;
 }
 
-/** At most 200 characters of `text`, on one line. Pure. */
-function gistOf(text: string): string {
+/** The longest gist of a note; a report's is longer. */
+const NOTE_GIST_CHARS = 200;
+const REPORT_NOTE_GIST_CHARS = 600;
+/** A report's lines that restate the goal (ADR-045 decision 7): a note shows them first and whole. */
+const RESTATED_LINE = /^(?:goal|acceptance): .*$/gm;
+
+/** At most `max` characters of `text`, on one line. Pure. */
+function gistOf(text: string, max = NOTE_GIST_CHARS): string {
   const line = text.replace(/\s+/g, " ").trim();
-  return line.length <= 200 ? line : `${line.slice(0, 199)}…`;
+  return line.length <= max ? line : `${line.slice(0, max - 1)}…`;
+}
+
+/**
+ * The gist of a report's note: its `goal:` and `acceptance:` lines first and
+ * whole (a `received`'s, ADR-045 decision 7: the Main compares them with the
+ * owner's words, and the tool bounds them), then the rest of the block without
+ * its marker line, cut to `REPORT_NOTE_GIST_CHARS`. Pure.
+ */
+function reportGistOf(text: string): string {
+  const body = text.replace(/^BM-[A-Z-]+\n/, "");
+  const restated = body.match(RESTATED_LINE) ?? [];
+  const rest = gistOf(body.replace(RESTATED_LINE, ""), REPORT_NOTE_GIST_CHARS);
+  return [...restated.map((line) => gistOf(line, Number.POSITIVE_INFINITY)), ...(rest === "" ? [] : [rest])].join(" ");
 }
 
 /**
  * The note a no-turn record leaves at the head of its target's next delivery.
  * On a link: `noted: <link> from <agent> (act: ack · refs: …): <gist>`. With
  * no link (ADR-045 decision 14): `noted: <kind> <id> from <agent>: <gist>`, the
- * gist a command's `re:`, else the text without its marker line. Pure.
+ * gist a command's `re:`, else the text without its marker line: 200
+ * characters; a report's goal and acceptance first and whole, then 600
+ * characters of the rest (`reportGistOf`). Pure.
  */
 export function noTurnNoteOf(record: Pick<OutboxRecord, "kind" | "id" | "from" | "text">): string {
   const link = /^link: (\S+)$/m.exec(record.text)?.[1];
   if (link === undefined) {
-    const gist = gistOf(/^re: (.+)$/m.exec(record.text)?.[1] ?? record.text.replace(/^BM-[A-Z-]+\n/, ""));
+    const re = /^re: (.+)$/m.exec(record.text)?.[1];
+    const report = record.kind === "report";
+    const gist = re !== undefined ? gistOf(re, report ? REPORT_NOTE_GIST_CHARS : NOTE_GIST_CHARS) : report ? reportGistOf(record.text) : gistOf(record.text.replace(/^BM-[A-Z-]+\n/, ""));
     return `noted: ${record.kind} ${record.id} from ${record.from}${gist === "" ? "" : `: ${gist}`}`;
   }
   const header = /^(act: .+)$/m.exec(record.text)?.[1] ?? "act: ack";
@@ -481,31 +540,113 @@ export function noTurnNoteOf(record: Pick<OutboxRecord, "kind" | "id" | "from" |
 
 /** The notes the next delivery to a target opens with (delivery line design §9.1), and the records they come from. */
 export interface NoTurnLead {
-  /** The note lines, oldest first, at most `MAX_NO_TURN_NOTES`. */
+  /**
+   * The note lines, oldest first: every `received`, at most
+   * `MAX_NO_TURN_NOTES` others (the newest), then one line naming the older
+   * ones left out (`overflowLineOf`); empty when every note was superseded.
+   */
   text: string;
-  /** Every record not shown yet: marked shown once the delivery is sent. */
+  /** Every record not shown yet, a superseded or left-out one included: marked shown once the delivery is sent. */
   records: Array<{ workspaceId: string; id: string }>;
+}
+
+/** What a lead leaves out (ADR-053 decision 7). */
+export interface NoTurnLeadOptions {
+  /** Notes another delivery carries already, as `<workspaceId>/<recordId>`. */
+  exclude?: ReadonlySet<string>;
+  /**
+   * The delivery is a report of this request, stored at `at` (any time when
+   * absent): the request's `beads-done` notes stored before it are superseded.
+   */
+  supersededBy?: { workspaceId: string; requestId: string; at?: string };
+}
+
+/** The key of a note in a lead's bookkeeping. */
+function noteKeyOf(workspaceId: string, id: string): string {
+  return `${workspaceId}/${id}`;
+}
+
+/** The most ids one overflow line names of each sort. */
+const OVERFLOW_IDS = 5;
+
+/** `ids`, at most `OVERFLOW_IDS` of them, then `…` when there are more. Pure. */
+function idListOf(ids: readonly string[]): string {
+  const unique = [...new Set(ids)];
+  return unique.length <= OVERFLOW_IDS ? unique.join(", ") : `${unique.slice(0, OVERFLOW_IDS).join(", ")}, …`;
+}
+
+/**
+ * The one line that stands for the notes a lead leaves out (ADR-053 decision
+ * 7): how many, and where they are read — a request's reports and messages
+ * with `bm_mission` (`requestId`, in full), a link's with `bm_peers`. Pure.
+ */
+function overflowLineOf(left: ReadonlyArray<{ record: Pick<OutboxRecord, "requestId" | "text"> }>): string {
+  const links = left.flatMap(({ record }) => /^link: (\S+)$/m.exec(record.text)?.[1] ?? []);
+  const requests = left.filter(({ record }) => !/^link: \S+$/m.test(record.text)).map(({ record }) => record.requestId);
+  const where = [
+    ...(requests.length === 0 ? [] : [`read each request in full with bm_mission requestId (${idListOf(requests)})`]),
+    ...(links.length === 0 ? [] : [`each link with bm_peers (${idListOf(links)})`]),
+  ];
+  return `noted: ${left.length} older note${left.length === 1 ? "" : "s"} not shown here; ${where.join(", and ")}.`;
+}
+
+/** True for a report note of phase `phase`. Pure. */
+function isReportNote(record: Pick<OutboxRecord, "kind" | "text">, phase: string): boolean {
+  return record.kind === "report" && reportPhaseOf(record.text) === phase;
 }
 
 /**
  * What the next delivery to `targetId` opens with (delivery line design
- * §9.1): one note per record that started no turn for it and no delivery
- * carried yet, oldest first, at most `MAX_NO_TURN_NOTES` (the newest). Null
- * when none. Never throws.
+ * §9.1, ADR-053 decision 7): one note per record that started no turn for it
+ * and no delivery carried yet, oldest first.
+ *
+ * - A `received` note is never superseded nor left out: the Main compares its
+ *   goal and acceptance with the owner's words (ADR-045 decision 7), even when
+ *   the delivery is the same request's `finished` or `blocked` report — the
+ *   note is shown before the report.
+ * - A `beads-done` note is superseded by a later report of the same request:
+ *   a later note of it, or the delivery itself (`options.supersededBy`).
+ * - Of the other notes at most `MAX_NO_TURN_NOTES` are lines, the newest; the
+ *   older ones are named by one line that says where to read them
+ *   (`overflowLineOf`).
+ * - A `finished` or `stopped` note whose request goes on as a continuation (a
+ *   size finish, simplification plan §4 item 2) is followed by its
+ *   `continued:` line (`continuedLineOf`), as its delivery would be.
+ *
+ * A superseded or left-out note is still among the records, so it is marked
+ * shown with the rest. Null when none. Never throws.
  */
-export function noTurnLeadOf(home: string, targetId: string): NoTurnLead | null {
+export function noTurnLeadOf(home: string, targetId: string, options: NoTurnLeadOptions = {}): NoTurnLead | null {
   try {
     const outbox = createOutbox(home);
     const notes: Array<{ workspaceId: string; record: OutboxRecord }> = [];
     for (const workspaceId of outbox.workspaces()) {
       for (const record of outbox.list(workspaceId)) {
-        if (record.to === targetId && isNoTurnRecord(record) && record.shownAt === undefined) notes.push({ workspaceId, record });
+        if (record.to === targetId && isNoTurnRecord(record) && record.shownAt === undefined && options.exclude?.has(noteKeyOf(workspaceId, record.id)) !== true) notes.push({ workspaceId, record });
       }
     }
     if (notes.length === 0) return null;
     notes.sort((a, b) => a.record.createdAt.localeCompare(b.record.createdAt));
+    const requestOf = (note: (typeof notes)[number]): string | null => (note.record.kind === "report" ? noteKeyOf(note.workspaceId, note.record.requestId) : null);
+    const by = options.supersededBy;
+    const superseded = (note: (typeof notes)[number], index: number): boolean => {
+      if (!isReportNote(note.record, "beads-done")) return false;
+      const request = requestOf(note);
+      if (notes.slice(index + 1).some((later) => requestOf(later) === request)) return true;
+      return by !== undefined && request === noteKeyOf(by.workspaceId, by.requestId) && (by.at === undefined || note.record.createdAt <= by.at);
+    };
+    const kept = notes.filter((note, index) => !superseded(note, index));
+    const others = kept.filter((note) => !isReportNote(note.record, "received"));
+    const left = new Set(others.slice(0, Math.max(0, others.length - MAX_NO_TURN_NOTES)));
+    const shown = kept.filter((note) => !left.has(note));
+    // Delivery line design §2.7: a `finished` note whose request goes on as a continuation names it on the next line.
+    const noteLines = (note: (typeof notes)[number]): string[] => {
+      const continued = continuedLineOf(home, note.workspaceId, note.record);
+      return continued === null ? [noTurnNoteOf(note.record)] : [noTurnNoteOf(note.record), continued];
+    };
+    const lines = [...(left.size === 0 ? [] : [overflowLineOf([...left])]), ...shown.flatMap(noteLines)];
     return {
-      text: notes.slice(-MAX_NO_TURN_NOTES).map((note) => noTurnNoteOf(note.record)).join("\n"),
+      text: lines.join("\n"),
       records: notes.map((note) => ({ workspaceId: note.workspaceId, id: note.record.id })),
     };
   } catch {
@@ -524,6 +665,123 @@ export function markLeadShown(home: string, lead: NoTurnLead | null, now: () => 
     } catch (error) {
       log(`[paseo-bm] could not note that the ${id} was shown: ${errorText(error)}`);
     }
+  }
+}
+
+/**
+ * How long notes a queued delivery carries are kept from every other one
+ * (ADR-053 decision 7): a delivery the queue replaced or forgot tells no one,
+ * so its notes are free again after this, never lost — at worst shown twice.
+ */
+export const NOTE_CARRY_MS = 30 * 60_000;
+
+/** The notes a delivery not yet sent carries, by data folder, then `<workspaceId>/<recordId>`, with when it took them. In memory: a reload frees them all. */
+const carriedNotes = new Map<string, Map<string, number>>();
+
+/**
+ * Takes the notes for `targetId` that no queued delivery carries (ADR-053
+ * decision 7, `noTurnLeadOf`), for one delivery: `shown()` once it went out
+ * marks them shown; `release()` when it did not frees them for the next. The
+ * first of the two wins. Null when there are none. Never throws.
+ */
+export function takeNoTurnLead(
+  home: string,
+  targetId: string,
+  options: { supersededBy?: NoTurnLeadOptions["supersededBy"]; now?: () => Date; log?: (message: string) => void } = {},
+): TakenNotes | null {
+  const now = options.now ?? (() => new Date());
+  const log = options.log ?? ((message: string) => console.warn(message));
+  const at = now().getTime();
+  const carried = carriedNotes.get(home) ?? new Map<string, number>();
+  carriedNotes.set(home, carried);
+  for (const [key, since] of carried) if (at - since >= NOTE_CARRY_MS) carried.delete(key);
+  const lead = noTurnLeadOf(home, targetId, { exclude: new Set(carried.keys()), ...(options.supersededBy === undefined ? {} : { supersededBy: options.supersededBy }) });
+  if (lead === null) return null;
+  const keys = lead.records.map((record) => noteKeyOf(record.workspaceId, record.id));
+  for (const key of keys) carried.set(key, at);
+  let settled = false;
+  const settle = (): boolean => {
+    if (settled) return false;
+    settled = true;
+    for (const key of keys) carried.delete(key);
+    return true;
+  };
+  return {
+    text: lead.text,
+    shown: () => {
+      if (settle()) markLeadShown(home, lead, now, log);
+    },
+    release: () => void settle(),
+  };
+}
+
+// ADR-053 decision 7: every notice queued through the channel opens with its target's notes.
+useWakeLead({
+  take: (home, targetId, options = {}) =>
+    takeNoTurnLead(home, targetId, { ...(options.supersedes === undefined ? {} : { supersededBy: options.supersedes }), ...(options.now === undefined ? {} : { now: options.now }) }),
+});
+
+/** True when `targetId` runs a turn now, as Paseo tells. No handle, or a lookup that fails, reads as false. Never rejects. */
+async function seenRunning(paseo: unknown, targetId: string): Promise<boolean> {
+  try {
+    const agent = (await (paseo as NoticePaseo | null | undefined)?.agents.ref(targetId).refresh())?.agent ?? null;
+    return agent !== null && agent.archivedAt == null && agent.status === "running";
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `agentId`'s `/compact` is running now (`compaction-store.ts`). An unreadable store reads as not. Never throws. */
+function compacting(home: string, agentId: string, now: Date): boolean {
+  try {
+    return pendingCompactionOf(createCompactionStore(home).list(), agentId, now)?.state === "compacting";
+  } catch {
+    return false;
+  }
+}
+
+/** The queue kind of a Manager's notes steered into its running turn. */
+export const NOTES_STEER_KIND = "notes";
+
+/**
+ * Steers the notes for a Manager into its running turn (ADR-053 decision 7):
+ * when a note is stored while it runs, and when a turn the plugin did not
+ * start — the owner's words — begins. Under the notice queue's guards for a
+ * Manager (`EnqueueOptions.steerOnly`); never into an idle or resting Manager,
+ * so the notes never start a turn: they wait for its next wake then. Never
+ * into a Manager whose `/compact` runs, which a steer could make Paseo
+ * replace: the turn-start steer after it, or its next wake, carries them. The
+ * notes are taken only once the Manager is seen running, so a wake sent while
+ * an idle Manager is looked up still carries them. True when they went in.
+ * Never rejects.
+ */
+export async function steerNotesInto(
+  home: string,
+  targetId: string,
+  paseo: unknown,
+  deps: { queue?: Pick<NoticeQueue, "enqueue">; now?: () => Date; log?: (message: string) => void } = {},
+): Promise<boolean> {
+  if (compacting(home, targetId, (deps.now ?? (() => new Date()))())) return false;
+  if (!(await seenRunning(paseo, targetId))) return false;
+  // The look at Paseo took a moment: a `/compact` sent meanwhile is not steered into either.
+  if (compacting(home, targetId, (deps.now ?? (() => new Date()))())) return false;
+  const notes = takeNoTurnLead(home, targetId, deps);
+  if (notes === null) return false;
+  if (notes.text === "") {
+    notes.release();
+    return false;
+  }
+  try {
+    // Delivery line design §9.1: the plugin's own words, as `BM-DELIVERY held` is.
+    const text = `${DELIVERY_NOTICE_MARKER} notes\n${notes.text}`;
+    const outcome = await (deps.queue ?? noticeQueue).enqueue(targetId, NOTES_STEER_KIND, text, paseo as NoticePaseo | undefined, { onSent: () => notes.shown() }, { steerOnly: true });
+    const steered = outcome === "steered" || outcome === "turn-replaced";
+    if (!steered) notes.release();
+    return steered;
+  } catch (error) {
+    notes.release();
+    (deps.log ?? ((message: string) => console.warn(message)))(`[paseo-bm] could not steer the notes into ${targetId}'s turn: ${errorText(error)}`);
+    return false;
   }
 }
 
@@ -752,8 +1010,8 @@ export async function deliverRecord(workspaceId: string, given: OutboxRecord, de
   let record = given;
   // Delivery line design §2.7: a report whose request goes on as a continuation names it.
   const continuedLine = continuedLineOf(deps.home, workspaceId, given);
-  /** What the delivery opens with: the notes that started no turn for its target (§9.1), then the continuation line. */
-  let lead = continuedLine;
+  /** A report supersedes its own request's `beads-done` notes stored before it (ADR-053 decision 7). */
+  const supersedes = given.kind === "report" ? { workspaceId, requestId: given.requestId, at: given.createdAt } : undefined;
   const isPeer = (PEER_DELIVERY_KINDS as readonly string[]).includes(record.kind);
 
   const settle = (state: "delivered" | "dropped", reason: string | null = null): void => recordOutcome(workspaceId, record, state, reason, deps);
@@ -829,7 +1087,6 @@ export async function deliverRecord(workspaceId: string, given: OutboxRecord, de
         onSent: () => {
           told.any = true;
           settle("delivered");
-          shown();
         },
         onDropped: (_targetId, _kind, reason) => {
           told.any = true;
@@ -844,7 +1101,8 @@ export async function deliverRecord(workspaceId: string, given: OutboxRecord, de
         ...(steer ? { onSteered: (_targetId: string, _kind: string, result: SteerResult) => steered(result) } : {}),
       };
       const isHeld = holdsAtSend(deps.home, record.to, gateKind, waitRefsOfRecord(record), { workspaceId, requestId: record.requestId }, gateDeps);
-      const outcome = await enqueueNotice({ home: deps.home, queue, targetId: record.to, kind: deliveryKindOf(record), text: deliveryTextOf(record, lead), ...(deps.paseo === undefined ? {} : { paseo: deps.paseo }), callbacks, isHeld, ...(steer ? { steer: true } : {}) });
+      // Delivery line design §9.1, ADR-053 decision 7: the channel opens it with what reached the target without a turn, shown once it is sent.
+      const outcome = await enqueueNotice({ home: deps.home, queue, targetId: record.to, kind: deliveryKindOf(record), text: deliveryTextOf(record, continuedLine), ...(deps.paseo === undefined ? {} : { paseo: deps.paseo }), callbacks, isHeld, ...(steer ? { steer: true } : {}), ...(supersedes === undefined ? {} : { supersedes }), ...(deps.now === undefined ? {} : { now: deps.now }) });
       if (told.held) return "held";
       // A drop during this call that sent the record on: its outcome is this delivery's.
       if (told.again !== null) return await told.again;
@@ -908,10 +1166,6 @@ export async function deliverRecord(workspaceId: string, given: OutboxRecord, de
       return "queued";
     }
   }
-  // Delivery line design §9.1: what reached the target without a turn heads this delivery, and is shown once it is sent.
-  const notes = noTurnLeadOf(deps.home, record.to);
-  if (notes !== null) lead = continuedLine === null ? notes.text : `${notes.text}\n${continuedLine}`;
-  const shown = (): void => markLeadShown(deps.home, notes, deps.now ?? (() => new Date()), log);
   // Delivery line design §6.4: the wake gate, for the target as resolved now.
   const key = deliveryKindOf(record);
   if (isReleasing(record.to, key)) return "queued";
@@ -920,15 +1174,26 @@ export async function deliverRecord(workspaceId: string, given: OutboxRecord, de
   if (gate.action === "hold") return hold(true) ? "held" : attempt(0);
   if (record.state === "held") hold(false);
   if (gate.release !== null) {
+    // Delivery line design §9.1: what reached the Worker without a turn heads the release, and is shown once it is sent.
+    const notes = takeNoTurnLead(deps.home, record.to, { ...(supersedes === undefined ? {} : { supersededBy: supersedes }), ...(deps.now === undefined ? {} : { now: deps.now }), log });
+    const notesText = notes === null || notes.text === "" ? null : notes.text;
+    const lead = notesText === null ? continuedLine : continuedLine === null ? notesText : `${notesText}\n${continuedLine}`;
     const callbacks: NoticeCallbacks = {
       onSent: () => {
         settle("delivered");
-        shown();
+        notes?.shown();
       },
-      onDropped: (_targetId, _kind, reason) => settle("dropped", reason),
-      onHeld: () => void hold(true),
+      onDropped: (_targetId, _kind, reason) => {
+        notes?.release();
+        settle("dropped", reason);
+      },
+      onHeld: () => {
+        notes?.release();
+        void hold(true);
+      },
     };
     const outcome = await releaseWait(gate.release, { key, block: deliveryTextOf(record, lead), settles: gate.settles, refs: waitRefsOfRecord(record), callbacks }, deps);
+    if (outcome === null || outcome === "dropped") notes?.release();
     return outcome ?? "dropped";
   }
   return attempt(0);

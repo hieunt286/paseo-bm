@@ -3,32 +3,23 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ACTION_BOUNDARY_KEY,
   BASE_INSTRUCTIONS,
   HAND_PATH_HEADING,
   MANAGER_HAND_PATH,
-  MAX_INJECTED_PRECEDENTS,
   REVIEWER_HAND_PATH,
   WORKER_HAND_PATH,
-  OWNER_PRECEDENTS_HEADING,
   RUNTIME_FACTS_HEADING,
   currentInstructions,
   fullInstructions,
-  precedentFactsOf,
-  precedentLine,
   reviewCapLine,
-  actionBoundaryLine,
-  actionBoundaryOfPrompt,
   creationProjectOf,
   runtimeFactsOf,
   runtimeFactsText,
 } from "../plugin/server/role-instructions";
-import { createAutonomyStore } from "../plugin/server/autonomy-store";
 import { createCoordinationStore } from "../plugin/server/coordination-store";
 import { forgetModes } from "../plugin/server/role-mode";
 import { currentInstructionsHash, instructionsHashOf, roleTextOf } from "../plugin/server/instructions-label";
 import { ROLE_PROMPT_SEPARATOR, applyRoleInstructions, type AgentCreateRequest } from "../plugin/server/role-hook";
-import { PRECEDENT_SCOPE_ALL, type Precedent } from "../plugin/shared/precedents";
 
 /**
  * delta 20260917c §4.6, owner decision Q22: Paseo refuses a Worker created
@@ -68,18 +59,16 @@ describe("runtimeFactsText", () => {
     expect(runtimeFactsText("worker", { workerModeId: "bypassPermissions" })).toBe(unbound("worker"));
     expect(runtimeFactsText("reviewer", { workerModeId: "bypassPermissions" })).toBe(unbound("reviewer"));
     expect(runtimeFactsText("reviewer", { reviewerModeId: "auto" })).toBe(unbound("reviewer"));
-    expect(runtimeFactsText("orchestrator", { workerModeId: "auto" })).toBe("");
   });
 });
 
 describe("fullInstructions with Runtime facts", () => {
   const base = BASE_INSTRUCTIONS.manager;
 
-  it("is the base and the hand path with no facts (unbound), and the base, byte for byte, for a bound agent or the Orchestrator", () => {
+  it("is the base and the hand path with no facts (unbound), and the base, byte for byte, for a bound agent", () => {
     expect(fullInstructions("manager", {})).toBe(`${base.trimEnd()}\n\n${unbound("manager")}\n`);
     expect(fullInstructions("manager")).toBe(`${base.trimEnd()}\n\n${unbound("manager")}\n`);
     expect(fullInstructions("manager", { bound: true })).toBe(base);
-    expect(fullInstructions("orchestrator")).toBe(BASE_INSTRUCTIONS.orchestrator);
   });
 
   it("puts the facts after the role text", () => {
@@ -300,7 +289,7 @@ describe("Worker skills in the Manager's Runtime facts", () => {
     const facts = await runtimeFactsOf("manager", paseoExtending("codex"), "/repo", () => {}, status(["polishing-beads", "architecture-premise-audit"]));
     expect(facts.workerSkillsMissing).toEqual(["polishing-beads"]);
     expect(runtimeFactsText("manager", facts)).toBe(
-      unbound("manager", "Worker skills: missing `polishing-beads` — tell the user once, when you confirm the Worker, that it works with lower quality, and point to Beads Manager → Tools & skills."),
+      unbound("manager", "Worker skills: missing `polishing-beads` — tell the user once, when you confirm the Worker, that it works with lower quality, and point to Beads Manager → Settings → Tools & skills."),
     );
   });
 
@@ -323,20 +312,12 @@ describe("Worker skills in the Manager's Runtime facts", () => {
   });
 });
 
-describe("## Owner precedents (autonomy design §B.6, §B.9; PRD REQ-124 b, REQ-117 c)", () => {
-  const precedent = (id: string, overrides: Partial<Precedent> = {}): Precedent => ({
-    id: `p:${id}`,
-    scope: "ws-1",
-    subject: `subject-${id}`,
-    text: `Answer ${id}.`,
-    sourceDecisionId: null,
-    createdAt: "2026-09-20T10:00:00.000Z",
-    expiresAt: "2099-10-20T10:00:00.000Z",
-    supersededBy: null,
-    ...overrides,
-  });
-  const fact = ({ subject, text, scope, expiresAt }: Precedent) => ({ subject, text, scope, expiresAt });
-  const noModes = {};
+/**
+ * ADR-053 decision 3: the owner's precedents are retired. No role's prompt
+ * carries an `## Owner precedents` part, whatever an earlier build left in the
+ * data folder, and the role text stays whole.
+ */
+describe("no owner precedents in a new agent's prompt (ADR-053 decision 3)", () => {
   // The host below lists no modes: its one log line per lookup is not what these tests read.
   beforeEach(() => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -345,132 +326,46 @@ describe("## Owner precedents (autonomy design §B.6, §B.9; PRD REQ-124 b, REQ-
     vi.restoreAllMocks();
   });
 
-  it("writes one line per precedent — subject, text, where, until — after the Runtime facts", () => {
-    const facts = {
-      workerModeId: "bypassPermissions",
-      precedents: [fact(precedent("a", { subject: "user-list-storage", text: "The existing users table." })), fact(precedent("b", { scope: PRECEDENT_SCOPE_ALL }))],
-    };
-    expect(runtimeFactsText("manager", facts)).toBe(
-      `${unbound("manager", LINE)}\n\n${OWNER_PRECEDENTS_HEADING}\n\n` +
-        "- `user-list-storage` — The existing users table. (this project, until 2099-10-20)\n" +
-        "- `subject-b` — Answer b. (all projects, until 2099-10-20)",
-    );
-  });
-
-  it("stands alone without other facts, keeps a text on one line, and names no heading when there are none", () => {
-    const multiline = fact(precedent("m", { text: "Use pnpm.\n\n  Never npm." }));
-    expect(runtimeFactsText("worker", { bound: true, precedents: [multiline] })).toBe(
-      `${OWNER_PRECEDENTS_HEADING}\n\n- \`subject-m\` — Use pnpm. Never npm. (this project, until 2099-10-20)`,
-    );
-    expect(runtimeFactsText("worker", { precedents: [multiline] })).toBe(
-      `${unbound("worker")}\n\n${OWNER_PRECEDENTS_HEADING}\n\n- \`subject-m\` — Use pnpm. Never npm. (this project, until 2099-10-20)`,
-    );
-    expect(precedentLine(multiline)).not.toContain("\n");
-    expect(runtimeFactsText("worker", { bound: true, precedents: [] })).toBe("");
-    expect(runtimeFactsText("worker", { reviewerModeId: "auto", precedents: [] })).toBe(unbound("worker", REVIEWER_LINE));
-  });
-
-  it("gives them only to the Manager and the Worker, at most 20", () => {
-    const many = Array.from({ length: 25 }, (_, i) => fact(precedent(String(i))));
-    expect(runtimeFactsText("reviewer", { precedents: many })).toBe(unbound("reviewer"));
-    expect(runtimeFactsText("orchestrator", { precedents: many })).toBe("");
-    const text = runtimeFactsText("worker", { precedents: many });
-    expect(text.split("\n").filter((line) => line.startsWith("- `"))).toHaveLength(MAX_INJECTED_PRECEDENTS);
-    expect(MAX_INJECTED_PRECEDENTS).toBe(20);
-    expect(text).toContain("`subject-19`");
-    expect(text).not.toContain("`subject-20`");
-  });
-
-  it("puts them after the role text, and keeps the role text whole: the bm.instructions label stays the role file's", () => {
-    const text = fullInstructions("worker", { precedents: [fact(precedent("a"))] });
-    expect(text).toBe(
-      `${BASE_INSTRUCTIONS.worker.trimEnd()}\n\n${unbound("worker")}\n\n${OWNER_PRECEDENTS_HEADING}\n\n- \`subject-a\` — Answer a. (this project, until 2099-10-20)\n`,
-    );
+  it("keeps the role text whole after the facts: the bm.instructions label stays the role file's", () => {
+    const text = fullInstructions("worker", {});
+    expect(text).toBe(`${BASE_INSTRUCTIONS.worker.trimEnd()}\n\n${unbound("worker")}\n`);
     // agent-labels.ts labels an agent whose prompt holds its role text; the label is that text's hash.
     expect(text).toContain(roleTextOf("worker"));
     expect(currentInstructionsHash("worker")).toBe(instructionsHashOf(BASE_INSTRUCTIONS.worker));
   });
 
-  it("reads the workspace's and the global ones, never another project's, newest 20", async () => {
-    const stored = [
-      precedent("global", { scope: PRECEDENT_SCOPE_ALL, createdAt: "2026-09-25T10:00:00.000Z" }),
-      precedent("mine", { createdAt: "2026-09-26T10:00:00.000Z" }),
-      precedent("theirs", { scope: "ws-2", createdAt: "2026-09-27T10:00:00.000Z" }),
-    ];
-    const read = vi.fn((workspaceId: string | undefined) => stored.filter((p) => workspaceId === undefined || p.scope === workspaceId || p.scope === PRECEDENT_SCOPE_ALL));
-    const workspaceOf = vi.fn(async () => "ws-1");
-    const facts = await runtimeFactsOf("worker", noModes, "/repo", () => {}, undefined, { workspaceOf, read });
-    expect(workspaceOf).toHaveBeenCalledWith("/repo");
-    expect(read).toHaveBeenCalledWith("ws-1");
-    expect(facts.precedents).toEqual([fact(stored[0]!), fact(stored[1]!)]);
-
-    const many = Array.from({ length: 30 }, (_, i) => precedent(`n${i}`));
-    const capped = await precedentFactsOf("manager", undefined, { workspaceId: "ws-1", read: () => many });
-    expect(capped.precedents?.map((p) => p.subject)).toEqual(many.slice(0, 20).map((p) => p.subject));
-  });
-
-  it("never gives an inert precedent: a subject no precedent answers (delivery line design §7.4)", async () => {
-    const stored = [precedent("budget", { subject: "review-budget" }), precedent("cap", { subject: "review-cap", scope: PRECEDENT_SCOPE_ALL }), precedent("mine")];
-    const facts = await precedentFactsOf("worker", undefined, { workspaceId: "ws-1", read: () => stored });
-    expect(facts.precedents?.map((p) => p.subject)).toEqual(["subject-mine"]);
-    expect(await precedentFactsOf("manager", undefined, { workspaceId: "ws-1", read: () => stored.slice(0, 2) })).toEqual({});
-  });
-
-  it("injects only the global ones when the workspace cannot be told, and nothing when the read fails", async () => {
-    const stored = [precedent("global", { scope: PRECEDENT_SCOPE_ALL }), precedent("mine"), precedent("theirs", { scope: "ws-2" })];
-    const read = () => stored;
-    for (const workspaceOf of [async () => null, async () => { throw new Error("daemon busy"); }, () => { throw new Error("sync"); }]) {
-      const facts = await precedentFactsOf("worker", "/repo", { workspaceOf: workspaceOf as () => Promise<string | null>, read });
-      expect(facts.precedents?.map((p) => p.subject)).toEqual(["subject-global"]);
-    }
-    expect((await precedentFactsOf("worker", undefined, { read })).precedents?.map((p) => p.subject)).toEqual(["subject-global"]);
-
-    const log = vi.fn();
-    const broken = () => {
-      throw new Error("EACCES");
-    };
-    expect(await runtimeFactsOf("worker", noModes, "/repo", log, undefined, { workspaceId: "ws-1", read: broken, reviewCap: () => DEFAULT_REVIEW })).toEqual({
-      reviewerModeId: "auto",
-      reviewCap: DEFAULT_REVIEW,
-    });
-    expect(log).toHaveBeenCalledWith("[paseo-bm] reading the owner's precedents for a new worker failed: EACCES");
-  });
-
-  it("never reads them for the Reviewer or the Orchestrator, nor without a lookup", async () => {
-    const read = vi.fn(() => [precedent("a")]);
-    expect(await precedentFactsOf("reviewer", "/repo", { workspaceId: "ws-1", read })).toEqual({});
-    expect(await precedentFactsOf("orchestrator", "/repo", { workspaceId: "ws-1", read })).toEqual({});
-    expect(read).not.toHaveBeenCalled();
-    expect((await runtimeFactsOf("manager", noModes, "/repo", () => {})).precedents).toBeUndefined();
-  });
-
-  it("gives a Manager created by manager.ensure the precedents of its workspace, from the data folder, expired and superseded left out", async () => {
+  it("gives a Manager created by manager.ensure none, even with a precedents file an earlier build left in the data folder", async () => {
     const root = mkdtempSync(join(tmpdir(), "bm-precedent-facts-"));
     try {
       const dir = join(root, ".paseo-bm", "autonomy");
       mkdirSync(dir, { recursive: true });
-      const entries = [
-        precedent("global", { scope: PRECEDENT_SCOPE_ALL, createdAt: "2026-09-21T10:00:00.000Z" }),
-        precedent("mine", { createdAt: "2026-09-22T10:00:00.000Z" }),
-        precedent("theirs", { scope: "ws-2" }),
-        precedent("expired", { expiresAt: "2000-01-01T00:00:00.000Z" }),
-        precedent("superseded", { supersededBy: "p:mine" }),
-      ];
-      writeFileSync(join(dir, "precedents.json"), JSON.stringify({ version: 1, entries }));
+      const entry = {
+        id: "p:mine",
+        scope: "ws-1",
+        subject: "subject-mine",
+        text: "Answer mine.",
+        sourceDecisionId: null,
+        createdAt: "2026-09-22T10:00:00.000Z",
+        expiresAt: "2099-10-20T10:00:00.000Z",
+        supersededBy: null,
+      };
+      writeFileSync(join(dir, "precedents.json"), JSON.stringify({ version: 1, entries: [entry, { ...entry, id: "p:global", scope: "*", subject: "subject-global" }] }));
       const text = await currentInstructions("manager", {}, { homedir: () => root, workspaceId: "ws-1" });
-      const globalOnly = await currentInstructions("manager", {}, { homedir: () => root });
-      expect(text).toBe(fullInstructions("manager", { precedents: [fact(entries[1]!), fact(entries[0]!)] }));
-      expect(text).toContain(`${OWNER_PRECEDENTS_HEADING}\n\n- \`subject-mine\` — Answer mine. (this project, until 2099-10-20)\n- \`subject-global\``);
-      for (const other of ["subject-theirs", "subject-expired", "subject-superseded"]) expect(text).not.toContain(other);
-      expect(globalOnly).toBe(fullInstructions("manager", { precedents: [fact(entries[0]!)] }));
+      const noWorkspace = await currentInstructions("manager", {}, { homedir: () => root });
+      expect(text).toBe(fullInstructions("manager", {}));
+      expect(noWorkspace).toBe(fullInstructions("manager", {}));
+      // What follows the role file (which still names the heading) holds no precedents part.
+      const facts = text.slice(BASE_INSTRUCTIONS.manager.trimEnd().length);
+      for (const absent of ["## Owner precedents", "subject-mine", "subject-global"]) expect(facts).not.toContain(absent);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 });
 
-// Delivery line design §5.6: the review cap is made of the owner's settings (`review.maxRereviews`,
-// `review.callsPerBatch`), and a new Worker is told it in its Runtime facts.
+// Delivery line design §5.6: the review cap is made of `review.maxRereviews` and `review.callsPerBatch` —
+// constants at 3 since ADR-053 decision 8, no longer the owner's settings — and a new Worker is told it in its
+// Runtime facts. The line's own parameters are still tested pure (`reviewCapLine`).
 describe("the review cap in a new Worker's Runtime facts", () => {
   const CAP_LINE = "Review: up to 2 re-reviews per batch while blocking findings fall; cap per request: Small 4, Medium 8, Large 16 calls.";
   const review = { maxRereviews: 2, callsPerBatch: 4 };
@@ -483,35 +378,38 @@ describe("the review cap in a new Worker's Runtime facts", () => {
     // A bound Worker keeps the line: its tools enforce the cap, and the role file points at the line.
     expect(runtimeFactsText("worker", { bound: true, reviewerModeId: "auto", reviewCap: review })).toBe(`${RUNTIME_FACTS_HEADING}\n\n${CAP_LINE}`);
     for (const role of ["manager", "reviewer"] as const) expect(runtimeFactsText(role, { reviewCap: review }), role).toBe(unbound(role));
-    expect(runtimeFactsText("orchestrator", { reviewCap: review })).toBe("");
   });
 
   it("reads it when a Worker is created, never without the creation's lookup, and never for another role", async () => {
     const reviewCap = vi.fn(() => review);
     const api = { providers: { listModes: async () => ({ modes: [{ id: "auto", colorTier: "moderate" }] }) } };
-    expect(await runtimeFactsOf("worker", api, "/repo", () => {}, undefined, { workspaceId: "ws-1", read: () => [], reviewCap })).toEqual({
+    expect(await runtimeFactsOf("worker", api, "/repo", () => {}, undefined, { workspaceId: "ws-1", reviewCap })).toEqual({
       reviewerModeId: "auto",
       reviewCap: review,
     });
     expect(await runtimeFactsOf("worker", api, "/repo", () => {})).toEqual({ reviewerModeId: "auto" });
-    expect((await runtimeFactsOf("manager", api, "/repo", () => {}, () => ({ skills: [] }) as never, { workspaceId: "ws-1", read: () => [], reviewCap })).reviewCap).toBeUndefined();
+    expect((await runtimeFactsOf("manager", api, "/repo", () => {}, () => ({ skills: [] }) as never, { workspaceId: "ws-1", reviewCap })).reviewCap).toBeUndefined();
     expect(reviewCap).toHaveBeenCalledOnce();
     // A read that throws costs the line nothing: the defaults, and one log line.
     const log = vi.fn();
-    const facts = await runtimeFactsOf("worker", api, "/repo", log, undefined, { read: () => [], reviewCap: () => { throw new Error("EACCES"); } });
+    const facts = await runtimeFactsOf("worker", api, "/repo", log, undefined, { reviewCap: () => { throw new Error("EACCES"); } });
     expect(facts.reviewCap).toEqual(DEFAULT_REVIEW);
     expect(log).toHaveBeenCalledWith("[paseo-bm] reading the review cap for a new Worker failed: EACCES");
   });
 
-  it("gives a Worker created through currentInstructions the review settings stored in Settings → Coordination", async () => {
+  it("gives a Worker created through currentInstructions the fixed review cap: a file that still stores review.maxRereviews 2 and review.callsPerBatch 4 is ignored (ADR-053 decision 8)", async () => {
     const root = mkdtempSync(join(tmpdir(), "bm-budget-facts-"));
     try {
-      createCoordinationStore(join(root, ".paseo-bm")).set({ key: "review.maxRereviews", value: 2 });
-      createCoordinationStore(join(root, ".paseo-bm")).set({ key: "review.callsPerBatch", value: 4 });
+      const store = createCoordinationStore(join(root, ".paseo-bm"));
+      expect(() => store.set({ key: "review.maxRereviews", value: 2 })).toThrow("review.maxRereviews is no longer a setting: it is fixed at 3");
+      expect(() => store.set({ key: "review.callsPerBatch", value: 4 })).toThrow("review.callsPerBatch is no longer a setting: it is fixed at 3");
+      mkdirSync(join(root, ".paseo-bm", "coordination"), { recursive: true });
+      writeFileSync(store.path, JSON.stringify({ version: 1, review }));
       const api = { providers: { listModes: async () => ({ modes: [{ id: "auto", colorTier: "moderate" }] }) } };
       const worker = await currentInstructions("worker", api, { homedir: () => root });
-      expect(worker).toBe(fullInstructions("worker", { reviewerModeId: "auto", reviewCap: review }));
-      expect(worker.endsWith(`${REVIEWER_LINE}\n${CAP_LINE}\n\n${WORKER_HAND_PATH}\n`)).toBe(true);
+      expect(worker).toBe(fullInstructions("worker", { reviewerModeId: "auto", reviewCap: DEFAULT_REVIEW }));
+      expect(worker.endsWith(`${REVIEWER_LINE}\n${reviewCapLine(DEFAULT_REVIEW)}\n\n${WORKER_HAND_PATH}\n`)).toBe(true);
+      expect(worker).not.toContain(CAP_LINE);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -519,12 +417,12 @@ describe("the review cap in a new Worker's Runtime facts", () => {
 });
 
 /**
- * The action boundary in the Runtime facts (autonomy design §D.2, change-009
- * C3, change-010 C5–C6): each Worker's and Reviewer's own `Action boundary`
- * line, and the child mode its creator is told by its project's switch.
+ * ADR-053 decision 4: there is no action boundary. No role's Runtime facts
+ * carry an `Action boundary` line (nor the Worker's scratch-folder clause that
+ * rode on it), and a project whose stored policy still has the switch on
+ * changes neither the facts nor the child mode its creator is told.
  */
-describe("the Action boundary facts line and the child mode by the project's switch (§D.2, change-010)", () => {
-  const OFF = { on: false as const, reason: "the project's boundary is off" };
+describe("no Action boundary line in any role's Runtime facts (ADR-053 decision 4)", () => {
   let home: string;
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "bm-boundary-facts-"));
@@ -537,79 +435,48 @@ describe("the Action boundary facts line and the child mode by the project's swi
     vi.restoreAllMocks();
   });
 
-  it("writes `Action boundary: on` or `off — <why>` for a Worker and a Reviewer only, after their other facts", () => {
-    expect(actionBoundaryLine({ on: true, modeId: "default" })).toBe("Action boundary: on");
-    expect(actionBoundaryLine(OFF)).toBe("Action boundary: off — the project's boundary is off");
-    expect(runtimeFactsText("worker", { reviewerModeId: "default", actionBoundary: { on: true, modeId: "default" } })).toBe(
-      unbound("worker", "Reviewer mode: `default` — pass it as `settings.modeId` when you create a Reviewer.", "Action boundary: on"),
-    );
-    expect(runtimeFactsText("reviewer", { actionBoundary: OFF })).toBe(unbound("reviewer", "Action boundary: off — the project's boundary is off"));
-    expect(runtimeFactsText("reviewer", { bound: true, actionBoundary: OFF })).toBe(`${RUNTIME_FACTS_HEADING}\n\nAction boundary: off — the project's boundary is off`);
-    expect(runtimeFactsText("manager", { actionBoundary: { on: true, modeId: "default" } })).toBe(unbound("manager"));
-    expect(runtimeFactsText("orchestrator", { actionBoundary: { on: true, modeId: "default" } })).toBe("");
-    // A Reviewer never gets the owner's precedents, even beside its line.
-    expect(runtimeFactsText("reviewer", { actionBoundary: OFF, precedents: [{ subject: "s", text: "t", scope: "all", expiresAt: "2099-01-01T00:00:00.000Z" }] })).not.toContain(OWNER_PRECEDENTS_HEADING);
+  const ROLES = ["manager", "worker", "reviewer"] as const;
+  /** What a role's prompt adds after its role file: the Runtime facts. */
+  const factsOf = (role: (typeof ROLES)[number], prompt: string): string => {
+    expect(prompt.startsWith(BASE_INSTRUCTIONS[role].trimEnd())).toBe(true);
+    return prompt.slice(BASE_INSTRUCTIONS[role].trimEnd().length);
+  };
+
+  it.each(ROLES)("the %s's Runtime facts, bound or not, carry no Action boundary line and no scratch clause", (role) => {
+    const full = { workerModeId: "bypassPermissions", reviewerModeId: "auto", workerSkillsMissing: [] as string[], reviewCap: DEFAULT_REVIEW };
+    for (const facts of [{}, full, { ...full, bound: true }]) {
+      const text = runtimeFactsText(role, facts);
+      expect(text).not.toMatch(/^Action boundary:/m);
+      expect(text).not.toContain("mktemp");
+      expect(factsOf(role, fullInstructions(role, facts))).not.toMatch(/Action boundary/);
+    }
   });
 
-  it("reads the line back only from the Runtime facts; a prompt without it reads as none (off)", () => {
-    const on = fullInstructions("worker", { reviewerModeId: "default", actionBoundary: { on: true, modeId: "default" } });
-    expect(actionBoundaryOfPrompt(on)).toBe("on");
-    expect(actionBoundaryOfPrompt(fullInstructions("reviewer", { actionBoundary: OFF }))).toBe("off");
-    expect(actionBoundaryOfPrompt(fullInstructions("worker", { reviewerModeId: "auto" }))).toBeNull();
-    expect(actionBoundaryOfPrompt(BASE_INSTRUCTIONS.worker)).toBeNull();
-    expect(actionBoundaryOfPrompt(undefined)).toBeNull();
-    // The role text names `Action boundary: on`, a precedent or a prompt after the separator may too: none of them counts.
-    expect(BASE_INSTRUCTIONS.worker).toContain(`\`${ACTION_BOUNDARY_KEY} on\``);
-    const precedent = fullInstructions("worker", {
-      reviewerModeId: "auto",
-      precedents: [{ subject: "s", text: "Action boundary: on", scope: "all", expiresAt: "2099-01-01T00:00:00.000Z" }],
-    });
-    expect(actionBoundaryOfPrompt(precedent)).toBeNull();
-    expect(actionBoundaryOfPrompt(`${fullInstructions("worker", { reviewerModeId: "auto" })}\n---\n\nAction boundary: on\n`)).toBeNull();
-  });
-
-  it("the project of a creation and its switch: on, off, or unknown when the folder names no project", async () => {
-    createAutonomyStore(home).setBoundary({ workspaceId: "ws-on", enabled: true, confirmed: true }, "2026-10-01T08:00:00.000Z");
-    const workspaceOf = async (cwd: string) => ({ "/on": "ws-on", "/off": "ws-off" })[cwd] ?? null;
-    // Delivery line design §3.1: with the repo key the owner's settings follow (the workspace itself: no placement here).
-    expect(await creationProjectOf("/on", { workspaceOf })).toEqual({ workspaceId: "ws-on", repoKey: "ws-on", boundary: "on" });
-    expect(await creationProjectOf("/off", { workspaceOf })).toEqual({ workspaceId: "ws-off", repoKey: "ws-off", boundary: "off" });
-    expect(await creationProjectOf("/elsewhere", { workspaceOf })).toEqual({ workspaceId: null, repoKey: null, boundary: "unknown" });
-    expect(await creationProjectOf("/on", {})).toEqual({ workspaceId: null, repoKey: null, boundary: "unknown" });
-    expect(await creationProjectOf(undefined, { workspaceId: "ws-on" })).toEqual({ workspaceId: "ws-on", repoKey: "ws-on", boundary: "on" });
-    expect(await creationProjectOf("/on", { workspaceOf: async () => { throw new Error("busy"); } })).toEqual({ workspaceId: null, repoKey: null, boundary: "unknown" });
-  });
-
-  it("the Manager is told its project's Worker mode (manager.ensure), the Worker its Reviewer's; a hand-set profile mode or another provider keeps today's", async () => {
-    createAutonomyStore(home).setBoundary({ workspaceId: "ws-on", enabled: true, confirmed: true }, "2026-10-01T08:00:00.000Z");
+  it("a project whose stored switch is still on: the same facts and child modes as anywhere else, and no line", async () => {
+    // The retired autonomy policy an earlier build wrote, with this project's switch on.
+    mkdirSync(join(home, "autonomy"), { recursive: true });
+    writeFileSync(join(home, "autonomy", "policy.json"), JSON.stringify({ version: 1, projects: {}, challenger: {}, boundary: { "ws-on": { enabled: true, at: "2026-10-01T08:00:00.000Z" } } }));
     const claude = [{ id: "plan", colorTier: "planning" }, { id: "default", colorTier: "safe" }, { id: "auto", colorTier: "moderate" }, { id: "bypassPermissions", colorTier: "dangerous" }];
-    const api = (bases: Record<string, string>, profiles: unknown[] = []) => ({
+    const api = {
       providers: { listModes: async () => ({ modes: claude }) },
-      config: { get: async () => ({ config: { providers: Object.fromEntries(Object.entries(bases).map(([alias, base]) => [alias, { extends: base }])), agentProfiles: profiles } }) },
-    });
-    const claudeAll = api({ "bm-worker": "claude", "bm-reviewer": "claude" });
-    expect(await currentInstructions("manager", claudeAll, { workspaceId: "ws-on" })).toContain("Worker mode: `default` —");
-    expect(await currentInstructions("manager", claudeAll, { workspaceId: "ws-off" })).toContain("Worker mode: `bypassPermissions` —");
-    expect(await currentInstructions("manager", claudeAll, {})).toContain("Worker mode: `bypassPermissions` —");
-    const worker = await runtimeFactsOf("worker", claudeAll, "/on", () => {}, undefined, { workspaceOf: async () => "ws-on" });
-    expect(worker.reviewerModeId).toBe("default");
-    expect((await runtimeFactsOf("worker", claudeAll, "/off", () => {}, undefined, { workspaceOf: async () => "ws-off" })).reviewerModeId).toBe("auto");
-    // A mode hand-set on the child's profile wins (§D.4); a provider on detection keeps today's rule.
-    const handSet = api({ "bm-worker": "claude" }, [{ id: "bm-worker", modeId: "auto" }]);
-    expect(await currentInstructions("manager", handSet, { workspaceId: "ws-on" })).toContain("Worker mode: `auto` —");
-    const unknownBase = api({});
-    expect(await currentInstructions("manager", unknownBase, { workspaceId: "ws-on" })).toContain("Worker mode: `bypassPermissions` —");
-    // The Reviewer fallback follows the table when no list can be read.
-    const noList = { config: claudeAll.config, providers: { listModes: async () => ({ error: "busy" }) } };
-    expect((await runtimeFactsOf("worker", noList, "/on", () => {}, undefined, { workspaceOf: async () => "ws-on" })).reviewerModeId).toBe("default");
-    expect((await runtimeFactsOf("worker", noList, "/off", () => {}, undefined, { workspaceOf: async () => "ws-off" })).reviewerModeId).toBe("auto");
+      config: { get: async () => ({ config: { providers: { "bm-worker": { extends: "claude" }, "bm-reviewer": { extends: "claude" } }, agentProfiles: [] } }) },
+    };
+    const onManager = await currentInstructions("manager", api, { workspaceId: "ws-on" });
+    expect(onManager).toContain("Worker mode: `bypassPermissions` —");
+    expect(factsOf("manager", onManager)).not.toMatch(/Action boundary/);
+    const worker = await runtimeFactsOf("worker", api, "/on", () => {}, undefined, { workspaceOf: async () => "ws-on" });
+    expect(worker.reviewerModeId).toBe("auto");
+    expect(factsOf("worker", fullInstructions("worker", worker))).not.toMatch(/Action boundary/);
+    // The project of a creation carries no switch any more.
+    expect(await creationProjectOf("/on", { workspaceOf: async () => "ws-on" })).toEqual({ workspaceId: "ws-on", repoKey: "ws-on" });
+    expect(await creationProjectOf("/on", {})).toEqual({ workspaceId: null, repoKey: null });
   });
 });
 
 describe("a bound agent's Runtime facts and an unbound agent's hand path (design §16.5, §16.12; ADR-027 decision 9)", () => {
   it("says the agent is bound when the creation hook kept its token URL", async () => {
     const api = { providers: { listModes: vi.fn(async () => ({ modes: [] })) } };
-    const lookup = { read: () => [], boundary: "off" as const, reviewCap: () => DEFAULT_REVIEW };
+    const lookup = { reviewCap: () => DEFAULT_REVIEW };
     expect(await runtimeFactsOf("reviewer", api, "/repo", () => {}, undefined, { ...lookup, bound: true })).toEqual({ bound: true });
     expect(await runtimeFactsOf("reviewer", api, "/repo", () => {}, undefined, lookup)).toEqual({});
   });
@@ -623,11 +490,6 @@ describe("a bound agent's Runtime facts and an unbound agent's hand path (design
     expect(BASE_INSTRUCTIONS[role]).not.toContain(HAND_PATH_HEADING);
   });
 
-  it("never gives the Orchestrator a hand path", () => {
-    expect(runtimeFactsText("orchestrator", {})).toBe("");
-    expect(fullInstructions("orchestrator", { bound: true })).toBe(BASE_INSTRUCTIONS.orchestrator);
-  });
-
   it("drops the child mode line for a bound Manager or Worker: its tools create the child with its mode (§16.6)", () => {
     expect(runtimeFactsText("manager", { bound: true, workerModeId: "bypassPermissions", workerSkillsMissing: [] })).toBe(`${RUNTIME_FACTS_HEADING}\n\nWorker skills: all present.`);
     expect(runtimeFactsText("worker", { bound: true, reviewerModeNone: true })).toBe("");
@@ -638,10 +500,7 @@ describe("a bound agent's Runtime facts and an unbound agent's hand path (design
     expect(runtimeFactsText("worker", {})).toContain("\nphase: received | beads-done | blocked | finished | stopped\n");
   });
 
-  it("keeps the facts readers working on an unbound agent's prompt: the boundary line, and BM-SETTINGS' mode line", () => {
-    const prompt = fullInstructions("worker", { reviewerModeId: "auto", actionBoundary: { on: true, modeId: "default" } });
-    expect(actionBoundaryOfPrompt(prompt)).toBe("on");
-    expect(actionBoundaryOfPrompt(fullInstructions("reviewer", {}))).toBeNull();
+  it("keeps the facts reader working on an unbound agent's prompt: BM-SETTINGS' mode line", () => {
     const facts = runtimeFactsText("worker", { reviewerModeNone: true }).split("\n");
     expect(facts.filter((line) => / mode: /.test(line))).toEqual(["Reviewer mode: none — do not pass `settings.modeId` when you create a Reviewer; Paseo sets it."]);
   });

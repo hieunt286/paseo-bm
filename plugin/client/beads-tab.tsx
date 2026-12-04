@@ -3,17 +3,15 @@
  * workspace panel Paseo lists in the "+" menu of the tab bar — the dropdown on
  * desktop and the "New tab" screen on mobile.
  *
- * It is the workspace's project page of Projects (autonomy design §A.12,
- * experience concept §3, change-014 outcome 5): Overview · Requests · Beads ·
- * Metrics · Agents, opened on Beads. A workspace panel cannot open the Beads
- * Manager surface, so the page is drawn here, without a back button or a
- * title (and its Overview names the autonomy level without a way to
- * Settings): the tab already lives in its workspace. Its data stays in the
- * React Query cache under the same keys, so the surface and the tab share one
- * read.
+ * It shows the beads and the requests of the mission that owns the workspace
+ * (ADR-053 decision 8): the mission page's beads part, drawn here by
+ * `MissionBeadsPanel` (`missions.tsx`), since a workspace panel cannot open
+ * the Beads Manager surface — or, when no mission owns the workspace, the
+ * open missions to choose one from. Its reads share the surface's React Query
+ * keys, so the surface and the tab read once.
  *
  * `/bm-worker-new` opens this tab where it was typed: its notice
- * (`worker-new.ts`) shows above the page, with an "Open Main" action, until
+ * (`worker-new.ts`) shows above the mission, with an "Open Main" action, until
  * dismissed.
  *
  * Client rules: React Native primitives only, colours from `theme.colors`, no
@@ -22,10 +20,9 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useMemo, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
+import { MissionBeadsPanel } from "./missions";
 import { dashboardStyles } from "./styles";
-import { BEADS_TAB_INITIAL } from "./surface-view";
 import { Button } from "./ui";
-import { ProjectPage } from "./work";
 import { workerNewNotices } from "./worker-new";
 
 export function BeadsTabPanel(props: PluginWorkspacePanelProps) {
@@ -46,5 +43,5 @@ export function BeadsTabPanel(props: PluginWorkspacePanelProps) {
         </View>
       </View>
     );
-  return <ProjectPage {...props} label={null} initialTab={BEADS_TAB_INITIAL} status={status} />;
+  return <MissionBeadsPanel {...props} status={status} />;
 }

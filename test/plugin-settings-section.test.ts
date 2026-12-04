@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import type { RoleSetting, RolesOptions, SetupStatus } from "../plugin/shared/contracts";
-import { DEFAULT_COORDINATION_SETTINGS } from "../plugin/shared/coordination";
 import { dashboardStyles } from "../plugin/client/styles";
 import {
   DEFAULT_OPEN_GROUPS,
@@ -8,10 +7,8 @@ import {
   SETTINGS_GROUPS,
   THRESHOLD_NOTE,
   agentsGroupState,
-  coordinationGroupState,
   dataGroupState,
   groupHeaderView,
-  precedentsGroupState,
   storageSummary,
   toggleGroup,
   type StoredWorkspaceBytes,
@@ -27,12 +24,13 @@ import {
 } from "../plugin/client/settings-machine-model";
 import { SAME_FAMILY_NOTICE, roleDraftOf, roleFormView } from "../plugin/client/settings-roles-model";
 import type { ConfirmDialog } from "../plugin/client/ui-types";
-import { allNodes, pressables, renderTree, texts, type RNode } from "./helpers/element-tree";
+import { allNodes, pressables, renderTree, texts } from "./helpers/element-tree";
 
 /**
  * Settings (experience concept §4.4, autonomy design §A.12, §G.7; change-014
- * outcome 5): Autonomy and Coordination open, then More — Agents, Precedents
- * and Data — each folded to one line with its state. The states are pure and
+ * outcome 5): Coordination open, then More — Agents and Data — each folded to
+ * one line with its state; no Autonomy level and no Precedents (ADR-053
+ * decision 3). The states are pure and
  * tested here; the hook-free pieces of `settings-section.tsx` are expanded with the
  * element-tree helper, `react-native` and the SDK being named stand-ins.
  */
@@ -162,7 +160,7 @@ function readyStatus(overrides: Partial<SetupStatus> = {}): SetupStatus {
     },
     extras: { manager: 0, worker: 0, reviewer: 0 },
     setup: {
-      roles: { present: ["manager", "worker", "reviewer", "orchestrator"], missing: [], created: null, cleanedUpAt: null },
+      roles: { present: ["manager", "worker", "reviewer"], missing: [], created: null, cleanedUpAt: null },
       agentTools: { injectIntoAgents: true, setBy: null },
       logins: [{ provider: "claude", roles: ["manager", "worker", "reviewer"], state: "logged-in", loginCommand: "claude auth login", guidance: null }],
       skillsRun: null,
@@ -186,11 +184,10 @@ const stored = (overrides: Partial<StoredWorkspaceBytes> & { workspaceId: string
 });
 
 describe("More's groups (change-014 outcome 5)", () => {
-  it("are Agents, Precedents and Data, in that order, all folded at first", () => {
-    expect(SETTINGS_GROUPS.map((group) => group.title)).toEqual(["Agents", "Precedents", "Data"]);
+  it("are Agents and Data, in that order, all folded at first: no Precedents (ADR-053 decision 3)", () => {
+    expect(SETTINGS_GROUPS.map((group) => group.title)).toEqual(["Agents", "Data"]);
     expect(SETTINGS_GROUPS.map((group) => group.hint)).toEqual([
-      "Manager, Worker, Reviewer, Orchestrator — provider, model, mode",
-      "your standing answers",
+      "Manager, Worker, Reviewer — provider, model, mode",
       "data folder, trace storage, remove settings",
     ]);
     expect(DEFAULT_OPEN_GROUPS.size).toBe(0);
@@ -201,15 +198,8 @@ describe("More's groups (change-014 outcome 5)", () => {
     expect([...agents]).toEqual(["agents"]);
     expect([...toggleGroup(agents, "data")].sort()).toEqual(["agents", "data"]);
     expect([...toggleGroup(agents, "agents")]).toEqual([]);
-    expect([...toggleGroup(DEFAULT_OPEN_GROUPS, "precedents")]).toEqual(["precedents"]);
+    expect([...toggleGroup(DEFAULT_OPEN_GROUPS, "data")]).toEqual(["data"]);
     expect(SETTINGS_GROUPS.every((group) => group.opens)).toBe(true);
-  });
-
-  it("the Precedents line counts the active ones", () => {
-    expect(precedentsGroupState(undefined)).toEqual(GROUP_LOADING);
-    expect(precedentsGroupState(undefined, true)).toEqual({ text: "The precedents could not be read", tone: "danger" });
-    expect(precedentsGroupState([])).toEqual({ text: "None yet", tone: "muted" });
-    expect(precedentsGroupState([{}, {}] as never)).toEqual({ text: "2 active", tone: "muted" });
   });
 });
 
@@ -229,7 +219,15 @@ describe("a section heading (hook-free)", () => {
 describe("the Agents line", () => {
   it("reads 'Checking…' until the status answers, then how many roles are ready", () => {
     expect(agentsGroupState(undefined)).toEqual(GROUP_LOADING);
-    expect(agentsGroupState(readyStatus())).toEqual({ text: "4 roles ready · agent tools on · signed in", tone: "success" });
+    expect(agentsGroupState(readyStatus())).toEqual({ text: "3 roles ready · agent tools on · signed in", tone: "success" });
+  });
+
+  it("neither counts nor names the retired Orchestrator an older server still reports (ADR-053 decision 1)", () => {
+    // Written so it compiles whether or not the shared role union still names it.
+    const older = withSetup({ roles: { present: ["manager", "worker", "reviewer", "orchestrator" as never], missing: [], created: null, cleanedUpAt: null } });
+    expect(agentsGroupState(older)).toEqual({ text: "3 roles ready · agent tools on · signed in", tone: "success" });
+    const missing = withSetup({ roles: { present: ["manager", "worker", "reviewer"], missing: ["orchestrator" as never], created: null, cleanedUpAt: null } });
+    expect(agentsGroupState(missing)).toEqual({ text: "3 roles ready · agent tools on · signed in", tone: "success" });
   });
 
   it("names every problem, the worst first, in the worst tone", () => {
@@ -306,15 +304,6 @@ describe("the Data group", () => {
   });
 });
 
-describe("the Coordination group (autonomy design §G.7)", () => {
-  it("reads 'Checking…' until the settings answer, then the two switches; the retired advice cadence is not named (ADR-029 decision 9)", () => {
-    expect(coordinationGroupState(undefined)).toEqual(GROUP_LOADING);
-    expect(coordinationGroupState(DEFAULT_COORDINATION_SETTINGS)).toEqual({ text: "compaction and handoff on", tone: "muted" });
-    expect(coordinationGroupState({ ...DEFAULT_COORDINATION_SETTINGS, advice: { everyFinished: 0 } }).text).toBe("compaction and handoff on");
-    expect(coordinationGroupState(undefined, true)).toEqual({ text: "The coordination settings could not be read", tone: "danger" });
-  });
-});
-
 describe("the group header (hook-free)", () => {
   const header = (view: ReturnType<typeof groupHeaderView>, onToggle = noop) =>
     renderTree(SettingsGroupHeader({ view, onToggle, styles, theme }));
@@ -325,9 +314,9 @@ describe("the group header (hook-free)", () => {
     const [button] = pressables(folded);
     expect(button!.props.accessibilityRole).toBe("button");
     expect(button!.props.accessibilityState).toEqual({ expanded: false });
-    expect(button!.props.accessibilityLabel).toBe("Agents, Manager, Worker, Reviewer, Orchestrator — provider, model, mode: Agent tools off. Expand.");
+    expect(button!.props.accessibilityLabel).toBe("Agents, Manager, Worker, Reviewer — provider, model, mode: Agent tools off. Expand.");
     // "Title · what it holds" at the left, the state and › at the right (the approved mockup).
-    expect(texts(folded)).toEqual(["Agents · Manager, Worker, Reviewer, Orchestrator — provider, model, mode", " · Manager, Worker, Reviewer, Orchestrator — provider, model, mode", "Agent tools off ›"]);
+    expect(texts(folded)).toEqual(["Agents · Manager, Worker, Reviewer — provider, model, mode", " · Manager, Worker, Reviewer — provider, model, mode", "Agent tools off ›"]);
     // The state line is drawn in its tone's colour, through the theme.
     const state = allNodes(folded).find((node) => node.type === "Text" && texts([node])[0] === "Agent tools off ›")!;
     expect(JSON.stringify(state.props.style)).toContain("#statusWarning");
@@ -340,13 +329,6 @@ describe("the group header (hook-free)", () => {
     expect(JSON.stringify(allNodes(open).find((node) => node.type === "Text" && texts([node])[0] === "32 MB of traces ⌄")!.props.style)).toContain("#foregroundMuted");
     expect(pressables(open)[0]!.props.accessibilityState).toEqual({ expanded: true });
     expect(pressables(open)[0]!.props.accessibilityLabel).toMatch(/Collapse\.$/);
-  });
-
-  it("opens Precedents like the others: one button with its count", () => {
-    const nodes = header(groupHeaderView("precedents", { text: "2 active", tone: "muted" }, false));
-    expect(pressables(nodes)).toHaveLength(1);
-    expect(texts(nodes)).toEqual(["Precedents · your standing answers", " · your standing answers", "2 active ›"]);
-    expect((nodes[0] as RNode).props.accessibilityLabel).toBe("Precedents, your standing answers: 2 active. Expand.");
   });
 });
 

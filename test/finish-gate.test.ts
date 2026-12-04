@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { finishGateLineOf, finishGateOf, readFinishGate, type FinishGateBatch, type FinishGateInput, type FinishGateReport, type FinishGateRequest } from "../plugin/server/finish-gate";
 import { clearJsonFileCache } from "../plugin/server/data-files";
@@ -7,7 +8,7 @@ import { createRequestRegistry, clearRequestRegistryCache } from "../plugin/serv
 import type { GitRunner } from "../plugin/server/repo-tool";
 import { appendRecord, clearTraceStoreCache } from "../plugin/server/trace-store";
 import type { Evidence, ParsedReport } from "../plugin/shared/contracts";
-import { createCoordinationStore } from "../plugin/server/coordination-store";
+import { COORDINATION_DIR_NAME, COORDINATION_SETTINGS_FILE, createCoordinationStore } from "../plugin/server/coordination-store";
 import { fakePaseo } from "./helpers/fake-paseo";
 import { dataFolder, removeDataFolders } from "./helpers/data-folder";
 import { turn } from "./fixtures/orchestrator-traces";
@@ -289,14 +290,16 @@ describe("readFinishGate over the stores", () => {
     expect(verdict).toEqual({ passed: true, reasons: [], commit: SHA });
   });
 
-  it("an unknown request fails closed; a CI setting is read from the store", async () => {
+  it("an unknown request fails closed; CI is off, a constant (ADR-053 decision 8): a file storing it on, and a reported red CI, change nothing", async () => {
     const home = dataFolder();
     expect(await readFinishGate(home, { workspaceId: WS, requestId: REQ1, report: parsed({}), place: null, live, paseo: null }, deps)).toEqual({ passed: false, reasons: [`request ${REQ1} of its chain could not be read`], commit: null });
     const requestId = requestWithPassedBatch(home);
-    createCoordinationStore(home).set({ key: "integration.ci", value: "on" });
+    expect(() => createCoordinationStore(home).set({ key: "integration.ci", value: "on" })).toThrow('integration.ci is no longer a setting: it is fixed at "off"');
+    mkdirSync(join(home, COORDINATION_DIR_NAME), { recursive: true });
+    writeFileSync(join(home, COORDINATION_DIR_NAME, COORDINATION_SETTINGS_FILE), JSON.stringify({ version: 1, integration: { ci: "on" } }));
     await appendRecord(location(home), turn({ workspaceId: WS, agentId: WORKER, role: "worker", requestId, at: "2026-11-10T09:00:00.000Z", endedAt: "2026-11-10T09:00:00.000Z", evidence: [shell("npm test", "2026-11-10T09:00:00.000Z")] }));
     const red = await readFinishGate(home, { workspaceId: WS, requestId, report: parsed({ requestId, filesChanged: [], integration: { commit: SHA, ci: "failure" } }), place, live, paseo: null }, deps);
-    expect(red.reasons).toEqual(["CI failed on the reported commit"]);
+    expect(red.reasons).not.toContain("CI failed on the reported commit");
   });
 });
 

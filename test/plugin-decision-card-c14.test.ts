@@ -8,6 +8,7 @@ import {
   DECISION_POLL_MS,
   DECISION_UI_IDLE,
   RECOMMENDED_MARK,
+  RETIRED_CARD_LINE,
   SUGGESTS_MARKS,
   decisionCardView,
   runDecisionAsk,
@@ -15,16 +16,16 @@ import {
   type AskUi,
   type DecisionUi,
 } from "../plugin/client/chat-card-decision";
-import { decidedByWords, seedOf } from "../plugin/client/inbox-model";
-import { answerDecision, type Decision } from "../plugin/shared/decisions";
+import { isMainAnswer, seedOf } from "../plugin/client/inbox-model";
+import { answerDecision, type Decision, type DecisionOption } from "../plugin/shared/decisions";
 import type { DecisionThread } from "../plugin/shared/decision-threads";
 
 /**
  * Change-014 on the decision card (outcomes 2 and 3, ADR-025): the
  * proposal as the primary option at Co-pilot and up — the request's Main's
- * (missions design §8), else an older record's Orchestrator's; Ask back
- * with its conversation on a Worker's question or an Orchestrator's decision;
- * and "decided for you by the Orchestrator" for an answer made on the policy.
+ * (missions design §8); Ask back with its conversation on a Worker's
+ * question; and how a stored answer of a retired answerer still reads. A
+ * stored card of a retired mechanism (ADR-053) is read-only.
  */
 
 // The root tsconfig has no `jsx`, so the .tsx module loads through a non-literal specifier.
@@ -42,10 +43,10 @@ const AT = new Date("2026-09-29T07:40:00.000Z");
 const NOW = new Date("2026-09-29T07:45:00.000Z");
 const O_ID = "o:3f1c2b9a-0d4e-4c55-9f00-1234567890ab";
 
-/** An open Worker question the Orchestrator predicted `c` for on an older record (`bm_predict`, retired; Hold; the recommended option is `a`). */
+/** An open Worker question its mission's Main predicted `c` for (missions design §8; Hold; the recommended option is `a`). */
 function predicted(optionKey = "c", overrides: Partial<Decision> = {}): Decision {
   return makeDecision({
-    prediction: { recommended: { optionKey: "a" }, orchestrator: { optionKey, reason: "Hold until the contract tests pass.", at: "2026-09-29T07:41:00.000Z" } },
+    prediction: { recommended: { optionKey: "a" }, orchestrator: null, main: { optionKey, reason: "Hold until the contract tests pass.", at: "2026-09-29T07:41:00.000Z" } },
     ...overrides,
   });
 }
@@ -93,8 +94,8 @@ function thread(id: string, ...entries: Array<["owner" | "asker", string]>): Dec
 }
 
 describe("the proposal on the card (change-014 outcome 2)", () => {
-  it("shows a Main's prediction as \"Main suggests\", before an older Orchestrator one; an old Orchestrator one alone still reads \"Orchestrator suggests\"", () => {
-    expect(SUGGESTS_MARKS).toEqual({ main: "Main suggests", orchestrator: "Orchestrator suggests" });
+  it("shows a Main's prediction as \"Main suggests\"; a retired Orchestrator's stored one is never shown (ADR-053 decision 1)", () => {
+    expect(SUGGESTS_MARKS).toEqual({ main: "Main suggests" });
     const mainPrediction = { optionKey: "c", reason: "Hold: the mission's contract lands first.", at: "2026-09-29T07:42:00.000Z" };
     const byMain = view(makeDecision({ prediction: { recommended: { optionKey: "a" }, orchestrator: null, main: mainPrediction } }));
     expect(byMain.options.map(({ key, mark, primary }) => ({ key, mark, primary }))).toEqual([
@@ -114,32 +115,35 @@ describe("the proposal on the card (change-014 outcome 2)", () => {
     expect(both.options[0]!.mark).toBe(RECOMMENDED_MARK);
     expect(both.proposal).toBe("Main: Hold: the mission's contract lands first.");
 
-    // An old record with the Orchestrator's prediction only.
-    const old = view(predicted());
-    expect(old.options[2]).toMatchObject({ mark: "Orchestrator suggests", primary: true, accessibilityLabel: "Answer: Hold (the Orchestrator suggests it)" });
-    expect(old.proposal).toBe("Orchestrator: Hold until the contract tests pass.");
-    expect(old.details).toContain("Orchestrator suggests: c at 2026-09-29T07:41:00.000Z");
+    // An old record with the Orchestrator's prediction only: no proposal, the recommended option is primary.
+    const old = view(makeDecision({ prediction: { recommended: { optionKey: "a" }, orchestrator: { optionKey: "c", reason: "Hold until the contract tests pass.", at: "2026-09-29T07:41:00.000Z" } } }));
+    expect(old.proposal).toBeNull();
+    expect(old.options.map(({ key, mark, primary }) => ({ key, mark, primary }))).toEqual([
+      { key: "a", mark: RECOMMENDED_MARK, primary: true },
+      { key: "b", mark: null, primary: false },
+      { key: "c", mark: null, primary: false },
+    ]);
+    expect(JSON.stringify(old)).not.toContain("Orchestrator suggests");
   });
-
 
   it("makes the suggested option the primary one, marked, with its reason under the options; the recommended keeps its mark as secondary", () => {
     const shown = view(predicted());
     expect(shown.options.map(({ key, label, mark, primary }) => ({ key, label, mark, primary }))).toEqual([
       { key: "a", label: "Push contract only", mark: RECOMMENDED_MARK, primary: false },
       { key: "b", label: "Push both and publish", mark: null, primary: false },
-      { key: "c", label: "Hold", mark: SUGGESTS_MARKS.orchestrator, primary: true },
+      { key: "c", label: "Hold", mark: SUGGESTS_MARKS.main, primary: true },
     ]);
-    expect(shown.options[2]!.accessibilityLabel).toBe("Answer: Hold (the Orchestrator suggests it)");
+    expect(shown.options[2]!.accessibilityLabel).toBe("Answer: Hold (the Main suggests it)");
     expect(shown.options[0]!.accessibilityLabel).toBe("Answer: Push contract only (recommended); allows push");
-    expect(shown.proposal).toBe("Orchestrator: Hold until the contract tests pass.");
-    expect(shown.details).toContain("Orchestrator suggests: c at 2026-09-29T07:41:00.000Z");
+    expect(shown.proposal).toBe("Main: Hold until the contract tests pass.");
+    expect(shown.details).toContain("Main suggests: c at 2026-09-29T07:41:00.000Z");
     const nodes = draw(shown);
-    expect(texts(nodes)).toEqual(expect.arrayContaining(["Hold", "Orchestrator suggests", "Push contract only", "Recommended", "Orchestrator: Hold until the contract tests pass."]));
+    expect(texts(nodes)).toEqual(expect.arrayContaining(["Hold", "Main suggests", "Push contract only", "Recommended", "Main: Hold until the contract tests pass."]));
   });
 
-  it("marks both on one button when the Orchestrator suggests the recommended option", () => {
+  it("marks both on one button when the Main suggests the recommended option", () => {
     const shown = view(predicted("a"));
-    expect(shown.options[0]).toMatchObject({ label: "Push contract only", mark: `${SUGGESTS_MARKS.orchestrator} · ${RECOMMENDED_MARK}`, primary: true, accessibilityLabel: "Answer: Push contract only (the Orchestrator suggests it; recommended); allows push" });
+    expect(shown.options[0]).toMatchObject({ label: "Push contract only", mark: `${SUGGESTS_MARKS.main} · ${RECOMMENDED_MARK}`, primary: true, accessibilityLabel: "Answer: Push contract only (the Main suggests it; recommended); allows push" });
     expect(shown.options.filter((option) => option.primary)).toHaveLength(1);
   });
 
@@ -164,7 +168,7 @@ describe("the proposal on the card (change-014 outcome 2)", () => {
 });
 
 describe("Ask back on the card (change-014 outcome 3)", () => {
-  it("offers Ask back beside Own words… on an open Worker question and an Orchestrator's decision, never on held, fallback or override ones", () => {
+  it("offers Ask back beside Own words… on an open Worker question, never on a retired Orchestrator's, held, fallback or override one", () => {
     const q = view(makeDecision());
     expect(q.askBack).toMatchObject({ offered: true, box: null, conversation: [], status: null, accessibilityLabel: "Ask the Worker a question before you decide" });
     const nodes = draw(q, { onAsk: askHandlers() });
@@ -176,15 +180,12 @@ describe("Ask back on the card (change-014 outcome 3)", () => {
       "Answer in your own words",
       "Show details",
     ]);
-    expect(view(makeDecision({ id: O_ID, askedBy: { role: "orchestrator", agentId: "orch-1" }, requestId: null, round: null })).askBack?.accessibilityLabel).toBe(
-      "Ask the Orchestrator a question before you decide",
-    );
+    // ADR-053 decision 1: the Orchestrator is gone, so nobody answers a question about its decision.
+    expect(view(makeDecision({ id: O_ID, askedBy: { role: "orchestrator", agentId: "orch-1" }, requestId: null, round: null })).askBack).toBeNull();
     for (const id of ["h:agent-worker:perm-1", "f:fb-000000000d02", "r:5b1e"]) expect(view(makeDecision({ id })).askBack).toBeNull();
   });
 
-  it("a held action carries the danger bar and its kind label; a Worker's open question the warning ones; a settled one neither colour", () => {
-    expect(view(makeDecision({ id: "h:agent-worker:perm-1" })).frame).toMatchObject({ bar: "danger", label: { tone: "danger" }, icon: "Lock" });
-    expect(view(makeDecision({ id: "h:agent-worker:perm-1" })).frame.label?.text).toMatch(/^HELD ACTION · [A-Z]+$/);
+  it("a Worker's open question carries the warning bar and kind label; a settled one neither colour", () => {
     expect(view(makeDecision()).frame).toMatchObject({ bar: "warning", chip: null, recipient: null });
     expect(view(makeDecision()).frame.label?.text).toMatch(/^DECISION · [A-Z]+$/);
     const answered = answerDecision(makeDecision(), { via: "inbox", optionKey: "c", at: "2026-09-29T07:44:00.000Z" });
@@ -291,20 +292,20 @@ describe("Ask back on the card (change-014 outcome 3)", () => {
   });
 });
 
-describe("decided for you by the Orchestrator (change-014, ADR-025)", () => {
+describe("a stored answer made for the owner (change-014, ADR-025)", () => {
   function policyAnswer(decision: Decision): Decision {
     const result = answerDecision(decision, { by: "policy", via: "autopilot", optionKey: "c", class: "scope", reason: "Hold is the safe choice.", at: "2026-09-29T07:42:00.000Z" });
     if (!result.ok) throw new Error(result.message);
     return result.decision;
   }
 
-  it("names the Orchestrator on the card and in Details, and the Inbox line the same", () => {
+  it("names the Orchestrator on the card and in Details for a policy answer stored before ADR-053; Decided for you lists only the Main's", () => {
     const decided = policyAnswer(makeDecision({ class: "scope" }));
     const shown = view(decided);
     expect(shown.frame.authority?.startsWith("decided for you by the Orchestrator · ")).toBe(true);
     expect(shown.details).toContain("Answered by: the Orchestrator (scope)");
     expect(JSON.stringify(shown)).not.toContain("the policy ·");
-    expect(decidedByWords(decided)).toBe("the Orchestrator");
+    expect(isMainAnswer(decided)).toBe(false);
   });
 
   it("says 'your earlier policy' for an answer an older build stored with the recommended option as predictor", () => {
@@ -313,7 +314,7 @@ describe("decided for you by the Orchestrator (change-014, ADR-025)", () => {
     const shown = view(old);
     expect(shown.frame.authority?.startsWith("decided for you by your earlier policy · ")).toBe(true);
     expect(shown.details).toContain("Answered by: your earlier policy (recommended option, scope)");
-    expect(decidedByWords(old)).toBe("your earlier policy");
+    expect(isMainAnswer(old)).toBe(false);
   });
 
   it("names the Main for an answer the request's Main gave (missions design §8), never the owner or the policy", () => {
@@ -323,7 +324,40 @@ describe("decided for you by the Orchestrator (change-014, ADR-025)", () => {
     expect(shown.frame.authority?.startsWith("decided for you by the Main · ")).toBe(true);
     expect(shown.details).toContain("Answered by: the Main (scope)");
     expect(JSON.stringify(shown)).not.toMatch(/answered by you|your policy/);
-    expect(decidedByWords(result.decision)).toBe("the Main");
+    expect(isMainAnswer(result.decision)).toBe(true);
+  });
+});
+
+describe("a stored card of a retired mechanism (ADR-053 decisions 1, 3 and 4)", () => {
+  /** A prepared action of a retired kind, as an older build stored it on an option. */
+  const retiredOption = (kind: string): DecisionOption =>
+    ({ key: "apply", label: "Apply it", recommended: true, effects: [], action: { kind, missionId: "mis-0123456789" } }) as unknown as DecisionOption;
+  const stored: Array<[string, Decision]> = [
+    ["the Orchestrator's", makeDecision({ id: O_ID, askedBy: { role: "orchestrator", agentId: "orch-1" }, requestId: null, round: null })],
+    // An override of the Orchestrator's decision: its answer would go to the retired Orchestrator.
+    ["an override of the Orchestrator's", makeDecision({ id: "r:override-of-o", supersedes: O_ID, askedBy: { role: "orchestrator", agentId: "orch-1" }, requestId: null, round: null })],
+    ["a held action", makeDecision({ id: "h:agent-worker:perm-1", askedBy: { role: "plugin", agentId: null }, question: "The Worker asks to run `git push`. Held: it pushes. Allow it once?" })],
+    ...["mission-split", "mission-merge", "arbitration"].map(
+      (kind): [string, Decision] => [kind, makeDecision({ id: `m:mis-0123456789:${kind}`, workspaceId: "mis-0123456789", requestId: null, askedBy: { role: "plugin", agentId: "main-aix-0001" }, options: [retiredOption(kind)] })],
+    ),
+  ];
+
+  it.each(stored)("%s, still open, reads withdrawn with nothing to answer, no own words and no Ask back", (_name, decision) => {
+    const shown = view(decision);
+    expect(shown).toMatchObject({ options: [], ownWords: false, confirmChat: false, confirm: null, askBack: null, proposal: null });
+    expect(shown.frame).toMatchObject({ chip: { text: "Withdrawn" }, body: [RETIRED_CARD_LINE] });
+    expect(shown.frame.bar).toBeUndefined();
+    expect(shown.frame.label?.tone).toBe("muted");
+    // Drawn with every handler, the only thing to press is Details.
+    expect(labels(draw(shown, { onAsk: askHandlers() }))).toEqual(["Show details"]);
+  });
+
+  it("keeps a settled one as it was stored", () => {
+    const answered = answerDecision(makeDecision({ id: O_ID, askedBy: { role: "orchestrator", agentId: "orch-1" }, requestId: null, round: null }), { via: "inbox", optionKey: "c", at: "2026-09-29T07:44:00.000Z" });
+    if (!answered.ok) throw new Error(answered.message);
+    const shown = view(answered.decision);
+    expect(shown.frame.chip).toEqual({ text: "Decided", tone: "success" });
+    expect(shown).toMatchObject({ options: [], ownWords: false, askBack: null });
   });
 });
 

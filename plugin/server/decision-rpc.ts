@@ -7,14 +7,15 @@
  * Answering records the answer and its one-use grant in the store, then hands
  * the settled decisions to `onSettled` — the delivery hook (§A.6); a no-op by
  * default. `settledByKind` builds it from one delivery per asker kind: the
- * Worker's answers block (`decision-delivery.ts`), the Orchestrator's command
- * or `BM-ANSWER` (`orchestrator-decisions.ts`), and the fallback incidents'
- * `fallback.act` (`fallback-decisions.ts`). The answer
- * stands whatever the hook does: a failing hook is logged, never turned into a
- * failed answer. The same hook delivers a decision the Orchestrator decided
- * with `bm_decide` on the owner's policy (`orchestrator-decide-tools.ts`, autonomy
- * design §B.5), so its answer reaches the Worker, or runs the incident's
- * action, exactly as the owner's does.
+ * Worker's answers block (`decision-delivery.ts`), the fallback incidents'
+ * `fallback.act` (`fallback-decisions.ts`) and the owner's override
+ * (`override-delivery.ts`). The answer stands whatever the hook does: a
+ * failing hook is logged, never turned into a failed answer.
+ *
+ * The retired Orchestrator's `o:` decisions, and the retired split, merge and
+ * arbitration cards, are withdrawn at startup and refused here
+ * (`retired-orchestrator.ts`, ADR-053 decision 1): nothing is applied or
+ * delivered for them.
  *
  * A mission's `m:` decisions (missions design §4.1) live in their mission's
  * own store (`mission-decisions.ts`): `decisions.list` and `.get` read them
@@ -51,13 +52,13 @@ import { grantEffect } from "./effects";
 import { createMissionDecisionStore, isMissionDecisionId } from "./mission-decisions";
 import { MISSION_ID_PATTERN, createMissionStore } from "./mission-store";
 import { applyMissionDecision, missionAnswerRefusalsOf } from "./mission-tools";
-import { applyGovernorDecision, governorAnswerRefusalsOf, isGovernorCard, type GovernorMissionDeps } from "./governor-tools";
 import { applyOwnershipDecision, isOwnershipCard, ownershipAnswerRefusalsOf } from "./mission-ownership";
 import { applyIntegrationDecision, applyLocalMergeDecision, integrationAnswerRefusalsOf, isIntegrationCard, isLocalMergeCard } from "./integration-grant";
 import { applyCheckpointDecision, isCheckpointCard, prepareCheckpointAnswer } from "./checkpoint-card";
 import type { PaseoCliDeps } from "./paseo-cli";
 import { handleDecisionsOverride, ownerViewsOf } from "./decision-override";
-import { supersedePrecedentsBy } from "./precedent-resolve";
+import { retiredMissionCardRefusalOf, retiredOrchestratorDecisionRefusalOf } from "./retired-orchestrator";
+import type { BindingStore } from "./agent-bindings";
 import { READ_FAILED, coded, dataHome, errorText, logOf, requireDataHome, type RpcHomeDeps } from "./rpc-kit";
 import { timeOrZero } from "../shared/time";
 
@@ -103,8 +104,8 @@ export type DecisionRpcDeps = RpcHomeDeps & {
   log?: (message: string) => void;
   /** The `paseo` CLI that retitles a Main after an applied `m:` change; the real one by default. */
   cli?: PaseoCliDeps;
-  /** Missions design §9.6: what a split the owner applies needs to create its Main (the endpoint's binder and bindings). */
-  missions?: GovernorMissionDeps;
+  /** Mission runtime design §5.3: the endpoint's bindings, which a transfer the owner applies moves its Workers in. */
+  missions?: { bindings?: () => BindingStore | null };
 };
 
 function storeOf(deps: DecisionRpcDeps, what: string): DecisionStore {
@@ -189,29 +190,28 @@ async function answerMissionDecision(input: DecisionsAnswerInput, paseo: unknown
   const at = deps.now?.() ?? new Date();
   const current = reading("read the decision", () => store.get(input.id));
   if (current === null) throw new DashboardError("E_DECISION_NOT_FOUND", `no decision ${input.id}`);
-  // Missions design §9.6: a split or an arbitration the governor asked takes its own check and apply;
-  // mission runtime design §5.2, §5.3: so does a merge or a transfer of requests.
-  const governed = isGovernorCard(current);
-  const owned = !governed && isOwnershipCard(current);
+  // ADR-053 decision 1: a retired split, merge or arbitration card is never applied, whatever the option.
+  const retired = retiredMissionCardRefusalOf(current);
+  if (retired !== null) throw new DashboardError("E_MISSION_INVALID", retired);
+  // Mission runtime design §5.3: a transfer of requests takes its own check and apply.
+  const owned = isOwnershipCard(current);
   // Delivery line design §4.3: the owner's integration card writes the placement's grant.
-  const integration = !governed && !owned && isIntegrationCard(current);
+  const integration = !owned && isIntegrationCard(current);
   // ADR-045 decision 4: so does its local-merge card, on the same route.
-  const localMerge = !governed && !owned && !integration && isLocalMergeCard(current);
+  const localMerge = !owned && !integration && isLocalMergeCard(current);
   // Delivery line design §4.8: the owner's tap on the checkpoint card makes the checkpoint before the answer is stored.
   const checkpoint =
-    !governed && !owned && !integration && !localMerge && isCheckpointCard(home, current)
+    !owned && !integration && !localMerge && isCheckpointCard(home, current)
       ? await prepareCheckpointAnswer(home, current, { via: input.via ?? "inbox", optionKey: input.optionKey ?? null, words: input.words ?? null, at: at.toISOString() })
       : null;
   const refusals =
     checkpoint !== null
       ? checkpoint.refusals
-      : governed
-        ? await governorAnswerRefusalsOf(current, input.optionKey ?? null, paseo, home, at)
-        : owned
-          ? await ownershipAnswerRefusalsOf(current, input.optionKey ?? null, paseo, home)
-          : integration || localMerge
-            ? integrationAnswerRefusalsOf(current, input.optionKey ?? null, home)
-            : await missionAnswerRefusalsOf(current, input.optionKey ?? null, paseo, home);
+      : owned
+        ? ownershipAnswerRefusalsOf(current, input.optionKey ?? null, home)
+        : integration || localMerge
+          ? integrationAnswerRefusalsOf(current, input.optionKey ?? null, home)
+          : await missionAnswerRefusalsOf(current, input.optionKey ?? null, paseo, home);
   if (refusals.length > 0) throw new DashboardError("E_MISSION_INVALID", refusals.join("; "));
   const mutation = writing("answer the decision", () =>
     store.transition(input.id, (decision) =>
@@ -220,8 +220,7 @@ async function answerMissionDecision(input: DecisionsAnswerInput, paseo: unknown
   );
   const settled = settledOrThrow(input.id, mutation);
   const applyDeps = { home, now: at, log: logOf(deps), paseo, ...(deps.cli === undefined ? {} : { cli: deps.cli }) };
-  if (governed) await applyGovernorDecision(settled, { ...applyDeps, ...(deps.missions === undefined ? {} : { missions: deps.missions }) });
-  else if (owned) {
+  if (owned) {
     const bindings = deps.missions?.bindings?.() ?? undefined;
     await applyOwnershipDecision(settled, { ...applyDeps, ...(bindings ? { bindings } : {}) });
   } else if (integration) await applyIntegrationDecision(settled, applyDeps);
@@ -255,24 +254,24 @@ export function handleDecisionsList(input: DecisionsListInput, deps: DecisionRpc
     .sort((a, b) => direction * (timeOrZero(a.decision.askedAt) - timeOrZero(b.decision.askedAt)) || direction * (a.index - b.index))
     .map(({ decision }) => decision);
   const limit = input.limit ?? DECISION_LIST_DEFAULT;
-  const ownerView = ownerViewsOf(deps);
+  const ownerView = ownerViewsOf();
   return { decisions: ordered.slice(0, limit).map((decision) => ownerView(decision)), truncated: ordered.length > limit };
 }
 
-/** `decisions.get` (§A.6). An unsettled decision comes with the Orchestrator's proposal only at a level of 1 or more (`ownerViewsOf`). */
+/** `decisions.get` (§A.6). An unsettled decision comes without a retired Orchestrator's prediction and with its Main's recommendation (`ownerViewsOf`). */
 export function handleDecisionsGet(input: DecisionsGetInput, deps: DecisionRpcDeps = {}): DecisionOutput {
   const store = storeOf(deps, "read the decision");
   const decision = reading("read the decision", () =>
     isMissionDecisionId(input.id) ? createMissionDecisionStore(requireDataHome(deps, "read the decision")).get(input.id) : store.get(input.id),
   );
   if (decision === null) throw new DashboardError("E_DECISION_NOT_FOUND", `no decision ${input.id}`);
-  return { decision: ownerViewsOf(deps)(decision) };
+  return { decision: ownerViewsOf()(decision) };
 }
 
 /**
  * `decisions.answer` (§A.6, REQ-112): records the owner's answer and its grant,
- * supersedes the precedents on its subject it contradicts (§B.6, REQ-124 c),
- * then hands the decision to `onSettled`. Every refusal writes nothing.
+ * then hands the decision to `onSettled`. An answer to a retired Orchestrator
+ * decision (`o:`) is refused (ADR-053 decision 1). Every refusal writes nothing.
  */
 export async function handleDecisionsAnswer(
   input: DecisionsAnswerInput,
@@ -291,6 +290,9 @@ export async function handleDecisionsAnswer(
   const mutation = writing("answer the decision", (): DecisionMutation => {
     const current = store.get(input.id);
     if (current === null) return { status: "not-found" };
+    // ADR-053 decision 1: a retired Orchestrator decision, or an override of one, is never answered, whatever its status.
+    const retired = retiredOrchestratorDecisionRefusalOf(current);
+    if (retired !== null) throw new DashboardError("E_DECISION_SETTLED", retired);
     const result = answerDecision(current, {
       via: input.via ?? "inbox",
       optionKey: input.optionKey ?? null,
@@ -309,9 +311,6 @@ export async function handleDecisionsAnswer(
     return store.transition(input.id, () => result, current.workspaceId);
   });
   const answered = settledOrThrow(input.id, mutation);
-  // Autonomy design §B.6 (REQ-124 c): an answer that differs from a standing precedent on its subject supersedes it.
-  const home = dataHome(deps);
-  if (home !== null) supersedePrecedentsBy(answered, { home, now: new Date(at), ...(deps.log === undefined ? {} : { log: deps.log }) });
   await handOver(answered, paseo, deps);
   return { decision: reread(store, answered) };
 }
@@ -319,7 +318,8 @@ export async function handleDecisionsAnswer(
 /**
  * `decisions.confirm` (§A.5 c, §A.6): closes a decision the owner says was
  * answered in a chat, or returns it to `open`. A close is handed to
- * `onSettled` like any answer.
+ * `onSettled` like any answer. A retired Orchestrator decision (`o:`), or an
+ * override (`r:`) of one, is refused.
  */
 export async function handleDecisionsConfirm(
   input: DecisionsConfirmInput,
@@ -328,12 +328,16 @@ export async function handleDecisionsConfirm(
 ): Promise<DecisionOutput> {
   const store = storeOf(deps, "confirm the decision");
   const at = (deps.now?.() ?? new Date()).toISOString();
-  const mutation = writing("confirm the decision", () =>
-    store.transition(input.id, (decision) => confirmDecision(decision, { answered: input.answered, at })),
-  );
+  const mutation = writing("confirm the decision", (): DecisionMutation => {
+    const current = store.get(input.id);
+    if (current === null) return { status: "not-found" };
+    const retired = retiredOrchestratorDecisionRefusalOf(current);
+    if (retired !== null) throw new DashboardError("E_DECISION_SETTLED", retired);
+    return store.transition(input.id, (decision) => confirmDecision(decision, { answered: input.answered, at }), current.workspaceId);
+  });
   const decision = settledOrThrow(input.id, mutation);
-  // Kept open: still the owner's to answer, so the prediction only as a proposal at a level of 1 or more.
-  if (decision.status !== "answered") return { decision: ownerViewsOf(deps)(decision) };
+  // Kept open: still the owner's to answer, so the owner's view (`ownerViewsOf`).
+  if (decision.status !== "answered") return { decision: ownerViewsOf()(decision) };
   await handOver(decision, paseo, deps);
   return { decision: reread(store, decision) };
 }

@@ -10,19 +10,16 @@
  * through `paseo-directory.ts`, and the fallback incidents' counts through
  * `fallback-state.ts` (code review 2026-09-30 §4).
  *
- * `beads.stats` needs the workspace's repository path (`workspaceDirectory`);
+ * `beads.list` needs the workspace's repository path (`workspaceDirectory`);
  * a workspace that Paseo no longer lists is reported as an empty bead store
  * rather than an error — it may simply have been archived.
  */
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { beadStats, lookupBeads } from "./beads-store";
+import { beadStats } from "./beads-store";
 import { TRACES_DIR_NAME, type DataHomeDeps } from "./data-home";
 import { priceUsage } from "./cost";
 import { listedPricesFor } from "./model-costs";
-import { inferWorkflowSteps } from "./workflow-steps";
-import { mergeExtras, readLiveExtras } from "./live-timeline";
-import { pluginSentBeside } from "./collector";
 import { getBeadDetail, listBeadRows, runBeadAction, type BeadActionPaseo } from "./bead-actions";
 import { beadWorkOf } from "./bead-work";
 import { stopAllInWorkspace, type StopPaseo } from "./stop-propagation";
@@ -32,12 +29,11 @@ import { workspaceTracesOf } from "./request-trace";
 import { placementIndexIn } from "./placements";
 import { isPluginHomeIn } from "./plugin-homes";
 import { dataHome, requireDataHome, type RpcHomeDeps } from "./rpc-kit";
-import { createOrchestratorStore } from "./orchestrator-store";
+import { deleteRetiredAssessments } from "./retired-orchestrator";
 import { createDecisionStore } from "./decision-store";
 import { chainPositionOf, createRequestRegistry } from "./request-registry";
 import type { AgentFacts, ReconstructedTrace } from "./traces";
-import { agentTokenFiguresOf } from "./trace-usage";
-import { detail, paginate, summariseSegments } from "./trace-views";
+import { paginate, summariseSegments } from "./trace-views";
 import {
   assertWritableSchema,
   classifyWorkspaces,
@@ -53,14 +49,11 @@ import type { WorkspaceState } from "../shared/contracts";
 import {
   TRACE_LIST_LIMIT,
   DashboardError,
-  beadsStatsRpc,
   beadsListRpc,
   beadsGetRpc,
   beadsActionRpc,
   workspacesOverviewRpc,
   agentsStopAllRpc,
-  tracesAgentsRpc,
-  tracesGetRpc,
   tracesListRpc,
   tracesWorkspacesRpc,
   tracesDeleteRpc,
@@ -71,8 +64,6 @@ import {
   type BeadStats,
   type WorkspaceOverview,
   type StoreSize,
-  type AgentTokenFigures,
-  type TraceDetail,
   type TraceSummary,
 } from "../shared/contracts";
 
@@ -117,18 +108,6 @@ export function emptyBeadStats(source: string): BeadStats {
   };
 }
 
-/** `beads.stats` handler (REQ-046). Read-only. */
-export async function handleBeadsStats(
-  input: { workspaceId: string },
-  paseo: DashboardPaseo,
-): Promise<{ stats: BeadStats }> {
-  const directory = await workspaceDirectory(paseo, input.workspaceId);
-  if (directory === null) {
-    return { stats: emptyBeadStats(`workspace ${input.workspaceId} is not listed by Paseo`) };
-  }
-  return { stats: beadStats(directory) };
-}
-
 /** `traces.delete` handler (REQ-054). The only destructive handler in the plugin. */
 export async function handleTracesDelete(
   input: { workspaceId: string; scope: DeleteScope; dryRun?: boolean },
@@ -165,7 +144,7 @@ export async function handleTracesDelete(
     assertWritableSchema(location);
     const { home } = await requireInstallHome(paseo, deps);
     const requestIds = inScope.flatMap((trace) => (trace.requestId === null ? [] : [trace.requestId]));
-    createOrchestratorStore(home).deleteRetiredAssessments(input.workspaceId);
+    deleteRetiredAssessments(home, input.workspaceId);
     // Autonomy design §A.4: a deleted request's settled decisions go with it;
     // an open one stays, because the owner still has to answer it.
     createDecisionStore(home).deleteSettled(input.workspaceId, requestIds);
@@ -188,9 +167,10 @@ export interface TraceContext {
   /** Repository path from the same workspace list, or null. */
   directory: string | null;
   /**
-   * Directory for reading file evidence in the workflow table: the listed one,
-   * else the trace store's `lastKnownDirectory` (delta 20260917 §5.5), so a
-   * closed workspace keeps its file-based steps. Never used to read beads.
+   * Directory a report's file paths are matched against (the row's
+   * `verification`): the listed one, else the trace store's
+   * `lastKnownDirectory` (delta 20260917 §5.5), so a closed workspace keeps
+   * its file evidence. Never used to read beads.
    */
   evidenceDirectory: string | null;
   workspaceState: WorkspaceState;
@@ -306,85 +286,6 @@ export async function handleTracesList(
   };
 }
 
-/** `traces.get` handler (REQ-043). Unknown id fails `E_TRACE_NOT_FOUND`. */
-export async function handleTracesGet(
-  input: { workspaceId: string; traceId: string },
-  paseo: DashboardPaseo,
-  deps: DataHomeDeps = {},
-): Promise<{ trace: TraceDetail }> {
-  const context = await readTraceContext(input, paseo, deps);
-  const trace = context.traces.find((candidate) => candidate.traceId === input.traceId);
-  if (trace === undefined) {
-    throw new DashboardError(
-      "E_TRACE_NOT_FOUND",
-      `no trace ${input.traceId} in workspace ${input.workspaceId}; the agents it belonged to may have been deleted`,
-    );
-  }
-  return { trace: await traceDetailOf({ workspaceId: input.workspaceId, trace }, context, paseo) };
-}
-
-/**
- * The full detail of one trace of `context` (design §4.3): priced, its beads
- * looked up, its workflow steps inferred, and what its agents' timelines still
- * hold. Not a handler: `traces.get` and the Orchestrator's `bm_request` both
- * build their request with it (code review 2026-09-30 §4).
- */
-export async function traceDetailOf(
-  input: { workspaceId: string; trace: ReconstructedTrace },
-  context: TraceContext,
-  paseo: DashboardPaseo,
-): Promise<TraceDetail> {
-  const { trace } = input;
-  const { directory } = context;
-  const listed = await listedPricesFor(paseo, trace.records, undefined, directory ?? undefined);
-  const built = detail(trace, {
-    agents: context.agents,
-    workspaceState: context.workspaceState,
-    reassignedFrom: reassignedFromOf(trace, input.workspaceId),
-    priceUsage: (usage) => priceUsage(usage, listed),
-    fallbacksOf: (requestId) => (requestId === null ? 0 : (context.fallbackCounts.get(requestId) ?? 0)),
-    workspaceDirectory: context.evidenceDirectory,
-    lookupBeads: (ids) => (directory === null ? { found: [], missing: [...ids] } : lookupBeads(directory, ids)),
-    workflowSteps: (reconstructed, beadStatus) =>
-      inferWorkflowSteps(reconstructed, { beadStatus, workspaceDir: context.evidenceDirectory }),
-  });
-  // What the agents did before the collector saw them is still in their
-  // timelines: add their skills and the user's messages from there — never
-  // what the plugin sent for a compaction, which its send log tells apart as
-  // it does for the collector (autonomy design §G.5).
-  const present = [...trace.workerIds, ...trace.reviewerIds].filter((id) => context.agents.has(id));
-  const extras = mergeExtras(built, await readLiveExtras(paseo, present, process.env, pluginSentBeside(context.location)));
-  return { ...built, skills: extras.skills, userMessages: extras.userMessages };
-}
-
-/**
- * `traces.agents` handler (autonomy design §G.2 Shown). Read-only. With
- * `traceId`: every agent of that request over its turns there; unknown id
- * fails `E_TRACE_NOT_FOUND`. Without: each agent Paseo lists in the workspace
- * and has not archived — the agents Work's Agents tab shows — over its life.
- */
-export async function handleTracesAgents(
-  input: { workspaceId: string; traceId?: string },
-  paseo: DashboardPaseo,
-  deps: DataHomeDeps = {},
-): Promise<{ agents: AgentTokenFigures[] }> {
-  const context = await readTraceContext(input, paseo, deps);
-  const records = [...new Set(context.traces.flatMap((trace) => trace.records))];
-  const roleOf = (agentId: string) => context.agents.get(agentId)?.role;
-  if (input.traceId === undefined) {
-    const keep = (agentId: string) => context.agents.get(agentId)?.archived === false;
-    return { agents: agentTokenFiguresOf(records, { keep, roleOf }) };
-  }
-  const trace = context.traces.find((candidate) => candidate.traceId === input.traceId);
-  if (trace === undefined) {
-    throw new DashboardError(
-      "E_TRACE_NOT_FOUND",
-      `no trace ${input.traceId} in workspace ${input.workspaceId}; the agents it belonged to may have been deleted`,
-    );
-  }
-  return { agents: agentTokenFiguresOf(records, { scope: new Set(trace.records), roleOf }) };
-}
-
 /**
  * The workspace a trace's records were written under, when that differs from
  * the directory it now lives in (REQ-057, `reassignedFrom`).
@@ -466,14 +367,12 @@ export async function handleAgentsStopAll(
  * `runningAgents` is added beside it. Owner decision Q25 (delta 20260917e):
  * the Manager thinking and a Reviewer running both count as "this project is
  * busy". Counting Workers alone left the screen still during the parts of a
- * request where the user most wants to see something happening. A running
- * Orchestrator assessment counts too, under its own key (orchestrator design
- * §3.2). The plugin's own homes are not projects and are left out (missions
- * design §3.1).
+ * request where the user most wants to see something happening. The plugin's
+ * own homes are not projects and are left out (missions design §3.1).
  */
 export async function handleWorkspacesOverview(paseo: DashboardPaseo, deps: RpcHomeDeps = {}): Promise<{ workspaces: WorkspaceOverview[] }> {
   const listed = (await listedWorkspaces(paseo)) ?? [];
-  const agents = await bmAgentsOf(paseo, { includeOrchestrator: true });
+  const agents = await bmAgentsOf(paseo);
   const home = dataHome(deps);
   return {
     workspaces: listed
@@ -499,7 +398,6 @@ export async function handleWorkspacesOverview(paseo: DashboardPaseo, deps: RpcH
           manager: runningOf("manager"),
           worker: runningOf("worker"),
           reviewer: runningOf("reviewer"),
-          orchestrator: runningOf("orchestrator"),
         };
         return { workspaceId: entry.id, beads, runningWorkers: runningAgents.worker, runningAgents };
       }),
@@ -569,12 +467,9 @@ export function registerDashboardRpcs(
   // The SDK's `paseo` is structurally a `DashboardPaseo`; one cast, here.
   const sdk = (context: { paseo: unknown }) => context.paseo as DashboardPaseo & BeadActionPaseo;
   server.handle(tracesListRpc, (input, context) => handleTracesList(input, sdk(context)));
-  server.handle(tracesGetRpc, (input, context) => handleTracesGet(input, sdk(context)));
-  server.handle(tracesAgentsRpc, (input, context) => handleTracesAgents(input, sdk(context)));
   server.handle(tracesDeleteRpc, (input, context) => handleTracesDelete(input, sdk(context)));
   server.handle(tracesReassignRpc, (input, context) => handleTracesReassign(input, sdk(context)));
   server.handle(tracesWorkspacesRpc, (_input, context) => handleTracesWorkspaces(sdk(context)));
-  server.handle(beadsStatsRpc, (input, context) => handleBeadsStats(input, sdk(context)));
   server.handle(beadsListRpc, (input, context) => handleBeadsList(input, sdk(context)));
   server.handle(beadsGetRpc, (input, context) => handleBeadsGet(input, sdk(context)));
   server.handle(workspacesOverviewRpc, (_input, context) => handleWorkspacesOverview(sdk(context)));

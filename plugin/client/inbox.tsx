@@ -15,21 +15,18 @@
  *   options, the confirmation only for release, data, security and cost
  *   effects (Cancel first), and Close / Keep open for one that needs
  *   confirmation.
- * - The Orchestrator's state and the way into its chat are in the surface's
- *   header (change-014), not in the Inbox.
- * - Needs you is one group per project (`inboxProjects`): its decisions, held
- *   actions and alerts as one joined stack of cards, under a filter
- *   (All · Decisions · Actions · Alerts, client state).
- * - Decided for you (autonomy design §B.7): one line per decision answered
- *   for the owner, with **Override** — one press, `decisions.override` — after
- *   which the decision is back in Needs you as the owner's; merged with them
- *   by time, one line per intervention of the Orchestrator's (§G.3, bead
- *   `t9lm.23`) with its outcome, and no Override.
+ * - Needs you is one group per project (`inboxProjects`): its decisions and
+ *   alerts as one joined stack of cards, under a filter (All · Decisions ·
+ *   Alerts, client state).
+ * - Decided for you (autonomy design §B.7; ADR-053 decision 3): one line per
+ *   Worker's question a mission's Main answered for the owner, with
+ *   **Override** — one press, `decisions.override` — after which the decision
+ *   is back in Needs you as the owner's.
  *
  * Layout: `layout.compact` (a phone, the MobileInbox artboard) gives the
  * tighter paddings and type of `dashboardStyles`, the filter on its own row
  * across the width, and puts an alert's action and Decided for you's Override
- * or Why? under their line, left aligned; a wide screen keeps the column at a
+ * under their line, left aligned; a wide screen keeps the column at a
  * readable width and the action at the line's end.
  *
  * Client rules: React Native primitives only, colours from the theme
@@ -62,7 +59,6 @@ import {
   DECIDED_FOR_YOU_TRUNCATED,
   INBOX_FILTERS,
   INBOX_POLL_MS,
-  INTERVENTIONS_TRUNCATED,
   decidedHeading,
   inboxProjects,
   inboxView,
@@ -192,8 +188,6 @@ export function useInbox({
     incidents: incidents.data?.incidents ?? [],
     digest: digest.data?.decisions ?? [],
     digestTruncated: digest.data?.truncated ?? false,
-    interventions: digest.data?.interventions ?? [],
-    interventionsTruncated: digest.data?.interventionsTruncated ?? false,
     digestSince: digest.data?.since ?? null,
     projectOf,
     can,
@@ -418,13 +412,9 @@ export function AlertRow({
  * One line of Decided for you (autonomy design §B.7), as the mockup draws it:
  * between 1px rules, an accent check, `<project> · <what> → <answer>` and,
  * muted, `, by <who>`; **Override** at the end of the line (under it on a
- * phone) — or, once overridden, what became of it. The time, the reason, the
- * outcome and the ids on a tap. `busy` greys the button while its call runs;
- * `error` is said under the line.
- *
- * An intervention of the Orchestrator's (§G.3) reads `<project> · <what it
- * did>` and, muted, `· Orchestrator`, with **Why?** — a text button that
- * opens the same detail — and no Override.
+ * phone) — or, once overridden, what became of it. The time, the reason and
+ * the ids on a tap. `busy` greys the button while its call runs; `error` is
+ * said under the line.
  */
 export function DigestRowView({
   row,
@@ -450,8 +440,8 @@ export function DigestRowView({
 }) {
   const { colors } = theme;
   const busy = state?.busy === true;
-  const override = row.kind === "decision" ? row.override : null;
-  const by = row.kind === "decision" ? `, by ${row.by}` : " · Orchestrator";
+  const override = row.override;
+  const by = `, by ${row.by}`;
   return (
     <View
       style={{
@@ -476,16 +466,7 @@ export function DigestRowView({
             <Text style={{ color: colors.foregroundMuted }}>{by}</Text>
           </Text>
         </Pressable>
-        {row.kind === "intervention" ? (
-          <Button
-            label="Why?"
-            kind="text"
-            accessibilityLabel={`Why the Orchestrator did it: ${expanded ? "hide" : "show"} the reason and the outcome`}
-            accessibilityState={{ expanded }}
-            onPress={onToggle}
-            styles={styles}
-          />
-        ) : override === null ? null : override.state === "offered" ? (
+        {override.state === "offered" ? (
           <View style={styles.chipRow}>
             <Button
               label={busy ? "Overriding…" : override.label}
@@ -510,11 +491,6 @@ export function DigestRowView({
         <View style={{ gap: 6, paddingLeft: 28 }}>
           <Text style={styles.body}>{`${row.time} · ${row.by}`}</Text>
           {row.reason === null ? null : <Text style={styles.body}>{row.reason}</Text>}
-          {row.outcome === null ? null : (
-            <ToneText tone={row.outcome.tone} styles={styles} theme={theme}>
-              {row.outcome.text}
-            </ToneText>
-          )}
           <DetailBox lines={row.details} styles={styles} theme={theme} />
         </View>
       ) : null}
@@ -522,21 +498,21 @@ export function DigestRowView({
   );
 }
 
-/** The empty Inbox under its title: one muted sentence, and the way to Projects. */
+/** The empty Inbox under its title: one muted sentence, and the way to Missions. */
 export function EmptyInbox({ sentence, onOpenWork, styles }: { sentence: string; onOpenWork: () => void; styles: Styles }) {
   return (
     <View style={{ gap: 14, alignItems: "flex-start" }}>
       <Text accessibilityLiveRegion="polite" style={styles.body}>
         {sentence}
       </Text>
-      <Button label="Open Projects" kind="secondary" size="small" accessibilityLabel="Open Projects: the projects and their requests" onPress={onOpenWork} styles={styles} />
+      <Button label="Open Missions" kind="secondary" size="small" accessibilityLabel="Open Missions: the missions, their requests and beads" onPress={onOpenWork} styles={styles} />
     </View>
   );
 }
 
 /**
  * The title row: "Needs you", its count muted, and the filter at the right
- * (none on the empty Inbox). On a phone the filter is its own row, its four
+ * (none on the empty Inbox). On a phone the filter is its own row, its three
  * cells sharing the width.
  */
 export function InboxTitleRow({
@@ -685,8 +661,7 @@ export interface InboxScreenProps extends PluginSurfaceProps {
 /**
  * The Inbox, as the approved mockup's `<main>` draws it: a 1040px column
  * (32/32/64 padding, 28 between blocks) — the title row with the filter, one
- * group per project, then Decided for you. The Orchestrator's state is in the
- * surface's header, not here.
+ * group per project, then Decided for you.
  */
 export function InboxScreen({ theme, layout, navigation, data, status, onOpenWork }: InboxScreenProps) {
   const styles = useMemo(() => dashboardStyles(theme, layout.compact), [theme, layout.compact]);
@@ -762,7 +737,7 @@ export function InboxScreen({ theme, layout, navigation, data, status, onOpenWor
                   expanded={expanded.has(row.key)}
                   onToggle={() => toggle(row.key)}
                   onOverride={data.override}
-                  state={row.kind === "decision" ? data.overriding[row.decisionId] : undefined}
+                  state={data.overriding[row.decisionId]}
                   compact={compact}
                   last={index === view.decidedForYou.rows.length - 1}
                   styles={styles}
@@ -770,7 +745,6 @@ export function InboxScreen({ theme, layout, navigation, data, status, onOpenWor
                 />
               ))}
               {view.decidedForYou.truncated ? <Text style={[styles.body, { marginTop: 10 }]}>{DECIDED_FOR_YOU_TRUNCATED}</Text> : null}
-              {view.decidedForYou.interventionsTruncated ? <Text style={[styles.body, { marginTop: 10 }]}>{INTERVENTIONS_TRUNCATED}</Text> : null}
             </View>
           </>
         )}

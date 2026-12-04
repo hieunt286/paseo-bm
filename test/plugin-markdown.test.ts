@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { parseInline, parseMarkdown } from "../plugin/client/markdown";
-import { closedWorkspaces } from "../plugin/client/surface-view";
 
 /** Bead descriptions rendered as Markdown (owner, 2026-09-16). */
 describe("Markdown for bead descriptions", () => {
@@ -54,27 +53,5 @@ describe("Markdown for bead descriptions", () => {
 
   it("keeps an unterminated code fence instead of dropping the rest", () => {
     expect(parseMarkdown("```\nstill here")).toEqual([{ kind: "code", language: null, text: "still here" }]);
-  });
-});
-
-/** "If I close the project, can I see it again?" (owner, 2026-09-16). */
-describe("closed workspaces stay reachable", () => {
-  const stored = [
-    { workspaceId: "wks_live", state: "live" as const, lastKnownName: "live", lastKnownDirectory: "/a", lastSeenAt: "2026-09-16T10:00:00Z", bytes: 2048 },
-    { workspaceId: "wks_gone", state: "orphaned" as const, lastKnownName: "xspace-customer", lastKnownDirectory: "/x", lastSeenAt: "2026-09-15T10:00:00Z", bytes: 4096 },
-    { workspaceId: "wks_arch", state: "archived" as const, lastKnownName: null, lastKnownDirectory: null, lastSeenAt: "2026-09-16T09:00:00Z", bytes: 10 },
-    { workspaceId: "wks_unknown", state: "unknown" as const, lastKnownName: "?", lastKnownDirectory: null, lastSeenAt: null, bytes: 1 },
-  ];
-
-  it("lists archived and removed workspaces with history, newest first, but not live or unknown ones", () => {
-    const closed = closedWorkspaces(stored, ["wks_live"]);
-    expect(closed.map((entry) => entry.workspaceId)).toEqual(["wks_arch", "wks_gone"]);
-    expect(closed[1]).toEqual({
-      workspaceId: "wks_gone",
-      label: "xspace-customer",
-      detail: "no longer in Paseo · /x · last active 2026-09-15 · 4 KB of history",
-      state: "orphaned",
-    });
-    expect(closed[0]?.label).toBe("wks_arch");
   });
 });

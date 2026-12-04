@@ -39,19 +39,14 @@
  *   reverses it (`reopened`); a reopen citing none is ordinary work (a review
  *   finding), not a reversal. A reversal is only recorded (ADR-025 decision
  *   4): no cell or level changes.
- * - **Precedents** (autonomy design §B.6). A question that opens on the
- *   subject of an active precedent is answered by it at once
- *   (`precedent-resolve.ts`), and goes to `onSettled` with the turn's other
- *   answers — except a subject a precedent already answered in the same
- *   request, which is the owner's. An owner's answer here that differs from a
- *   precedent on its subject supersedes it.
- * - **Delegation** (autonomy design §B.5). A question in a `delegate` cell is
- *   not answered here: the event bus asks the Orchestrator to decide it
- *   (`decision.opened`, `bm_decide`).
+ * - **Nothing answers at open** (ADR-053 decision 3): no precedent and no
+ *   repo policy; precedents are retired.
+ * - **Who decides** (ADR-053 decision 3): the mission's Main or the owner, by
+ *   the mission's switch (`shared/authority.ts`); the Main is told of its
+ *   own (`tellMainOfQuestions`).
  * - **Owner only** (missions design §5). A question the Worker marks
  *   `ownerOnly`, or one of whose options asserts something about the owner
- *   (`ownerFactOf`, logged), opens `ownerOnly: true`: no precedent, policy,
- *   Main or Orchestrator answers it, and a Manager's or Main's `BM-ANSWERS`
+ *   (`ownerFactOf`, logged), opens `ownerOnly: true`: no Main answers it, and a Manager's or Main's `BM-ANSWERS`
  *   or `bm_answers` for it is refused (`answerDecision`) and logged.
  * - **Round.** A block's questions share one round: the round of any of them
  *   already stored, else one more than the request's highest stored round.
@@ -120,15 +115,12 @@ import {
   type DecisionReversal,
   type ReviewGrant,
 } from "../shared/decisions";
-import { parseCommandBlock } from "../shared/orchestrator-command";
 import { isCodeSubject } from "../shared/question-subjects";
 import { BR_REOPEN } from "../shared/shell";
 import { bmAgentsOf, type DashboardPaseo } from "./paseo-directory";
 import { createDecisionStore, type DecisionStore } from "./decision-store";
 import type { OnDecisionsSettled } from "./decision-rpc";
 import { isPluginNotice } from "./notices";
-import { resolveAtOpen } from "./policy-resolve";
-import { supersedePrecedentsBy } from "./precedent-resolve";
 import { takeProposedAnswers } from "./proposed-answers";
 import { settleMissionStart } from "./mission-tools";
 import { requestIndexOf } from "./mission-roster";
@@ -150,34 +142,28 @@ export const ANY_REQUEST_ID = /\b(req-\d{8}T\d{6}Z)\b/;
 /** What of a message the readers read. */
 export interface ReadableMessage {
   text: string;
-  /** The request a `BM-COMMAND` is about; null for any other message. */
-  requestId: string | null;
-  command: boolean;
 }
 
 /**
- * What of a message is read: its whole text; the body of a `BM-COMMAND` block
- * (Orchestrator design §6B.1 — the Orchestrator's or the owner's command, which
- * may embed a `BM-ANSWERS` block), with the block's `requestId` as the request
- * it is about; nothing of any other plugin notice.
+ * What of a message is read: its whole text; nothing of a plugin notice — a
+ * `BM-COMMAND` among them: the commands that carried one are retired (ADR-053
+ * decision 1), and an old one is read as nothing.
  */
 export function readableOf(text: string): ReadableMessage | null {
-  const command = parseCommandBlock(text);
-  if (command !== null) return { text: command.body, requestId: command.requestId, command: true };
-  return isPluginNotice(text) ? null : { text, requestId: null, command: false };
+  return isPluginNotice(text) ? null : { text };
 }
 
 /**
  * The `BM-QUESTIONS` block of one message with the request it belongs to, or
  * null. A block without its own `requestId` belongs to the report right above
- * it, then to the request of the `BM-COMMAND` it came in.
+ * it.
  */
 export function questionBlockOf(text: string): { requestId: string; questions: Question[] } | null {
   const readable = readableOf(text);
   if (readable === null) return null;
   const set = parseQuestions(readable.text);
   if (set === null) return null;
-  const requestId = set.requestId ?? REQUEST_LINE.exec(readable.text)?.[1] ?? readable.requestId;
+  const requestId = set.requestId ?? REQUEST_LINE.exec(readable.text)?.[1] ?? null;
   return requestId === null ? null : { requestId, questions: set.questions };
 }
 
@@ -185,19 +171,18 @@ export function questionBlockOf(text: string): { requestId: string; questions: Q
  * The `BM-ANSWERS` block of one message with the request it belongs to, or
  * null. A block without its own `requestId` belongs to the request the
  * message names first ("Continue <requestId>." from the Manager, "Reply from
- * the user about `<requestId>`" from a card, the `requestId:` line of a
- * command), then to `fallbackRequestId`.
+ * the user about `<requestId>`" from a card), then to `fallbackRequestId`.
  */
 export function answerBlockOf(
   text: string,
   fallbackRequestId: string | null = null,
-): { requestId: string; answers: Answer[]; command: boolean } | null {
+): { requestId: string; answers: Answer[] } | null {
   const readable = readableOf(text);
   if (readable === null) return null;
   const set = parseAnswers(readable.text);
   if (set === null) return null;
-  const requestId = set.requestId ?? ANY_REQUEST_ID.exec(readable.text)?.[1] ?? readable.requestId ?? fallbackRequestId;
-  return requestId === null ? null : { requestId, answers: set.answers, command: readable.command };
+  const requestId = set.requestId ?? ANY_REQUEST_ID.exec(readable.text)?.[1] ?? fallbackRequestId;
+  return requestId === null ? null : { requestId, answers: set.answers };
 }
 
 // ---------------------------------------------------------------------------
@@ -425,7 +410,7 @@ export const workerOfRequest: WorkerLookup = async ({ requestId, workspaceId, ma
  * §16.6), which shares the open path.
  */
 export interface OpenContext {
-  /** The data folder: the precedents are read from it (§B.6). */
+  /** The data folder: the request index is read from it (missions design §6). */
   home: string;
   store: DecisionStore;
   workspaceId: string;
@@ -558,10 +543,8 @@ export function highestQuestionOf(store: Pick<DecisionStore, "list">, workspaceI
  * `questions` not stored yet as `q:<requestId>:<Qn>`, asked by the Worker
  * `askedBy` at `askedAt` — its class checked against its options' effects,
  * superseding the question it names or one of the same text, its round shared
- * with the others, its recommended option as the prediction — and lets an
- * active precedent answer it at once (`resolveAtOpen`; never on a subject a
- * precedent already answered in the request, never on a code subject:
- * delivery line design §7.4). A Worker's question on a code subject
+ * with the others, its recommended option as the prediction; nothing answers
+ * it at open (ADR-053 decision 3). A Worker's question on a code subject
  * (`review-cap`, the retired `review-budget`) is not opened, with a log line;
  * only paseo-bm's own (`byPlugin`: the review cap) is.
  * Records what it opened, superseded, answered and reversed in
@@ -629,20 +612,8 @@ export function openQuestions(
       const result = store.open(decision);
       created = result.created;
       if (result.created) {
-        const answeredBefore = (by: readonly string[]) =>
-          decision.subject !== null && current.some((earlier) => earlier.subject === decision.subject && by.includes(earlier.answer?.by ?? ""));
-        const atOpen = resolveAtOpen(result.decision, {
-          home: context.home,
-          now: new Date(context.now),
-          log: context.log,
-          store,
-          // §B.6: an active precedent on its subject answers it at once. Not a subject a precedent already
-          // answered in this request: asked again, the same answer did not do, so the owner decides.
-          skipPrecedent: answeredBefore(["precedent"]),
-        });
-        const answered = atOpen.answered;
-        context.outcome.opened.push(answered ?? atOpen.decision);
-        if (answered !== null) context.outcome.answered.push(answered);
+        // ADR-053 decision 3: nothing answers it at open.
+        context.outcome.opened.push(result.decision);
       }
       if (result.superseded !== null) context.outcome.superseded.push(result.superseded);
     } catch (error) {
@@ -677,8 +648,6 @@ function settleBlock(turn: Context, block: { requestId: string; answers: readonl
       );
       if (mutation.status === "updated") {
         context.outcome.answered.push(mutation.decision);
-        // REQ-124 c: the owner's answer that differs from a standing precedent on its subject supersedes it.
-        supersedePrecedentsBy(mutation.decision, { home: context.home, now: new Date(context.now), log: context.log });
       } else if (mutation.status === "refused" && mutation.refusal === "settled" && !(mutation.decision.answer?.via === via && mutation.decision.answer.at === at)) {
         // Design §7.17.8 c: a chat answer to a question already settled (on its card) is refused, never silently; a turn read again is not one.
         context.log(`[paseo-bm] the ${via} answer to ${id} was not recorded: ${mutation.message}.`);
@@ -725,7 +694,7 @@ function replyBlocks(record: TraceRecord): Array<{ requestId: string; answers: A
   const out: Array<{ requestId: string; answers: Answer[] }> = [];
   for (const text of texts) {
     const block = answerBlockOf(text, record.requestId);
-    if (block === null || block.command) continue;
+    if (block === null) continue;
     const answers = block.answers.filter((answer) => !seen.has(`${block.requestId}|${answer.id}`));
     for (const answer of answers) seen.add(`${block.requestId}|${answer.id}`);
     if (answers.length > 0) out.push({ requestId: block.requestId, answers });

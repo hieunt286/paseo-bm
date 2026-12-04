@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AUTONOMY_DIR_NAME, AUTONOMY_POLICY_FILE, createAutonomyStore } from "../plugin/server/autonomy-store";
+import { authorityFactsOf } from "../plugin/server/authority-facts";
 import { createQuestionDecisionDelivery } from "../plugin/server/decision-delivery";
 import { clearMaterialiserMemory, materialiseTurn } from "../plugin/server/decision-materialiser";
 import { handleDecisionsAnswer, settledByKind, type OnDecisionsSettled } from "../plugin/server/decision-rpc";
@@ -11,42 +11,32 @@ import { createFallbackDecisionDelivery, syncFallbackDecisions, type FallbackAct
 import { registerFallbackRpcs } from "../plugin/server/fallback-rpc";
 import { ROLE_FALLBACK_FILE } from "../plugin/server/fallback-settings";
 import { ROLE_FALLBACK_STATE_FILE, recordIncident } from "../plugin/server/fallback-state";
-import { createOrchestratorDecisionDelivery } from "../plugin/server/orchestrator-decisions";
-import { createOrchestratorTools } from "../plugin/server/orchestrator-tools";
-import { createPrecedentStore } from "../plugin/server/precedent-store";
 import { appendRecord, clearTraceStoreCache } from "../plugin/server/trace-store";
-import { decideRefusalOf } from "../plugin/shared/autonomy";
-import { questionIsTheMainsText } from "../plugin/server/orchestrator-decide-tools";
+import { deciderOf } from "../plugin/shared/authority";
 import type { FallbackIncident, TraceRecord } from "../plugin/shared/contracts";
-import type { DecisionClass } from "../plugin/shared/decisions";
-import { commandBlockOf } from "../plugin/shared/orchestrator-command";
 import { MANAGER, WORKER, WORKSPACE_ID, at, msg, report as reportOf, turn } from "./fixtures/orchestrator-traces";
 
 /**
- * Delegation to the Orchestrator (autonomy design §B.5, §B.9; bead
- * `bm-autonomy-phase2-t9lm.11`; ADR-025): a decision that opens in a
- * `delegate` cell stays open — nothing answers it by code at open, the
- * recommended predictor is gone —, raises a `decision.opened` asking
- * `bm_decide`, and the Orchestrator's answer (`by: policy`) is delivered
- * through the same hook, exactly as the owner's. Since missions design §9.1
- * `bm_decide` decides a fallback incident only: a Worker's question is its
- * Main's or the owner's.
+ * Nothing answers a decision for the owner (ADR-053 decisions 1 and 3; the
+ * Orchestrator, the repo policy and precedents are retired): a Worker's
+ * question or a fallback incident stays open when it opens — nothing answers
+ * it by code at open, the recommended predictor is gone —, and outside a
+ * mission the authority resolver (`deciderOf`) names the owner; the owner's
+ * own answer is delivered through the same hook as before.
  *
- * Every delivery runs for real (`settledByKind` over the question,
- * Orchestrator and fallback deliveries) against a fake SDK and a spying
- * notice queue: what reaches an agent is exactly what `enqueue` saw. A
- * temporary data folder only; never the real HOME or a daemon.
+ * Every delivery runs for real (`settledByKind` over the question and
+ * fallback deliveries) against a fake SDK and a spying notice queue: what
+ * reaches an agent is exactly what `enqueue` saw. A temporary data folder
+ * only; never the real HOME or a daemon.
  */
 
 /** Five minutes after the fixture's first times (`at`), on the same day. */
 const NOW = new Date("2026-09-26T10:05:00.000Z");
 const REQUEST = "req-20260930T095000Z";
-const ORCHESTRATOR = "agent-orchestrator-main";
 
 let root: string;
 let home: string;
 let logs: string[];
-let ids: number;
 /** Every notice the plugin queued for an agent: the only way anything reaches one here. */
 let enqueued: Array<{ target: string; kind: string; text: string }>;
 /** Every direct `send` on the fake SDK (the queue is a spy, so there must be none). */
@@ -55,30 +45,17 @@ let acted: Array<{ incidentId: string; action: string }>;
 
 const log = (message: string) => void logs.push(message);
 const decisions = () => createDecisionStore(home);
-const autonomy = () => createAutonomyStore(home);
 const stored = (id: string) => decisions().get(id, WORKSPACE_ID)!;
 const qid = (n: number, requestId = REQUEST) => `q:${requestId}:Q${n}`;
-
-/** The owner delegates one class of the project to the Orchestrator. */
-function delegate(decisionClass: DecisionClass, workspaceId = WORKSPACE_ID): void {
-  autonomy().set({ workspaceId, class: decisionClass, mode: "delegate", confirmed: true }, NOW.toISOString());
-}
-
-/** A policy file written by hand. */
-function writePolicyFile(projects: Record<string, unknown>): void {
-  mkdirSync(join(home, AUTONOMY_DIR_NAME), { recursive: true });
-  writeFileSync(join(home, AUTONOMY_DIR_NAME, AUTONOMY_POLICY_FILE), JSON.stringify({ version: 1, projects: { [WORKSPACE_ID]: projects }, challenger: {} }));
-}
-
-const delegateCell = () => ({ mode: "delegate", at: NOW.toISOString() });
+/** Who decides a stored decision, from the data folder (ADR-053 decision 3). */
+const deciderOfStored = (id: string) => deciderOf(stored(id), authorityFactsOf(home));
 
 const AGENTS = [
   { id: MANAGER, provider: "bm-manager", status: "idle", workspaceId: WORKSPACE_ID, labels: { "bm.role": "manager" } },
   { id: WORKER, provider: "bm-worker", status: "idle", workspaceId: WORKSPACE_ID, labels: { "bm.role": "worker", "bm.requestId": REQUEST, "paseo.parent-agent-id": MANAGER } },
-  { id: ORCHESTRATOR, provider: "bm-orchestrator/claude-opus-5-5", status: "idle", workspaceId: "wks_home", labels: { "bm.role": "orchestrator", "bm.orchestrator": "main" } },
 ];
 
-/** A fake SDK: the three agents, idle; a direct send is recorded (and must never happen: the queue is the only path). */
+/** A fake SDK: the two agents, idle; a direct send is recorded (and must never happen: the queue is the only path). */
 const paseo = {
   agents: {
     list: async () => ({ entries: AGENTS.map((agent) => ({ agent })) }),
@@ -110,7 +87,6 @@ function onSettledHook(): OnDecisionsSettled {
   return settledByKind(
     {
       question: createQuestionDecisionDelivery({ home: () => home, now: () => NOW, log, queue, workerOf: async () => WORKER }).onSettled,
-      orchestrator: createOrchestratorDecisionDelivery({ home: () => home, now: () => NOW, log, queue }),
       fallback: createFallbackDecisionDelivery(act, { home: () => home, now: () => NOW, log }),
     },
     log,
@@ -137,7 +113,6 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "bm-autonomy-delegation-"));
   home = join(root, "data");
   logs = [];
-  ids = 0;
   enqueued = [];
   sends = [];
   acted = [];
@@ -150,52 +125,6 @@ beforeEach(() => {
 afterEach(() => {
   clearTraceStoreCache();
   rmSync(root, { recursive: true, force: true });
-});
-
-// ---------------------------------------------------------------------------
-// An Orchestrator decision (o:), through bm_ask_owner.
-// ---------------------------------------------------------------------------
-
-describe("an Orchestrator decision opening in a delegated class", () => {
-  async function tools() {
-    await appendRecord({ tracesDir: join(home, "traces") }, turn({ workspaceId: WORKSPACE_ID }));
-    const created = createOrchestratorTools({
-      env: { PASEO_BM_HOME: home },
-      homedir: () => root,
-      now: () => NOW,
-      redactEnv: {},
-      newId: () => `0b6f-${++ids}`,
-      log,
-      queue,
-      onSettled: onSettledHook(),
-    });
-    created.usePaseo(paseo);
-    return created;
-  }
-  const factsOf = (text: string) => JSON.parse(text.slice(text.indexOf("{"))) as Record<string, unknown>;
-  const COMMIT_BODY = "Commit the date fix on the feature branch.";
-  const commitAsk = {
-    workspaceId: WORKSPACE_ID,
-    requestId: REQUEST,
-    question: "Commit the date fix now?",
-    recommendation: "Yes: the review passed.",
-    options: [
-      { label: "Commit the date fix", effects: ["commit"], recommended: true, command: { to: "manager", agentId: MANAGER, intent: "continue", body: COMMIT_BODY } },
-      { label: "Hold", effects: ["none"] },
-    ],
-  };
-
-  it("is never answered at open by the policy, whatever its class's cell (ADR-025: no instant answer): asked, and nothing sent", async () => {
-    for (const decisionClass of ["reversible-technical", "release"] as const) delegate(decisionClass);
-    const asked = await (await tools()).call("bm_ask_owner", commitAsk);
-    expect(asked.text).toMatch(/^Asked\. /);
-    expect(factsOf(asked.text)).toEqual({ decisionId: "o:0b6f-1", replaced: null, class: "reversible-technical" });
-    expect(stored("o:0b6f-1")).toMatchObject({ status: "open", answer: null, grant: null });
-    // The Orchestrator's own decision is the owner's: nothing asks it to decide it.
-    expect(decideRefusalOf(autonomy().read(), stored("o:0b6f-1"))).not.toBeNull();
-    expect(enqueued).toEqual([]);
-    expect(sends).toEqual([]);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -227,98 +156,36 @@ const INCIDENT: FallbackIncident = {
   error: null,
 };
 
-describe("a fallback incident opening in a delegated environment class", () => {
+describe("a fallback incident (f:) opening outside a mission", () => {
   const FID = `f:${INCIDENT.id}`;
   const writeIncident = () => writeFileSync(join(home, ROLE_FALLBACK_STATE_FILE), JSON.stringify({ version: 1, incidents: [INCIDENT] }));
   beforeEach(() => mkdirSync(home, { recursive: true }));
 
-  it("is not answered at open, even with the pass able to deliver it: it waits for the Orchestrator (ADR-025)", () => {
-    delegate("environment");
+  it("is not answered at open: the pass only opens it, and it is the owner's (ADR-053 decision 3)", () => {
     writeIncident();
-    syncFallbackDecisions(home, { now: () => NOW, log, settle: { onSettled: onSettledHook(), paseo } });
+    expect(syncFallbackDecisions(home, { now: () => NOW, log }).opened).toEqual([FID]);
     expect(stored(FID)).toMatchObject({ status: "open", answer: null });
-    expect(decideRefusalOf(autonomy().read(), stored(FID))).toBeNull();
+    expect(stored(FID)).toMatchObject({ requestId: REQUEST, askedBy: { agentId: null } });
+    expect(deciderOfStored(FID)).toMatchObject({ decider: "owner", why: "a fallback incident outside a mission is the owner's" });
     expect(acted).toEqual([]);
   });
 
-  it("stays open in the start-up pass (no delivery), in an owner cell, and when a precedent names none of its options", () => {
-    delegate("environment");
+  it("stays open pass after pass, opened afresh after its decisions were deleted, and nothing acts on its incident", () => {
     writeIncident();
     syncFallbackDecisions(home, { now: () => NOW, log });
+    expect(syncFallbackDecisions(home, { now: () => NOW, log }).opened).toEqual([]);
     expect(stored(FID)).toMatchObject({ status: "open" });
 
     rmSync(join(home, "decisions"), { recursive: true });
     clearDecisionStoreCache();
-    autonomy().reset(WORKSPACE_ID);
-    syncFallbackDecisions(home, { now: () => NOW, log, settle: { onSettled: onSettledHook(), paseo } });
-    expect(stored(FID)).toMatchObject({ status: "open" });
-
-    // The owner's standing words bear on it: they, not the recommended option, are shown; the owner decides.
-    rmSync(join(home, "decisions"), { recursive: true });
-    clearDecisionStoreCache();
-    delegate("environment");
-    createPrecedentStore(home, { newId: () => "prec-2" }).save(
-      { scope: WORKSPACE_ID, subject: "fallback-worker", text: "Always switch to Codex", sourceDecisionId: null, expiresInDays: 30 },
-      NOW,
-    );
-    syncFallbackDecisions(home, { now: () => NOW, log, settle: { onSettled: onSettledHook(), paseo } });
-    expect(stored(FID)).toMatchObject({ status: "open" });
+    syncFallbackDecisions(home, { now: () => NOW, log });
+    expect(stored(FID)).toMatchObject({ status: "open", answer: null });
     expect(acted).toEqual([]);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Delegation to the Orchestrator: bm_decide (bead t9lm.11).
-// ---------------------------------------------------------------------------
-
-describe("a decision opening in a class delegated to the Orchestrator (bm_decide)", () => {
-  const FID = `f:${INCIDENT.id}`;
-  async function decideTools() {
-    await appendRecord({ tracesDir: join(home, "traces") }, turn({ workspaceId: WORKSPACE_ID }));
-    const created = createOrchestratorTools({ env: { PASEO_BM_HOME: home }, homedir: () => root, now: () => NOW, redactEnv: {}, log, queue, onSettled: onSettledHook() });
-    created.usePaseo(paseo);
-    return created;
-  }
-  const decide = async (decisionId: string, optionKey: string, reason = "The owner chose this the last three times.") =>
-    (await decideTools()).call("bm_decide", { decisionId, optionKey, reason });
-
-  it("a Worker's question is not answered at open, and bm_decide leaves it to its Main or the owner (missions design §9.1)", async () => {
-    delegate("scope");
-    const outcome = await ask(SCOPE_Q1);
-    expect(stored(qid(1))).toMatchObject({ status: "open", answer: null });
-    expect(outcome.answered).toEqual([]);
-    expect(enqueued).toEqual([]);
-
-    expect(await decide(qid(1), "b", "ISO dates sort in the export the accountant reads.")).toEqual({ ok: false, text: `Refused: ${questionIsTheMainsText(qid(1))}.` });
-    expect(stored(qid(1))).toMatchObject({ status: "open", answer: null, grant: null, delivery: null });
-    expect(enqueued).toEqual([]);
     expect(sends).toEqual([]);
   });
 
-  it("a fallback incident stays open at the pass, asks the Orchestrator, and bm_decide runs its option through fallback.act", async () => {
-    mkdirSync(home, { recursive: true });
-    delegate("environment");
-    writeFileSync(join(home, ROLE_FALLBACK_STATE_FILE), JSON.stringify({ version: 1, incidents: [INCIDENT] }));
-    syncFallbackDecisions(home, { now: () => NOW, log, settle: { onSettled: onSettledHook(), paseo } });
-    expect(stored(FID)).toMatchObject({ status: "open", answer: null });
-    expect(stored(FID)).toMatchObject({ requestId: REQUEST, askedBy: { agentId: null } });
-    expect(decideRefusalOf(autonomy().read(), stored(FID))).toBeNull();
-
-    const result = await decide(FID, "wait", "The limit resets in ten minutes.");
-    expect(result.ok, result.text).toBe(true);
-    expect(acted).toEqual([{ incidentId: INCIDENT.id, action: "wait" }]);
-    expect(stored(FID)).toMatchObject({
-      status: "answered",
-      answer: { by: "policy", optionKey: "wait", class: "environment" },
-      delivery: { kind: "fallback:wait", outcome: "sent" },
-    });
-    expect(result.text).toContain("The plugin ran the option's action on the incident.");
-  });
-
-  it("a new incident's listener hands its open decision to the event bus (onDecisionsOpened), as stored", async () => {
-    mkdirSync(home, { recursive: true });
+  it("a new incident's listener hands its open decision to onDecisionsOpened, as stored, and sends nothing", async () => {
     writeFileSync(join(home, ROLE_FALLBACK_FILE), JSON.stringify({ version: 1, roles: { worker: { policy: "ask", entries: [] } } }));
-    delegate("environment");
     const opened: Array<{ ids: string[]; paseo: unknown }> = [];
     const daemon = {
       agents: {
@@ -345,12 +212,26 @@ describe("a decision opening in a class delegated to the Orchestrator (bm_decide
     expect(opened).toEqual([{ ids: ["f:fb-000000000d02"], paseo: daemon }]);
     const decision = stored("f:fb-000000000d02");
     expect(decision).toMatchObject({ status: "open", answer: null });
-    expect(decideRefusalOf(autonomy().read(), decision)).toBeNull();
+    expect(deciderOfStored(decision.id)).toMatchObject({ decider: "owner" });
+    expect(sends).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A Worker's question (q:), materialised from its Manager's turn.
+// ---------------------------------------------------------------------------
+
+describe("a Worker's question (q:) opening outside a mission", () => {
+  it("is not answered at open, and is its owner's (missions design §9.1; ADR-053 decision 3)", async () => {
+    const outcome = await ask(SCOPE_Q1);
+    expect(stored(qid(1))).toMatchObject({ status: "open", answer: null, grant: null, delivery: null });
+    expect(outcome.answered).toEqual([]);
+    expect(deciderOfStored(qid(1))).toMatchObject({ decider: "owner", why: "a question outside a mission is the owner's" });
+    expect(enqueued).toEqual([]);
     expect(sends).toEqual([]);
   });
 
-  it("at Full auto a Worker's release or security question is still its Main's or the owner's; the command builder writes a policy authority approving a release effect (ADR-025)", async () => {
-    writePolicyFile(Object.fromEntries(["release", "data", "security", "cost", "reversible-technical", "scope", "preference", "environment", "dependency"].map((c) => [c, delegateCell()])));
+  it("a push question is not answered at open either: the owner's", async () => {
     await ask(
       [
         "Q1: Push the date fix to origin/dev? [class: reversible-technical]",
@@ -358,11 +239,10 @@ describe("a decision opening in a class delegated to the Orchestrator (bm_decide
         "- b: Hold",
       ].join("\n"),
     );
-    expect(await decide(qid(1), "a", "The review passed and the owner pushes fixes to dev.")).toEqual({ ok: false, text: `Refused: ${questionIsTheMainsText(qid(1))}.` });
     expect(stored(qid(1))).toMatchObject({ status: "open", answer: null, grant: null });
-    expect(
-      commandBlockOf({ from: "orchestrator", via: "chat", to: "manager", requestId: REQUEST, re: "Push", body: "Push it.", why: "Policy.", intent: "release", effects: ["push"], authority: "policy:release", approved: ["push"] }),
-    ).toContain("authority: policy:release");
+    expect(deciderOfStored(qid(1))).toMatchObject({ decider: "owner" });
+    expect(enqueued).toEqual([]);
+    expect(sends).toEqual([]);
   });
 });
 
@@ -418,41 +298,19 @@ describe("a finished-unverified request: its decisions are answered as any other
   const COMMIT_Q = (n: number) =>
     [`Q${n}: Commit the invoice fix on the branch? [class: reversible-technical]`, "- a: Commit it (recommended) [effects: commit]", "- b: Hold"].join("\n");
 
-  async function tools() {
-    const created = createOrchestratorTools({
-      env: { PASEO_BM_HOME: home },
-      homedir: () => root,
-      now: () => NOW,
-      redactEnv: {},
-      newId: () => `0c7a-${++ids}`,
-      log,
-      queue,
-      onSettled: onSettledHook(),
-    });
-    created.usePaseo(paseo);
-    return created;
-  }
   const ownerAnswers = (id: string, optionKey: string) =>
     handleDecisionsAnswer({ id, optionKey }, paseo, { env: { PASEO_BM_HOME: home }, homedir: () => root, now: () => NOW, onSettled: onSettledHook() });
-  it("(a) at open: a precedent's answer is the owner's standing word and is not refused", async () => {
-    delegate("reversible-technical");
+  it("(a) at open: nothing answers it, a question with a subject included (ADR-053 decision 3): the question stays open", async () => {
     await finish(false, 3);
-    const precedent = createPrecedentStore(home, { newId: () => "prec-commit" }).save(
-      { scope: WORKSPACE_ID, subject: "commit-invoice-fix", text: "Commit it", sourceDecisionId: null, expiresInDays: 30 },
-      NOW,
-    ).precedent;
     await askAfterFinish([`Q1: Commit the invoice fix on the branch? [subject: commit-invoice-fix] [class: reversible-technical]`, "- a: Commit it (recommended) [effects: commit]", "- b: Hold"].join("\n"));
-    expect(stored(qid(1)).answer).toMatchObject({ by: "precedent", optionKey: "a", precedentId: precedent.id });
+    expect(stored(qid(1))).toMatchObject({ status: "open", answer: null });
   });
 
-  it("(a) bm_decide never answers the Worker's commit question; the owner's own answer is accepted and delivered", async () => {
-    delegate("reversible-technical");
+  it("(a) the Worker's commit question is the owner's; the owner's own answer is accepted and delivered", async () => {
     await finish(false, 3);
     await askAfterFinish(COMMIT_Q(1));
-    expect(stored(qid(1))).toMatchObject({ status: "open", answer: null });
-    const refused = await (await tools()).call("bm_decide", { decisionId: qid(1), optionKey: "a", reason: "The Worker says the tests pass." });
-    expect(refused).toEqual({ ok: false, text: `Refused: ${questionIsTheMainsText(qid(1))}.` });
     expect(stored(qid(1))).toMatchObject({ status: "open", answer: null, grant: null, delivery: null });
+    expect(deciderOfStored(qid(1))).toMatchObject({ decider: "owner" });
     expect(enqueued).toEqual([]);
     expect(sends).toEqual([]);
 

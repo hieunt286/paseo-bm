@@ -8,10 +8,10 @@
  *
  * - **Held:** the `bm_create_worker` input as the Main gave it, without
  *   `after`. Its id is `hold-<time>`: no request id until its Worker exists.
- * - **Started** (`startHeldRequests`, at the governor's pass, about each
- *   minute): when every id of `after` reads `passed` (`holdStateOf`), the
+ * - **Started** (`startHeldRequests`, at the stall watcher's `beforePass`,
+ *   about each minute): when every id of `after` reads `passed` (`holdStateOf`), the
  *   Worker is created through `bm_create_worker` as the mission's Main, so
- *   staffing, lanes and the brief apply as for any request. The Main is told.
+ *   lanes and the brief apply as for any request. The Main is told.
  * - **Reading `after`** (mission line plan §5.8): a hold id through its
  *   `startedAs`, a request id at the head of its chain, then that head's
  *   stored finish gate. A `gated` head with no result fails; only a head
@@ -40,7 +40,9 @@
  *   (`progressSinceOf`, since the time in `toldKey`) or has ended: the stall
  *   watcher clearing the alert after its 24-hour window does not end it.
  * - **One notice per distinct failure,** by its key (`stopKeyOf`), across the
- *   mission's entries: what stops two entries is one failure. It says what the
+ *   mission's entries: what stops two entries is one failure. A stall the
+ *   stall watcher's step 2 told the Main of already is not told again: the
+ *   entry stops in silence. It says what the
  *   Main can do, never to create the Worker again, which would duplicate it.
  *   A notice that comes back dropped forgets its key (`forgetTold`), so a later
  *   pass tells it again; so does a release or a cancel, each for one entry,
@@ -53,8 +55,7 @@
  *   summary, contract and what it left, read at that moment. The stored entry
  *   keeps only what was written when it was held.
  * - **Released:** the Main's `bm_hold_release` on the owner's word. A released
- *   entry starts past the gate, the slot and the staffing rule's
- *   one-live-Worker line; the budget cap holds.
+ *   entry starts past the gate and the slot.
  * - **Cancelled:** the Main's `bm_hold_cancel`.
  * - **The owner's switch** (`line.supervised` off, ADR-045, The switch): a head
  *   satisfies `after` at `finished` alone, no gate, stall or no-Worker stop is
@@ -75,10 +76,11 @@ import { enqueueNotice, type ChannelQueue } from "./main-channel";
 import { createMissionRoster, requestIndexOf, runningRequestsOf, type RosterEntry } from "./mission-roster";
 import { MISSIONS_DIR_NAME, createMissionStore, journalQuietly } from "./mission-store";
 import type { NoticePaseo } from "./notice-queue";
-import { createOutbox, markLeadShown, noTurnLeadOf } from "./outbox";
+import { createOutbox } from "./outbox";
 import { bmAgentsOf, type DashboardPaseo } from "./paseo-directory";
 import { workspaceTracesOf } from "./request-trace";
 import { errorText } from "./rpc-kit";
+import { createStallStore } from "./stall-store";
 import { STALL_WINDOW_MS, progressSinceOf } from "./stall-watcher";
 import { readRecords } from "./trace-store";
 import { chainHeadOf, chainOf } from "./waits";
@@ -450,7 +452,7 @@ export function lineStepOf(home: string, requestId: string, workspaceId: string)
 /** How a held request is created: `bm_create_worker` as the mission's Main (the endpoint's own tool). */
 export type CreateAsMain = (input: Record<string, unknown>, caller: ToolCaller) => Promise<{ ok: boolean; text: string }>;
 
-/** The pass's caller: `bm_create_worker` does not repeat the slot refusal, nor, for a released entry, the staffing rule's one-live-Worker line. Set here only, never from a binding or an agent's input. */
+/** The pass's caller: `bm_create_worker` does not repeat the slot refusal; `released` marks an entry the owner released. Set here only, never from a binding or an agent's input. */
 export type HeldCaller = ToolCaller & { fromHeld: true; released?: true };
 
 export interface HeldDeps {
@@ -464,11 +466,8 @@ export interface HeldDeps {
 /** Tells the Main; `onDropped` hears when that failed, at once or from the queue later. */
 async function tellMain(home: string, mainId: string, kind: string, text: string, deps: HeldDeps, onDropped: () => void = () => {}): Promise<void> {
   try {
-    // ADR-045 decision 2: what a line did without a turn heads the turn it costs.
-    const notes = noTurnLeadOf(home, mainId);
-    const body = notes === null ? text : text.replace("\n", `\n${notes.text}\n`);
-    const callbacks = { onDropped, ...(notes === null ? {} : { onSent: () => markLeadShown(home, notes, deps.now ?? (() => new Date()), deps.log) }) };
-    if ((await enqueueNotice({ home, targetId: mainId, kind, text: body, callbacks, ...(deps.paseo === undefined ? {} : { paseo: deps.paseo }), ...(deps.queue === undefined ? {} : { queue: deps.queue }) })) === "dropped") onDropped();
+    // ADR-045 decision 2: what a line did without a turn heads the turn it costs (the channel adds the notes, ADR-053 decision 7).
+    if ((await enqueueNotice({ home, targetId: mainId, kind, text, callbacks: { onDropped }, ...(deps.paseo === undefined ? {} : { paseo: deps.paseo }), ...(deps.queue === undefined ? {} : { queue: deps.queue }), ...(deps.now === undefined ? {} : { now: deps.now }) })) === "dropped") onDropped();
   } catch (error) {
     deps.log(`[paseo-bm] could not tell Main ${mainId} about a held request: ${errorText(error)}`);
     onDropped();
@@ -544,7 +543,23 @@ function stopNoticeOf(entry: HeldRequest, state: StopState): string {
   return `${NOTICE_LEAD}${what} What you can do: ${options.filter((option) => option !== null).join("; or ")}. Tell the owner in one line.`;
 }
 
-/** The entry reads as stopped, with its reasons, and the Main hears of the failure once: a held entry is `waiting-stopped`, a started step keeps its state and shows a `stopNote`. Writes first, so that a failure the file cannot hold is told at a later pass rather than at every one. */
+/**
+ * Whether the stall watcher's step 2 told the Main of `requestId`'s stall that
+ * holds now (ADR-053 decision 2, `stall-store.ts`): the held queue's notice of
+ * that stall would say it a second time. A store that cannot be read reads as
+ * not told. Never throws.
+ */
+function stallToldMain(home: string, requestId: string): boolean {
+  try {
+    return createStallStore(home)
+      .list()
+      .some((record) => record.requestKey === requestId && record.stall?.main?.outcome === "sent");
+  } catch {
+    return false;
+  }
+}
+
+/** The entry reads as stopped, with its reasons, and the Main hears of the failure once — not at all for a stall the stall watcher told it of already (`stallToldMain`): a held entry is `waiting-stopped`, a started step keeps its state and shows a `stopNote`. Writes first, so that a failure the file cannot hold is told at a later pass rather than at every one. */
 async function stopEntry(pass: MissionPass, entry: HeldRequest, state: StopState): Promise<void> {
   const note = stopNoteOf(state);
   const toldKey = stopKeyOf(state);
@@ -553,6 +568,7 @@ async function stopEntry(pass: MissionPass, entry: HeldRequest, state: StopState
   const written = same || changeHeld(pass.home, pass.missionId, entry.holdId, (current) => ((started ? current.state !== "started" : !isOpen(current)) ? null : started ? { ...current, stopNote: note, toldKey } : { ...current, state: "waiting-stopped", note, toldKey }));
   if (!written || pass.told.has(toldKey)) return;
   pass.told.add(toldKey);
+  if (state.kind === "stalled" && stallToldMain(pass.home, state.requestId)) return;
   await tellMain(pass.home, pass.mainId, `held-stopped:${toldKey}`, stopNoticeOf(entry, state), pass.deps, () => {
     // The next entry on this failure, in this pass, tries in its turn.
     pass.told.delete(toldKey);

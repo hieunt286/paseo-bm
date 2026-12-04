@@ -6,8 +6,6 @@ import {
   TRACE_STORE_SCHEMA_VERSION,
   beadStatsSchema,
   chatPeerSchema,
-  beadsStatsRpc,
-  traceDetailSchema,
   traceDeleteScopeSchema,
   traceRecordSchema,
   traceRuntimeSchema,
@@ -15,13 +13,11 @@ import {
   traceSummarySchema,
   traceWorkspaceMetaSchema,
   tracesDeleteRpc,
-  tracesGetRpc,
   tracesListRpc,
   tracesReassignRpc,
   usageSchema,
   checksVerdictSchema,
   claimLabelSchema,
-  type TraceDetail,
   type TraceRecord,
   type TraceSummary,
 } from "../plugin/shared/contracts";
@@ -86,107 +82,24 @@ const summary: TraceSummary = {
   notices: [],
 };
 
-const detail: TraceDetail = {
-  ...summary,
-  sent: {
-    userRequest: { agentId: null, at: summary.requestedAt, text: "thêm màn hình…", truncated: false },
-    workerInitialPrompts: [
-      { agentId: "agent-worker", at: summary.requestedAt, text: "requestId: req-…", truncated: true },
-    ],
-    reviewRequests: [
-      {
-        agentId: "agent-reviewer-1",
-        at: "2026-09-16T09:20:00.000Z",
-        text: "review batch-1",
-        truncated: false,
-        batchId: "batch-1",
-      },
-    ],
-  },
-  received: {
-    reports: [
-      {
-        agentId: "agent-worker",
-        at: "2026-09-16T09:18:00.000Z",
-        requestId: summary.requestId,
-        phase: "beads-done",
-        tier: "Medium",
-        filesChanged: ["docs/design/foo.md"],
-        beadsCreated: ["bm-a1b"],
-        beadsUpdated: [],
-        beadsClosed: [],
-        beadsReady: ["bm-a1b"],
-        reviewFindingsOpen: null,
-        buildAndTests: "npm test — pass",
-        blockers: null,
-        guardrail: summary.guardrailReported,
-        unparsedFields: ["someFutureField"],
-        incompleteFields: [],
-        skillsUsed: [],
-      },
-    ],
-    reviews: [
-      {
-        agentId: "agent-reviewer-1",
-        at: "2026-09-16T09:25:00.000Z",
-        batchId: "batch-1",
-        verdict: "changes-required",
-        blockingCount: 1,
-      },
-    ],
-    managerReplies: [
-      { agentId: "agent-manager", at: "2026-09-16T09:30:00.000Z", text: "đã xong", truncated: false },
-    ],
-  },
-  timing: {
-    totalMs: 742_000,
-    managerTurns: [
-      { turnId: "turn-1", startedAt: summary.requestedAt, endedAt: "2026-09-16T09:16:00.000Z", ms: 60_000 },
-    ],
-    workers: [
-      {
-        agentId: "agent-worker",
-        role: "worker",
-        startedAt: summary.requestedAt,
-        lastActivityAt: "2026-09-16T09:27:00.000Z",
-        ms: 720_000,
-        state: "completed",
-      },
-    ],
-    reviewers: [],
-    basis: "Thời gian treo, gồm cả thời gian chờ người dùng trả lời.",
-  },
-  usageByAgent: [{ agentId: "agent-worker", role: "worker", usage }],
-  beads: [
-    {
-      id: "bm-a1b",
-      title: "Xuất báo cáo tháng",
-      statusNow: "open",
-      action: "created",
-      confidence: "exact",
-      evidence: [
-        { kind: "report", detail: "BM-REPORT phase=beads-done", agentId: "agent-worker", at: null },
-      ],
-    },
-  ],
-  workflowSteps: [
-    {
-      step: "convert_to_beads",
-      status: "done",
-      confidence: "exact",
-      evidence: [{ kind: "shell", detail: "br create bm-a1b", agentId: "agent-worker", at: null }],
-      note: null,
-    },
-    { step: "polish_beads", status: "skipped", confidence: "exact", evidence: [], note: "tier Medium" },
-    { step: "prd", status: "unknown", confidence: "unknown", evidence: [], note: null },
-  ],
-  subAgentTraces: [
-    { agentId: "agent-worker", subAgentType: "general", description: null, count: 2 },
-  ],
-  userMessages: [
-    { agentId: "agent-worker", at: "2026-09-16T09:19:00.000Z", text: "dùng cột amount_xu", truncated: false, origin: "user" },
-  ],
-  skills: [{ agentId: "agent-worker", skill: "feature-workflow", at: "2026-09-16T09:16:00.000Z" }],
+const report: TraceRecord["reports"][number] = {
+  agentId: "agent-worker",
+  at: "2026-09-16T09:18:00.000Z",
+  requestId: summary.requestId,
+  phase: "beads-done",
+  tier: "Medium",
+  filesChanged: ["docs/design/foo.md"],
+  beadsCreated: ["bm-a1b"],
+  beadsUpdated: [],
+  beadsClosed: [],
+  beadsReady: ["bm-a1b"],
+  reviewFindingsOpen: null,
+  buildAndTests: "npm test — pass",
+  blockers: null,
+  guardrail: summary.guardrailReported,
+  unparsedFields: ["someFutureField"],
+  incompleteFields: [],
+  skillsUsed: [],
 };
 
 const record: TraceRecord = {
@@ -205,16 +118,15 @@ const record: TraceRecord = {
   outcome: "completed",
   sent: [],
   received: [],
-  reports: detail.received.reports,
+  reports: [report],
   reviews: [],
   evidence: [],
   usage,
 };
 
 describe("Dashboard data contracts", () => {
-  it("parses a full TraceSummary and TraceDetail", () => {
+  it("parses a full TraceSummary", () => {
     expect(traceSummarySchema.parse(summary)).toEqual(summary);
-    expect(traceDetailSchema.parse(detail)).toEqual(detail);
   });
 
   it("parses BeadStats including the empty-store shape", () => {
@@ -258,7 +170,6 @@ describe("Dashboard data contracts", () => {
       unverified: true,
     };
     expect(traceSummarySchema.parse({ ...summary, verification }).verification).toEqual(verification);
-    expect(traceDetailSchema.parse({ ...detail, verification }).verification).toEqual(verification);
     // Without it, a row parses as before; the state keeps its values.
     expect(traceSummarySchema.parse(summary)).not.toHaveProperty("verification");
     expect(() => traceSummarySchema.parse({ ...summary, state: "finished-unverified" })).toThrow();
@@ -376,14 +287,12 @@ describe("persisted trace schema v1", () => {
 });
 
 describe("Dashboard RPC contracts", () => {
-  it("names the five RPCs", () => {
-    expect([
-      tracesListRpc.name,
-      tracesGetRpc.name,
-      tracesDeleteRpc.name,
-      tracesReassignRpc.name,
-      beadsStatsRpc.name,
-    ]).toEqual(["traces.list", "traces.get", "traces.delete", "traces.reassign", "beads.stats"]);
+  it("names the three RPCs", () => {
+    expect([tracesListRpc.name, tracesDeleteRpc.name, tracesReassignRpc.name]).toEqual([
+      "traces.list",
+      "traces.delete",
+      "traces.reassign",
+    ]);
   });
 
   it("caps the trace page at the agreed limit", () => {
@@ -409,10 +318,8 @@ describe("Dashboard RPC contracts", () => {
     ).toBe(true);
   });
 
-  it("rejects an empty workspace id on every RPC", () => {
-    for (const rpc of [tracesListRpc, tracesGetRpc, beadsStatsRpc]) {
-      expect(() => rpc.input.parse({ workspaceId: "", traceId: "t-1" })).toThrow();
-    }
+  it("rejects an empty workspace id", () => {
+    expect(() => tracesListRpc.input.parse({ workspaceId: "" })).toThrow();
   });
 });
 

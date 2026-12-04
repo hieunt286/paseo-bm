@@ -21,6 +21,7 @@ import {
   integrationGrantActionSchema,
   integrationLocalMergeActionSchema,
   isMissionActionKind,
+  missionAskActionSchema,
   missionChangeActionSchema,
   missionMergeActionSchema,
   missionSplitActionSchema,
@@ -117,12 +118,10 @@ export const SETTLED_STATUSES: readonly DecisionStatus[] = ["answered", "superse
  * Worker's question on the project's Autopilot, change-004 — kept readable
  * for those Phase 1 answers); the policy of a `delegate` cell (§B.5); or an
  * owner precedent (§B.6). Additive: every answer stored before it is the
- * owner's. `precedent` is written when a decision opens on an active
- * precedent's subject (`server/precedent-resolve.ts`); `policy` when the
- * Orchestrator decides one in a `delegate` cell (`bm_decide`), or when the
- * action boundary allows a held request whose classes are delegated
- * (`server/action-boundary.ts`). Since ADR-025 a policy answer may grant any
- * effect its option declares. `main` (missions design §4, §8): the mission's
+ * owner's. `precedent`, `policy` and `orchestrator` are what earlier builds
+ * wrote (an owner precedent, the policy of a `delegate` cell, `bm_decide`);
+ * nothing writes them since ADR-053 decisions 1 and 3, and they stay readable.
+ * Since ADR-025 a policy answer may grant any effect its option declares. `main` (missions design §4, §8): the mission's
  * Main answered its Worker's question with `bm_answer_worker`, never with a
  * grant; read as delegated, as the policy's.
  */
@@ -222,11 +221,6 @@ export const OVERRIDE_ID_PREFIX = "r:";
 /** Every held request's id starts with this (§D.2, §D.4): `h:<agentId>:<requestId>`. */
 export const HELD_ID_PREFIX = "h:";
 
-/** `h:<agentId>:<requestId>`: the decision of a held permission request. */
-export function heldDecisionId(agentId: string, requestId: string): string {
-  return `${HELD_ID_PREFIX}${agentId}:${requestId}`;
-}
-
 // ---------------------------------------------------------------------------
 // Schema.
 // ---------------------------------------------------------------------------
@@ -253,10 +247,9 @@ export const preparedActionSchema = z.discriminatedUnion("kind", [
     target: z.string().min(1),
   }),
   /**
-   * A change of the owner's settings (autonomy design §G.4), applied by the
-   * plugin only on the owner's own answer (`carriesPreparedChange`). Each is
-   * about the decision's own project; the owner's checks run again when it is
-   * applied (`server/prepared-changes.ts`).
+   * A change of the owner's settings (autonomy design §G.4) the retired
+   * Orchestrator prepared (`carriesPreparedChange`). Kept so stored decisions
+   * still parse; nothing applies one since ADR-053 decision 1.
    */
   /** An owner precedent (§B.6): `project` holds in the decision's project, `all` in every project. */
   z.object({
@@ -299,6 +292,8 @@ export const preparedActionSchema = z.discriminatedUnion("kind", [
   integrationGrantActionSchema,
   /** The owner's one local-merge grant on the plugin's local-merge card (ADR-045 decision 4), the same way. */
   integrationLocalMergeActionSchema,
+  /** Work for another mission sent to its Main on the owner's tap (ADR-053 decision 5), the same way. */
+  missionAskActionSchema,
 ]);
 export type PreparedAction = z.infer<typeof preparedActionSchema>;
 
@@ -411,10 +406,10 @@ const reasonedPredictionSchema = z.object({
  * marked recommended, set when it opens (null with none recommended), and the
  * Orchestrator challenger's prediction, null unless `bm_predict` (retired on
  * 2026-10-10) stored one: nothing writes it now, and an older record keeps
- * and shows it. The owner sees `orchestrator` before answering only as the
- * Orchestrator's proposal, at a level of 1 or more (`ownerViewOfDecision`).
- * `main` (additive, missions design §8): a mission Main's recommendation in a
- * `shadow` cell it may not decide (`bm_answer_worker`).
+ * it; the owner sees it only once the decision is settled
+ * (`ownerViewOfDecision`). `main` (additive, missions design §8): a mission
+ * Main's recommendation on a question it may not decide (`bm_answer_worker`,
+ * `bm_owner_question` `about` it), shown to the owner as "Main suggests".
  */
 export const decisionPredictionSchema = z.object({
   recommended: z.object({ optionKey: z.string().regex(OPTION_KEY_PATTERN) }).nullable(),
@@ -684,17 +679,16 @@ export function openingPrediction(options: readonly Pick<DecisionOption, "key" |
 }
 
 /**
- * A decision as the owner's screens may read it (§B.3; ADR-025): while it can
- * still be answered, the Orchestrator's prediction and a mission Main's
- * recommendation (`prediction.main`, missions design §8) are shown only as a
- * proposal — `proposalShown`, true when the decision's project is at a level
- * of 1 or more (its prediction switch on) — and left out otherwise. A settled
- * decision is returned as it is.
+ * A decision as the owner's screens may read it (§B.3): while it can still be
+ * answered, a retired Orchestrator's stored prediction is left out (ADR-053
+ * decision 3); a mission Main's recommendation (`prediction.main`, missions
+ * design §8) is kept, so the card draws it as "Main suggests" (`proposalOf`).
+ * A settled decision is returned as it is.
  */
-export function ownerViewOfDecision(decision: Decision, proposalShown = false): Decision {
+export function ownerViewOfDecision(decision: Decision): Decision {
   const prediction = decision.prediction;
-  if (proposalShown || !isAnswerable(decision) || prediction === undefined || (prediction.orchestrator == null && prediction.main == null)) return decision;
-  return { ...decision, prediction: { ...prediction, orchestrator: null, ...(prediction.main == null ? {} : { main: null }) } };
+  if (!isAnswerable(decision) || prediction === undefined || prediction.orchestrator == null) return decision;
+  return { ...decision, prediction: { ...prediction, orchestrator: null } };
 }
 
 // ---------------------------------------------------------------------------
@@ -758,9 +752,8 @@ export interface NotOpenWords {
 /**
  * Why a decision is not `open`, in the caller's words, or null while it is:
  * the one ladder over a decision's status that every refusal goes down (code
- * review 2026-09-30 §3.5) — the transitions (`refuseSettled`), `bm_decide`
- * (`shared/autonomy.ts`) and a command's `BM-ANSWERS` line
- * (`server/command-authority.ts`). Pure.
+ * review 2026-09-30 §3.5) — the transitions (`refuseSettled`) and the
+ * Main's answers. Pure.
  */
 export function notOpenRefusalOf(decision: Pick<Decision, "status" | "answer" | "settledAt" | "supersededBy">, words: NotOpenWords): string | null {
   switch (decision.status) {
@@ -827,7 +820,7 @@ export function answerDecision(decision: Decision, input: AnswerInput): Transiti
   if (!isAnswerable(decision)) return refuseSettled(decision);
   // `AnswerInput` leaves it out; refused at run time too, for a caller the compiler did not check.
   if ((input.by as AnswerBy | undefined) === "orchestrator") {
-    return refuse("invalid-answer", "the Orchestrator no longer answers a decision itself; it decides through the policy (bm_decide)");
+    return refuse("invalid-answer", "the Orchestrator is retired and answers no decision (ADR-053 decision 1)");
   }
   const by = input.by ?? "owner";
   // Missions design §5: an owner-only fact is the owner's own word, never relayed through a Manager's chat.
@@ -963,36 +956,4 @@ export function recordReversal(decision: Decision, reversal: DecisionReversal): 
   const kept = decision.reversals ?? [];
   if (kept.length >= MAX_DECISION_REVERSALS || kept.some((entry) => entry.kind === reversal.kind && entry.ref === ref)) return { ok: true, decision };
   return { ok: true, decision: { ...decision, reversals: [...kept, { kind: reversal.kind, at: reversal.at, ref }] } };
-}
-
-/**
- * Why the decision's grant does not cover `effects` at `at`, or null when it
- * does: the grant is unused, `at` is before `expiresAt`, and every real effect
- * asked for is granted.
- */
-export function grantRefusal(
-  decision: Pick<Decision, "id" | "grant">,
-  effects: readonly Effect[],
-  at: string,
-): { refusal: TransitionRefusal; message: string } | null {
-  const grant = decision.grant;
-  if (grant === null) return { refusal: "no-grant", message: `decision ${decision.id} granted nothing` };
-  if (grant.usedAt !== null) return { refusal: "grant-used", message: `the grant of decision ${decision.id} was used at ${grant.usedAt}` };
-  const now = Date.parse(at);
-  const expires = Date.parse(grant.expiresAt);
-  if (Number.isNaN(now) || Number.isNaN(expires) || now >= expires) {
-    return { refusal: "grant-expired", message: `the grant of decision ${decision.id} expired at ${grant.expiresAt}` };
-  }
-  const missing = realEffects(effects).filter((effect) => !grant.effects.includes(effect));
-  if (missing.length > 0) {
-    return { refusal: "effect-not-granted", message: `decision ${decision.id} did not grant ${missing.join(", ")}` };
-  }
-  return null;
-}
-
-/** Spends the grant on `effects` at `at`: one use, within its hour, only effects it names. */
-export function useGrant(decision: Decision, input: { effects: readonly Effect[]; at: string }): TransitionResult {
-  const refusal = grantRefusal(decision, input.effects, input.at);
-  if (refusal !== null) return refuse(refusal.refusal, refusal.message);
-  return { ok: true, decision: { ...decision, grant: { ...decision.grant!, usedAt: input.at } } };
 }

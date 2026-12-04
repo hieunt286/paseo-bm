@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { clearBindingCache, createBindingStore, type BindingStore } from "../plugin/server/agent-bindings";
 import { binderOf } from "../plugin/server/agent-tools";
 import { createAlertStore } from "../plugin/server/alert-store";
-import type { BmEvent } from "../plugin/server/event-bus";
 import {
   cancelOffToolReviewer,
   checkOffToolReviewer,
@@ -27,8 +26,7 @@ import { bindAgent } from "./helpers/bindings";
 /**
  * Off-tool Reviewers (design §16.8; ADR-027 decision 10): a Reviewer a bound
  * Worker creates with Paseo's create_agent is counted, raises the
- * `off-tool-reviewer` Inbox alert and an `off-tool-review` worker.signal, and
- * is cancelled at once through the Paseo CLI (spike S5, bead .16:
+ * `off-tool-reviewer` Inbox alert, and is cancelled at once through the Paseo CLI (spike S5, bead .16:
  * `cancelOffToolReviewer`, here with a fake cancel), and every turn it starts
  * after; the plugin's own Reviewers — a binding of their own, or named in a
  * batch of the Worker's request — and one an unbound Worker creates, raise
@@ -55,21 +53,17 @@ function setup() {
   const home = dataFolder();
   const store = createBindingStore(home);
   bindWorker(store, WORKER);
-  const published: BmEvent[][] = [];
   const cancelled: OffToolReviewer[] = [];
   const deps = {
     home,
     bindings: store,
-    publish: async (events: readonly BmEvent[]) => {
-      published.push([...events]);
-    },
     cancel: async (finding: OffToolReviewer) => {
       cancelled.push(finding);
     },
     now: () => T0,
     log: () => {},
   };
-  return { home, store, deps, published, cancelled };
+  return { home, store, deps, cancelled };
 }
 
 const created = (id: string, parentAgentId: string | null, provider = "bm-reviewer/gpt-5.6") => ({ id, provider, parentAgentId, workspaceId: WS });
@@ -98,8 +92,8 @@ describe("the off-tool decision (design §16.8)", () => {
 });
 
 describe("an off-tool Reviewer (design §16.8)", () => {
-  it("raises the off-tool-reviewer alert naming Worker, request and Reviewer, the off-tool-review signal, and goes to the cancel hook", async () => {
-    const { home, deps, published, cancelled } = setup();
+  it("raises the off-tool-reviewer alert naming Worker, request and Reviewer, and goes to the cancel hook", async () => {
+    const { home, deps, cancelled } = setup();
     const finding = await checkOffToolReviewer(created("rev-1", WORKER), null, deps);
     expect(finding).toEqual({ reviewerId: "rev-1", workerId: WORKER, workspaceId: WS, requestId: REQ });
 
@@ -110,14 +104,11 @@ describe("an off-tool Reviewer (design §16.8)", () => {
     expect(alert!.detail).toContain(REQ);
     expect(alert!.detail).toContain("rev-1");
 
-    expect(published).toEqual([
-      [{ type: "worker.signal", workspaceId: WS, workerId: WORKER, requestKey: REQ, signal: "off-tool-review", turnStart: T0.toISOString(), alertKey: key, since: T0.toISOString() }],
-    ]);
     expect(cancelled).toEqual([finding]);
 
-    // Raised once while open: a second sight publishes nothing more.
+    // Raised once while open: a second sight raises no second alert.
     await checkOffToolReviewer(created("rev-1", WORKER), null, deps);
-    expect(published).toHaveLength(1);
+    expect(createAlertStore(home).list({ open: true }).map((open) => open.key)).toEqual([key]);
     // Archiving the Reviewer clears it.
     expect(clearOffToolAlert(home, "rev-1")).toEqual([key]);
   });
@@ -157,7 +148,7 @@ describe("an off-tool Reviewer (design §16.8)", () => {
   });
 
   it("a Reviewer created by the plugin raises neither, even when agent.created comes before its id is known", async () => {
-    const { home, store, deps, published, cancelled } = setup();
+    const { home, store, deps, cancelled } = setup();
     let sight: Promise<OffToolReviewer | null> | null = null;
     const fake = fakePaseo({
       config: { providers: { "bm-reviewer": { extends: "codex" } } },
@@ -178,12 +169,11 @@ describe("an off-tool Reviewer (design §16.8)", () => {
     // Seen again afterwards (a replay): still its own.
     expect(await checkOffToolReviewer(created("created-1", WORKER), null, deps)).toBeNull();
     expect(createAlertStore(home).list({ open: true })).toEqual([]);
-    expect(published).toEqual([]);
     expect(cancelled).toEqual([]);
   });
 
   it("an unbound Reviewer the plugin created (no binding of its own): the registry names it before its agent.created, which came before its id, is checked", async () => {
-    const { home, store, deps, published, cancelled } = setup();
+    const { home, store, deps, cancelled } = setup();
     const CALL = "out-000000000c02";
     const registry = createRequestRegistry(home, { backfill: () => [] });
     registry.register(WS, REQ, { source: "tool", managerId: MANAGER, workerId: WORKER });
@@ -206,15 +196,13 @@ describe("an off-tool Reviewer (design §16.8)", () => {
     expect(await sight).toBeNull();
     expect(createRequestRegistry(home).get(WS, REQ)!.reviews.batches[0]).toMatchObject({ reviewerIds: [reviewerId], calls: [{ callId: CALL, reviewerId }] });
     expect(createAlertStore(home).list({ open: true })).toEqual([]);
-    expect(published).toEqual([]);
     expect(cancelled).toEqual([]);
   });
 
   it("a Reviewer an unbound Worker created raises neither", async () => {
-    const { home, deps, published } = setup();
+    const { home, deps } = setup();
     expect(await checkOffToolReviewer(created("rev-2", HAND_WORKER), null, deps)).toBeNull();
     expect(createAlertStore(home).list({ open: true })).toEqual([]);
-    expect(published).toEqual([]);
   });
 });
 
@@ -231,7 +219,7 @@ describe("the plugin's own Reviewer whose creation was cut short (design §16.5,
     fakePaseo({ agents: [{ id, provider: "bm-reviewer/gpt-5.6", workspaceId: WS, labels: { "bm.role": "reviewer", "bm.requestId": REQ, "bm.batchId": batchId, "paseo.parent-agent-id": parent } }] });
 
   it("a bound Reviewer: agent.created settles its attached pending binding and names it in the registry, so it is not off-tool", async () => {
-    const { home, store, deps, published, cancelled } = setup();
+    const { home, store, deps, cancelled } = setup();
     cutShort(home);
     const { token } = store.issue({ role: "reviewer", workspaceId: WS, requestId: REQ, parentId: WORKER, batchId: "b1" });
     store.attach(token, "reviewer");
@@ -241,7 +229,6 @@ describe("the plugin's own Reviewer whose creation was cut short (design §16.5,
     expect(createRequestRegistry(home).get(WS, REQ)!.reviews.batches[0]).toMatchObject({ reviewerIds: ["rev-1"], calls: [{ callId: CALL, reviewerId: "rev-1" }] });
     expect(await checkOffToolReviewer(created("rev-1", WORKER), fake.paseo, deps)).toBeNull();
     expect(createAlertStore(home).list({ open: true })).toEqual([]);
-    expect(published).toEqual([]);
     expect(cancelled).toEqual([]);
   });
 

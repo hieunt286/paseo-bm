@@ -32,18 +32,17 @@ import {
 import { firstSymlinkBelow, resolveDataHome } from "./data-home";
 import { ROLE_FALLBACK_FILE } from "./fallback-settings";
 import { ROLE_FALLBACK_STATE_FILE } from "./fallback-state";
-import { ORCHESTRATOR_DIR_NAME } from "./orchestrator-store";
 import { DECISIONS_DIR_NAME } from "./decision-store";
 import { INBOX_DIR_NAME } from "./alert-store";
 import { COORDINATION_DIR_NAME } from "./coordination-store";
 import { HANDOFFS_DIR_NAME } from "./handoff-store";
-import { AUTONOMY_DIR_NAME } from "./autonomy-store";
 import { REQUESTS_DIR_NAME } from "./request-registry";
 import { OUTBOX_DIR_NAME } from "./outbox";
 import { PEERS_DIR_NAME } from "./peer-links";
 import { MISSIONS_DIR_NAME } from "./mission-store";
 import { MEMORY_DIR_NAME } from "./memory-store";
-import { UI_DIR_NAME } from "./data-home";
+import { UPDATES_DIR_NAME } from "./update-check";
+import { ORCHESTRATOR_DIR_NAME, UI_DIR_NAME } from "./data-home";
 import { TIMED_OUT, withTimeout } from "./role-mode";
 import { ROLE_NAMES, markCleanedUpThisRun, roleId, type RoleName } from "./setup-roles";
 import { SETUP_STATE_FILE_NAME, emptySetupState, readSetupState, updateSetupState, type SetupStateDeps } from "./setup-state";
@@ -151,7 +150,7 @@ export interface ProviderLogin {
 }
 
 /**
- * The sign-in state of every distinct provider the four roles run on.
+ * The sign-in state of every distinct provider the three roles run on.
  *
  * Distinct, because two roles usually share one provider and asking twice would
  * cost a round trip for the same answer. Every lookup is raced against the
@@ -211,6 +210,9 @@ export interface CleanupResult {
 
 export const CLEANUP_NEXT_COMMAND = "paseo plugin remove paseo-bm" as const;
 
+/** The folder of the retired per-project autonomy policy (`autonomy/policy.json`); read once for where new missions start (`mission-autonomy-store.ts`), never written, deleted by cleanup. */
+const RETIRED_AUTONOMY_DIR_NAME = "autonomy";
+
 /**
  * The items in the data folder the plugin created, and may therefore delete.
  *
@@ -238,8 +240,8 @@ export const CLEANUP_DELETES: readonly string[] = [
   INBOX_DIR_NAME,
   // Autonomy design §G.7: and Settings → Coordination.
   COORDINATION_DIR_NAME,
-  // Autonomy design §B.2: and the autonomy policy.
-  AUTONOMY_DIR_NAME,
+  // Autonomy design §B.2: and the autonomy policy an earlier build kept, retired (ADR-053 decision 3).
+  RETIRED_AUTONOMY_DIR_NAME,
   // Autonomy design §G.6: and the handoffs with their briefs.
   HANDOFFS_DIR_NAME,
   // Design §16.4: and the request registry (`ui/agent-bindings.json` goes with the rest of `ui/`).
@@ -251,6 +253,8 @@ export const CLEANUP_DELETES: readonly string[] = [
   // Missions design §2: and the missions with their rosters, journals and decisions, and the project memory.
   MISSIONS_DIR_NAME,
   MEMORY_DIR_NAME,
+  // REQ-173: and the daily version check's cache, `updates/check.json`.
+  UPDATES_DIR_NAME,
 ];
 
 export type CleanupDeps = SetupStateDeps & { now?: () => Date };

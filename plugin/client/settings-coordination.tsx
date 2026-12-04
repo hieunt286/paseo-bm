@@ -1,12 +1,10 @@
 /**
- * Settings → Coordination's compaction, handoff and rollover cards (autonomy
- * design §G.7; bead `7gxw.9`; delivery line design §12 item 4) and the review
- * card (delivery line design §5.6):
- * hook-free, drawn from `mechanismCardView` and `reviewCardView`
- * (`settings-coordination-model.ts`); the group that holds their state is in
- * `settings-section.tsx`. On a phone (`narrow`, the approved phone mockup)
- * every field is a row of its own — the label, then an 84px field —, the
- * review settings too, and Save takes the card's width.
+ * Settings → Coordination's cards (autonomy design §G.7; ADR-053 decision 8):
+ * rollover, the supervised line and archiving finished agents, hook-free,
+ * drawn from `MechanismCardView` (`settings-coordination-model.ts`); the
+ * group that holds their state is in `settings-section.tsx`. On a phone
+ * (`narrow`, the approved phone mockup) every field is a row of its own — the
+ * label, then an 84px field —, and Save takes the card's width.
  *
  * Client rules: React Native primitives only, colours from the theme, no Node
  * import, no `server/` import.
@@ -18,13 +16,11 @@ import {
   type CoordinationInputs,
   type CoordinationNumberKey,
   type MechanismCardView,
-  type ReviewCardView,
   type StepButton,
 } from "./settings-coordination-model";
 import { SquareSwitch } from "./settings-blocks";
 import { MONO } from "./text-tabs";
-import { Button, ConfirmBlock, ToneText, type Styles, type Theme } from "./ui";
-import type { ConfirmDialog } from "./ui-types";
+import { Button, ToneText, type Styles, type Theme } from "./ui";
 
 /** A bordered card of the Coordination section: the border colour, `surface1`, square corners. */
 export function coordinationCardStyle(theme: Theme) {
@@ -145,24 +141,19 @@ function GridCell({ index, count, narrow, label, children, theme }: {
 }
 
 /**
- * One of Compact, Handoff and Rollover (the approved mockup): the title, what
- * it does, how often it helped (not for Rollover) and its square switch; the turn-on confirmation while
- * it is asked (Cancel first); a switch-off by paseo-bm in the warning colour;
- * then its thresholds in a two-column grid of number fields, and Save at the
- * foot while a field changed. Hook-free.
+ * A card of the Coordination section (the approved mockup): the title, what
+ * it does and its square switch when it has one (rollover has none: it is
+ * always on); then its fields in a two-column grid of number fields, and Save
+ * at the foot while a field changed. Hook-free.
  */
-export function MechanismCard({ view, inputs, dialog, busy, error, narrow = false, onToggle, onConfirm, onCancel, onInput, onSave, styles, theme }: {
+export function MechanismCard({ view, inputs, busy, error, narrow = false, onToggle, onInput, onSave, styles, theme }: {
   view: MechanismCardView;
   /** The text of the fields being typed in. */
   inputs: CoordinationInputs;
-  /** The turn-on confirmation, while it is asked. */
-  dialog: ConfirmDialog | null;
   busy: boolean;
   error: string | null;
   narrow?: boolean;
   onToggle: () => void;
-  onConfirm: () => void;
-  onCancel: () => void;
   onInput: (key: CoordinationNumberKey, text: string) => void;
   onSave: () => void;
   styles: Styles;
@@ -187,29 +178,11 @@ export function MechanismCard({ view, inputs, dialog, busy, error, narrow = fals
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{view.title}</Text>
           <Text style={{ color: colors.foregroundMuted, fontSize: narrow ? 12 : 13 }}>{view.meaning}</Text>
-          {narrow && view.helped !== null ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{view.helped}</Text> : null}
         </View>
-        {narrow || view.helped === null ? null : <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{view.helped}</Text>}
-        <SquareSwitch
-          on={!view.toggle.turnsOn}
-          disabled={!view.toggle.enabled || dialog !== null}
-          accessibilityLabel={view.toggle.accessibilityLabel}
-          onPress={onToggle}
-          theme={theme}
-        />
+        {view.toggle === null ? null : (
+          <SquareSwitch on={!view.toggle.turnsOn} disabled={!view.toggle.enabled} accessibilityLabel={view.toggle.accessibilityLabel} onPress={onToggle} theme={theme} />
+        )}
       </View>
-      {view.status.tone === "warning" || dialog !== null ? (
-        <View style={{ gap: 10, paddingVertical: 12, paddingHorizontal: padH, borderBottomWidth: 1, borderBottomColor: colors.border }}>
-          {view.status.tone === "warning" ? (
-            <ToneText tone="warning" style={{ fontSize: 13 }} styles={styles} theme={theme}>
-              {view.status.text}
-            </ToneText>
-          ) : null}
-          {dialog === null ? null : (
-            <ConfirmBlock dialog={dialog} busy={busy} busyLabel="Turning on…" onConfirm={onConfirm} onCancel={onCancel} styles={styles} theme={theme} />
-          )}
-        </View>
-      ) : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
         {view.rows.map((row, index) => (
           <GridCell key={row.key} index={index} count={view.rows.length} narrow={narrow} label={row.label} theme={theme}>
@@ -225,111 +198,11 @@ export function MechanismCard({ view, inputs, dialog, busy, error, narrow = fals
           </GridCell>
         ))}
       </View>
-      {dialog === null && footerShown(view.save, refusals, error) ? (
+      {footerShown(view.save, refusals, error) ? (
         <View style={{ paddingVertical: 12, paddingHorizontal: padH, borderTopWidth: 1, borderTopColor: colors.border }}>
           <CardFooter save={view.save} refusals={refusals} error={error} narrow={narrow} onSave={onSave} styles={styles} theme={theme} />
         </View>
       ) : null}
-      {dialog !== null && error !== null ? (
-        <View style={{ paddingVertical: 12, paddingHorizontal: padH }}>
-          <ToneText tone="danger" selectable styles={styles} theme={theme}>
-            {error}
-          </ToneText>
-        </View>
-      ) : null}
-    </View>
-  );
-}
-
-/**
- * The review settings (delivery line design §5.6; the review budget card's
- * controls): its title, two joined cells — re-reviews per batch, calls per
- * milestone batch — each a mono number field, the cap per request they make
- * (read-only), what they mean, and Save at the foot while one changed. On a
- * phone (`narrow`) the settings stack, each a row — its name, then an 84px
- * field. Hook-free.
- */
-export function ReviewCard({ view, inputs, busy, error, narrow = false, onInput, onSave, styles, theme }: {
-  view: ReviewCardView;
-  narrow?: boolean;
-  inputs: CoordinationInputs;
-  busy: boolean;
-  error: string | null;
-  onInput: (key: CoordinationNumberKey, text: string) => void;
-  onSave: () => void;
-  styles: Styles;
-  theme: Theme;
-}) {
-  const { colors } = theme;
-  const refusals = inputErrorsOf(view.rows.map((row) => row.key), inputs);
-  if (narrow) {
-    return (
-      <View style={coordinationCardStyle(theme)}>
-        <View style={{ gap: 2, padding: 14, borderBottomWidth: 1, borderBottomColor: colors.border }}>
-          <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{view.title}</Text>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{view.meaning}</Text>
-        </View>
-        {view.rows.map((row, index) => (
-          <View
-            key={row.key}
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 10,
-              paddingVertical: 10,
-              paddingHorizontal: 14,
-              ...(index < view.rows.length - 1 ? { borderBottomWidth: 1, borderBottomColor: colors.border } : {}),
-            }}
-          >
-            <Text style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 13 }}>{row.label}</Text>
-            <NumberField
-              value={inputs[row.key] ?? row.inputText}
-              invalid={inputErrorsOf([row.key], inputs).length > 0}
-              accessibilityLabel={row.accessibilityLabel}
-              editable={!busy}
-              width={84}
-              inputMode="numeric"
-              onChange={(text) => onInput(row.key, text)}
-              theme={theme}
-            />
-          </View>
-        ))}
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12, paddingVertical: 10, paddingHorizontal: 14, borderTopWidth: 1, borderTopColor: colors.border }}>{view.caps}</Text>
-        {footerShown(view.save, refusals, error) ? (
-          <View style={{ padding: 14, borderTopWidth: 1, borderTopColor: colors.border }}>
-            <CardFooter save={view.save} refusals={refusals} error={error} narrow onSave={onSave} styles={styles} theme={theme} />
-          </View>
-        ) : null}
-      </View>
-    );
-  }
-  return (
-    <View style={[coordinationCardStyle(theme), { flex: 1, gap: 12, paddingVertical: 16, paddingHorizontal: 20 }]}>
-      <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{view.title}</Text>
-      <View style={{ flexDirection: "row", borderWidth: 1, borderColor: colors.border }}>
-        {view.rows.map((row, index) => {
-          const invalid = inputErrorsOf([row.key], inputs).length > 0;
-          return (
-            <View
-              key={row.key}
-              style={{ flex: 1, minWidth: 0, gap: 4, paddingVertical: 10, paddingHorizontal: 12, ...(index === 0 ? {} : { borderLeftWidth: 1, borderLeftColor: colors.border }) }}
-            >
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{row.label}</Text>
-              <TextInput
-                value={inputs[row.key] ?? row.inputText}
-                onChangeText={(text) => onInput(row.key, text)}
-                editable={!busy}
-                accessibilityLabel={row.accessibilityLabel}
-                inputMode="numeric"
-                style={{ color: invalid ? colors.statusDanger : colors.foreground, fontFamily: MONO, fontSize: 18, padding: 0, borderWidth: 0, backgroundColor: "transparent", width: "100%" }}
-              />
-            </View>
-          );
-        })}
-      </View>
-      <Text style={{ color: colors.foreground, fontSize: 13 }}>{view.caps}</Text>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{view.meaning}</Text>
-      <CardFooter save={view.save} refusals={refusals} error={error} onSave={onSave} styles={styles} theme={theme} />
     </View>
   );
 }

@@ -4,27 +4,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearBindingCache, createBindingStore } from "../plugin/server/agent-bindings";
 import { clearJsonFileCache } from "../plugin/server/data-files";
-import { createHandoffStore } from "../plugin/server/handoff-store";
 import { replaceMain } from "../plugin/server/mission-replace";
 import { clearRequestIndexCache, createMissionRoster } from "../plugin/server/mission-roster";
 import { createMissionStore } from "../plugin/server/mission-store";
 import { createMainSuccession, ensureMissionsHome, type MissionsPaseo } from "../plugin/server/missions-home";
 import { createNoticeQueue, noticeQueue, type NoticePaseo } from "../plugin/server/notice-queue";
-import { createOrchestratorDecisionDelivery } from "../plugin/server/orchestrator-decisions";
+import { enqueueNotice } from "../plugin/server/main-channel";
 import { createOutbox, storeAndDeliver } from "../plugin/server/outbox";
 import type { PaseoCliDeps } from "../plugin/server/paseo-cli";
-import { proposeAnswers, proposedAnswersOf } from "../plugin/server/proposed-answers";
+import { proposeAnswers, takeProposedAnswers } from "../plugin/server/proposed-answers";
 import { createRequestRegistry } from "../plugin/server/request-registry";
-import { answerDecision, type Decision } from "../plugin/shared/decisions";
 import { fakePaseo, type FakeAgent } from "./helpers/fake-paseo";
-import { makeDecision } from "./helpers/decisions";
 
 /**
  * The replacement drill of missions design §3.4 and §12 (WP-109, REQ-188,
- * M-27): a Main is replaced while an unbound Worker, a bound one, a pending
- * handoff, a pending prepared command, a notice already queued and a pending
- * outbox report wait for it — and once more through a cleared conversation.
- * Everything reaches the new Main; nothing addressed to the old one is
+ * M-27): a Main is replaced while an unbound Worker, a bound one, a notice
+ * already queued and a pending outbox report wait for it — and once more
+ * through a cleared conversation. Everything reaches the new Main; nothing addressed to the old one is
  * dropped. Fake Paseo, fake CLI, a private notice queue; no daemon.
  */
 
@@ -97,35 +93,15 @@ function seed() {
 
 const report = (requestId: string) => ["BM-REPORT", `requestId: ${requestId}`, "phase: implementing", "tier: Medium"].join("\n");
 
-/** An `o:` decision whose option `a` is a prepared command to `OLD` about R1, answered by the owner. */
-function answeredCommand(): Decision {
-  const decision = makeDecision({
-    id: "o:drill-1",
-    workspaceId: REPO,
-    requestId: R1,
-    askedBy: { role: "orchestrator", agentId: "orch-1" },
-    question: "Go on with the export?",
-    subject: null,
-    options: [
-      { key: "a", label: "Go on", recommended: true, effects: ["none"], action: { kind: "command", to: "manager", agentId: OLD, intent: "continue", body: "Go on with the export.", effects: ["none"] } },
-      { key: "b", label: "Hold", recommended: false, effects: ["none"] },
-    ],
-  });
-  const answered = answerDecision(decision, { via: "inbox", optionKey: "a", at: NOW.toISOString() });
-  if (!answered.ok) throw new Error("the drill's decision could not be answered");
-  return answered.decision;
-}
-
 describe("the replacement drill (§3.4, §12)", () => {
-  it("an unbound Worker, a pending handoff, a prepared command, a queued notice and a pending report all reach the new Main", async () => {
+  // ADR-053 decision 6: no handoff waits on a Main any more, so none follows it to its successor.
+  it("an unbound Worker, a queued notice and a pending report all reach the new Main", async () => {
     const { bindings, registry } = seed();
     const fake = fakePaseo<DrillPaseo>({ agents: [manager(OLD, "running"), manager(NEW, "idle"), worker("w-bound", R1), worker("w-unbound", R2)] });
     const queue = createNoticeQueue({ log: () => {} });
     const log = vi.fn();
 
     // What waits for the old Main, which is busy.
-    const handoff = createHandoffStore(home, { newId: () => "h1" }).add({ workspaceId: REPO, requestId: R1, workerId: "w-bound", managerId: OLD, interventionId: null, reason: "Heavy." });
-    expect(handoff.missionId).toBe(MISSION);
     expect(await queue.enqueue(OLD, "BM-SETTINGS", "BM-SETTINGS a notice for the Main", fake.paseo)).toBe("queued");
     const pending = await storeAndDeliver(REPO, { kind: "report", requestId: R1, from: "w-bound", to: OLD, text: report(R1) }, { home, queue, paseo: fake.paseo, log });
     expect(pending.outcome).toBe("queued");
@@ -143,7 +119,7 @@ describe("the replacement drill (§3.4, §12)", () => {
       setTitle: async (...args) => (titles.push(args), { ok: true }),
     });
 
-    expect(result).toMatchObject({ ok: true, replaced: OLD, requests: 2, moved: 2, redelivered: 1 });
+    expect(result).toMatchObject({ ok: true, replaced: OLD, requests: 2, moved: 2, redelivered: 1, notes: 0 });
     // 1. The mission names the successor.
     expect(createMissionStore(home).get(MISSION)).toMatchObject({ mainId: NEW });
     expect(createMissionStore(home).get(MISSION)!.mainHistory.map((entry) => [entry.agentId, entry.reason])).toEqual([
@@ -165,7 +141,7 @@ describe("the replacement drill (§3.4, §12)", () => {
     expect(titles).toEqual([[OLD, "🟣 M · WEB Website · replaced"]]);
     expect(fake.archives).toEqual([]);
     // The old Main's proposals are dropped; its queue moved.
-    expect(proposedAnswersOf(OLD, "2026-10-09T09:59:00.000Z")).toEqual([]);
+    expect(takeProposedAnswers(OLD, "2026-10-09T09:59:00.000Z")).toEqual([]);
     expect(queue.pending(OLD)).toEqual([]);
     // The new Main was idle: it got the queued notice at once; the report waits for its next idle moment.
     expect(fake.sends.filter((send) => send.id === NEW).map((send) => send.text)).toEqual(["BM-SETTINGS a notice for the Main"]);
@@ -177,18 +153,42 @@ describe("the replacement drill (§3.4, §12)", () => {
     expect(fake.sends.filter((send) => send.id === NEW).at(-1)?.text).toContain(`BM-DELIVERY report ${pending.record.id}`);
     expect(createOutbox(home).list(REPO)[0]).toMatchObject({ to: NEW, state: "delivered" });
 
-    // The pending handoff's Manager is the new Main.
-    expect(createHandoffStore(home).get("h1")).toMatchObject({ managerId: NEW, missionId: MISSION });
     // The unbound Worker's report, still addressed by its label's old parent, goes to the new Main.
     const late = await storeAndDeliver(REPO, { kind: "report", requestId: R2, from: "w-unbound", to: OLD, text: report(R2) }, { home, queue, paseo: fake.paseo, log });
     expect(late.record.to).toBe(OLD);
     expect(createOutbox(home).list(REPO).find((record) => record.id === late.record.id)).toMatchObject({ to: NEW });
-    // The prepared command the owner chooses now goes to the new Main.
-    fake.byId(NEW)!.status = "running";
-    await createOrchestratorDecisionDelivery({ home: () => home, now: () => NOW, queue, log })([answeredCommand()], { paseo: fake.paseo });
-    expect(queue.pending(NEW).map((entry) => entry.kind)).toContain("BM-UPDATES:command:o:drill-1");
     expect(queue.pending(OLD)).toEqual([]);
     expect(createOutbox(home).list(REPO).filter((record) => record.state === "dropped")).toEqual([]);
+  });
+
+  it("ADR-053 decision 7: the notes the old Main has not read move to the successor, whose next wake carries them; a read one stays", async () => {
+    const { bindings } = seed();
+    const fake = fakePaseo<DrillPaseo>({ agents: [manager(OLD, "running"), manager(NEW, "idle"), worker("w-bound", R1)] });
+    const queue = createNoticeQueue({ log: () => {} });
+    // The outbox keeps settled records 7 days by its own clock, which replaceMain does not pin: today's time.
+    const today = new Date();
+    const outbox = createOutbox(home, { now: () => today });
+    const received = (requestId: string) => ["BM-REPORT", `requestId: ${requestId}`, "phase: received", "tier: Medium", "goal: Export the invoices."].join("\n");
+    const unread = outbox.add(REPO, { kind: "report", requestId: R1, from: "w-bound", to: OLD, text: received(R1), noTurn: true });
+    const read = outbox.add(REPO, { kind: "report", requestId: R2, from: "w-unbound", to: OLD, text: received(R2), noTurn: true });
+    outbox.markShown(REPO, read.id, today.toISOString());
+    // A note to another agent is no Main's.
+    const other = outbox.add(REPO, { kind: "message", requestId: R1, from: OLD, to: "w-bound", text: "Seen.", noTurn: true });
+
+    const result = await replaceMain(MISSION, NEW, "owner", { home, paseo: fake.paseo, queue, bindings, log: () => {}, setLabel: async () => ({ ok: true }), setTitle: async () => ({ ok: true }) });
+    expect(result).toMatchObject({ ok: true, replaced: OLD, notes: 1 });
+    const now = (id: string) => createOutbox(home).list(REPO).find((record) => record.id === id);
+    expect(now(unread.id)).toMatchObject({ to: NEW, state: "delivered", reason: "no-turn" });
+    expect(now(unread.id)?.shownAt).toBeUndefined();
+    expect(now(read.id)).toMatchObject({ to: OLD });
+    expect(now(other.id)).toMatchObject({ to: "w-bound" });
+
+    // The successor's next wake opens with the moved note.
+    expect(await enqueueNotice({ home, targetId: NEW, kind: "BM-STALL", text: "BM-STALL\nrequest stalled", paseo: fake.paseo, queue, now: () => today })).toBe("sent");
+    const sent = fake.sends.filter((send) => send.id === NEW).at(-1)!.text;
+    expect(sent).toContain(`noted: report ${unread.id} from w-bound: goal: Export the invoices.`);
+    expect(sent).not.toContain(read.id);
+    expect(now(unread.id)?.shownAt).toBe(today.toISOString());
   });
 
   it("a cleared conversation: a report the archived Main could not take waits, and its successor gets it", async () => {

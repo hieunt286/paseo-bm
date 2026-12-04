@@ -9,16 +9,14 @@ import {
   LOOKUP_TIMEOUT_MS,
   ROLE_GETS_MODE,
   TIMED_OUT,
-  boundaryPostureOf,
   capabilityOf,
   chooseModeId,
-  creatorModeOffBoundary,
+  creatorModeKept,
   featuresFor,
   modesFor,
   profileOf,
   runPostureOf,
   withTimeout,
-  type BoundaryPosture,
   type ProviderCapability,
   type ProviderFeature,
   type ProviderMode,
@@ -27,7 +25,6 @@ import {
 import {
   BASE_INSTRUCTIONS,
   HAND_PATH_HEADING,
-  OWNER_PRECEDENTS_HEADING,
   RUNTIME_FACTS_HEADING,
   UNKNOWN_CREATION_PROJECT,
   creationProjectOf,
@@ -37,9 +34,7 @@ import {
   type Role,
 } from "./role-instructions";
 import { listedWorkspaces, type DashboardPaseo } from "./paseo-directory";
-import { rememberCreatedBoundary } from "./created-boundary";
 import { applyRoleTitle } from "./role-title";
-import { suppressCodexNativeDelegation } from "./provider-native-delegation";
 import { mainFactsOf, missionsPlaceOf } from "./missions-home";
 import { dataHome } from "./rpc-kit";
 
@@ -54,19 +49,14 @@ import { dataHome } from "./rpc-kit";
  *
  * The same hook sets the start mode of Workers and Reviewers (delta 20260917c
  * §4.6): what the role files used to teach in a paragraph each is one lookup
- * here, and it cannot be got wrong by an agent. The Orchestrator
- * gets its instructions, its profile and a mode under the Reviewer's
- * rule the same way, and no Paseo tools (orchestrator design §3.1). A new
- * Manager or Worker also gets the owner's precedents of its workspace, found
- * from its `cwd`, and the global ones (autonomy design §B.6).
+ * here, and it cannot be got wrong by an agent. A `bm-orchestrator` agent
+ * has no role (ADR-053 decision 1): the hook leaves it alone.
  *
- * In a project whose action boundary the owner turned on (autonomy design
- * §D.2, change-010; off by default), a Worker or Reviewer on Claude or Codex
- * starts in the least permissive workable mode instead (`BOUNDARY_MODES`),
- * whatever mode its creator passed; only a mode hand-set on its profile wins.
- * Elsewhere today's rule applies, and a creator's boundary mode is moved back
- * to today's pick. Its Runtime facts say which, as `Action boundary: on` or
- * `off — <why>`.
+ * There is no action boundary (ADR-053 decision 4): every Worker and
+ * Reviewer starts under today's rule, and its Runtime facts carry no
+ * `Action boundary` line. A creator's mode that would make it ask on every
+ * permission (Claude's `default`, Codex's `auto`) counts as no mode, so
+ * today's pick replaces it (`creatorModeKept`).
  *
  * A Manager the owner opens from Paseo's composer carries no bound URL: the
  * hook binds it itself (`hookBindingFor`, design §7.17.7), so it gets the
@@ -117,14 +107,14 @@ export function applyRoleInstructions(request: AgentCreateRequest, facts: Runtim
     const role = roleOfProvider(config.provider);
     if (role === null) return undefined;
     const base = BASE_INSTRUCTIONS[role];
-    // The base, then the Runtime facts and precedents: manager.ensure and this hook write the same text.
+    // The base, then the Runtime facts: manager.ensure and this hook write the same text.
     const instructions = fullInstructions(role, facts);
 
     const existing = typeof config.systemPrompt === "string" ? config.systemPrompt : "";
     // Built by the plugin's own creator (`manager.ensure`) from the same parts,
     // read a moment earlier: keep it rather than add a second copy of them.
     const built = base.trimEnd();
-    const prebuilt = [RUNTIME_FACTS_HEADING, OWNER_PRECEDENTS_HEADING].some((next) => existing.includes(`${built}\n\n${next}`));
+    const prebuilt = existing.includes(`${built}\n\n${RUNTIME_FACTS_HEADING}`);
     // Unless the agent is bound (design §16.12): that creator could not know it, so the hand path it wrote goes.
     const rebuilt = prebuilt && facts.bound === true ? withoutHandPath(existing, built, instructions) : null;
     if (rebuilt !== null) return { ...request, config: { ...config, systemPrompt: rebuilt } };
@@ -201,15 +191,13 @@ function requestModelOf(config: { provider?: unknown; model?: unknown }): string
 /**
  * The roles whose own profile the hook applies: the model, the thinking level
  * and the features. The Manager is left alone: `manager.ensure` already passes
- * its profile. The Orchestrator is created by the plugin
- * with its profile's model, but the user may have changed the profile since
- * (orchestrator design §3.1).
+ * its profile.
  */
-const PROFILE_ROLES: ReadonlySet<Role | null> = new Set<Role>(["worker", "reviewer", "orchestrator"]);
+const PROFILE_ROLES: ReadonlySet<Role | null> = new Set<Role>(["worker", "reviewer"]);
 
 /**
- * Returns the request with the model of a Worker's, Reviewer's or
- * Orchestrator's own profile when the creator named another one, or `undefined` when nothing changes.
+ * Returns the request with the model of a Worker's or Reviewer's own profile
+ * when the creator named another one, or `undefined` when nothing changes.
  * Never throws. The correction is one `[paseo-bm]` log line and nothing else:
  * its log file (`model-corrections.json`) went with its only reader, the
  * `agent.model-corrected` rule (orchestrator design §4.3).
@@ -247,8 +235,7 @@ export function applyRoleModel(request: AgentCreateRequest, profile: RoleProfile
 
 /**
  * Returns the request with the thinking level and feature values of the
- * Worker's, Reviewer's or Orchestrator's own profile (delta 20260921 §4.1.1,
- * REQ-062 a; orchestrator design §3.1), or
+ * Worker's or Reviewer's own profile (delta 20260921 §4.1.1, REQ-062 a), or
  * `undefined` when nothing changes. Never throws.
  *
  * - `thinkingOptionId`: the profile's, only when the creator passed none and
@@ -290,8 +277,8 @@ export function applyRoleProfile(request: AgentCreateRequest, profile: RoleProfi
 }
 
 /**
- * Returns the request with the start mode and auto-approve of a Worker,
- * Reviewer or Orchestrator on an `untiered` or `none` provider (delta 20260921 §4.2.2), or
+ * Returns the request with the start mode and auto-approve of a Worker or
+ * Reviewer on an `untiered` or `none` provider (delta 20260921 §4.2.2), or
  * `undefined` when nothing changes. `tiered` and `unknown` providers keep
  * `applyRoleMode`. Never throws.
  */
@@ -328,52 +315,17 @@ export function applyRunPosture(
 }
 
 /**
- * Returns the request in its boundary mode (autonomy design §D.2): the
- * posture's `modeId`, and its provider options over the creator's. Any other
- * mode the creator passed is moved; `undefined` when nothing changes. Never throws.
+ * The request without its creator's mode when that mode would make a Worker
+ * or Reviewer ask on every permission (`creatorModeKept`), so today's rule
+ * picks again; `undefined` otherwise. Only on a provider whose tiered list
+ * was read, where today's rule always picks a mode. Never throws.
  */
-export function applyBoundaryMode(request: AgentCreateRequest, posture: BoundaryPosture): AgentCreateRequest | undefined {
-  try {
-    if (!posture.on) return undefined;
-    const config = (request as Partial<AgentCreateRequest> | null | undefined)?.config;
-    if (config === null || typeof config !== "object") return undefined;
-    const next: Record<string, unknown> = { ...config };
-    let changed = false;
-    const current = typeof config.modeId === "string" && config.modeId.trim() !== "" ? config.modeId : undefined;
-    if (current !== posture.modeId) {
-      if (current !== undefined) {
-        console.warn(`[paseo-bm] ${providerId(config.provider)} was created in mode "${current}"; the action boundary starts it in "${posture.modeId}".`);
-      }
-      next.modeId = posture.modeId;
-      changed = true;
-    }
-    if (posture.providerOptions !== undefined) {
-      const own = (config as { providerOptions?: unknown }).providerOptions;
-      const creator = own !== null && typeof own === "object" && !Array.isArray(own) ? (own as Record<string, unknown>) : {};
-      const merged = { ...creator, ...posture.providerOptions };
-      if (JSON.stringify(merged) !== JSON.stringify(own ?? null)) {
-        next.providerOptions = merged;
-        changed = true;
-      }
-    }
-    return changed ? { ...request, config: next as unknown as AgentCreateRequest["config"] } : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * The request without its creator's mode when that is the role's boundary
- * mode and the boundary is not applied (change-010 C5), so today's rule picks
- * again; `undefined` otherwise. Only on a provider whose tiered list was read,
- * where today's rule always picks a mode. Never throws.
- */
-function withoutCreatorBoundaryMode(request: AgentCreateRequest, base: string | null, modes: readonly ProviderMode[] | null): AgentCreateRequest | undefined {
+function withoutCreatorPromptingMode(request: AgentCreateRequest, base: string | null, modes: readonly ProviderMode[] | null): AgentCreateRequest | undefined {
   try {
     if (modes === null || capabilityOf(modes) !== "tiered") return undefined;
     const config = request.config;
     const current = typeof config.modeId === "string" && config.modeId.trim() !== "" ? config.modeId : undefined;
-    if (current === undefined || creatorModeOffBoundary(roleOfProvider(config.provider), base, current) !== undefined) return undefined;
+    if (current === undefined || creatorModeKept(roleOfProvider(config.provider), base, current) !== undefined) return undefined;
     const next: Record<string, unknown> = { ...config };
     delete next.modeId;
     return { ...request, config: next as unknown as AgentCreateRequest["config"] };
@@ -382,25 +334,12 @@ function withoutCreatorBoundaryMode(request: AgentCreateRequest, base: string | 
   }
 }
 
-/** The action boundary as the hook read it for this creation (§D.2): what it applies, and the alias's base provider. */
-export interface BoundaryInput {
-  posture: BoundaryPosture | null;
-  base: string | null;
-}
-
 /**
- * Inactive prototype seam for composing the Codex native-delegation adapter
- * after this hook has resolved an alias's base provider. Production creation
- * does not call it until a separate rollout decision is made.
+ * Instructions, profile settings and start posture together; `undefined` when
+ * none changes. With the alias's `base` provider, a creator's mode that would
+ * make a Worker or Reviewer ask on every permission counts as no mode, so
+ * today's pick replaces it (`withoutCreatorPromptingMode`).
  */
-export function applyNativeDelegationPrototype(
-  request: AgentCreateRequest,
-  baseProvider: string | null,
-): AgentCreateRequest | undefined {
-  return suppressCodexNativeDelegation(request, baseProvider);
-}
-
-/** Instructions, profile settings and start posture together; `undefined` when none changes. */
 export function applyRoleConfig(
   request: AgentCreateRequest,
   modes: readonly ProviderMode[] | null = null,
@@ -408,16 +347,13 @@ export function applyRoleConfig(
   profileModeId: string | null = null,
   profile: RoleProfile | null = null,
   features: readonly ProviderFeature[] | null = null,
-  boundary: BoundaryInput | null = null,
+  base: string | null = null,
 ): AgentCreateRequest | undefined {
   const withInstructions = applyRoleInstructions(request, facts);
   // The model first: the profile's thinking level only applies on the profile's model.
   const withModel = applyRoleModel(withInstructions ?? request, profile) ?? withInstructions;
   const withProfile = applyRoleProfile(withModel ?? request, profile) ?? withModel;
-  // Under the boundary (§D.2): its mode, whatever the creator passed.
-  if (boundary?.posture?.on === true) return applyBoundaryMode(withProfile ?? request, boundary.posture) ?? withProfile;
-  // Otherwise today's rule; a creator's boundary mode counts as no mode, so today's pick replaces it.
-  const start = (boundary === null ? undefined : withoutCreatorBoundaryMode(withProfile ?? request, boundary.base, modes)) ?? withProfile ?? request;
+  const start = withoutCreatorPromptingMode(withProfile ?? request, base, modes) ?? withProfile ?? request;
   const capability = capabilityOf(modes);
   const posture =
     capability === "untiered" || capability === "none"
@@ -480,20 +416,18 @@ async function prepare(
   features: ProviderFeature[] | null;
   /** The provider the alias extends (`claude`, `codex`, …), or null when unreadable. */
   base: string | null;
-  /** The action boundary for a Worker or Reviewer (§D.2); null for another role. */
-  boundary: BoundaryPosture | null;
   /** The workspace whose folder is `cwd`, or null when none can be told. */
   workspaceId: string | null;
 }> {
   const cwd = typeof request?.config?.cwd === "string" ? request.config.cwd : undefined;
   const id = providerId(request?.config?.provider);
   const role = roleOfProvider(id) ?? undefined;
-  // The project of `cwd` and its action boundary switch (§D.2, change-010 C5), read beside the other lookups.
+  // The project of `cwd` (its integration line), read beside the other lookups.
   const projectLookup =
     role === "manager" || role === "worker" || role === "reviewer"
       ? creationProjectOf(cwd, { workspaceOf: (folder) => workspaceOfFolder(paseo, folder) })
       : Promise.resolve(UNKNOWN_CREATION_PROJECT);
-  // The Worker's, Reviewer's or Orchestrator's own profile: its mode (bm-msy), and its
+  // The Worker's or Reviewer's own profile: its mode (bm-msy), and its
   // thinking and features (delta 20260921 §4.1.1). One read, whether or not
   // the mode needs a lookup: a Worker created WITH a mode still gets the
   // thinking set on its profile.
@@ -512,17 +446,14 @@ async function prepare(
   const features = capabilityOf(modes) === "untiered" ? await featuresFor(paseo, selection, cwd) : null;
   // Read once for the facts and the mode.
   const project = await projectLookup;
-  // The owner's precedents go to a new Manager or Worker: of the workspace whose folder is `cwd`, and the global ones (design §B.6).
   const facts =
     role === undefined
       ? {}
       : await runtimeFactsOf(role, paseo, cwd, undefined, undefined, {
           ...(project.workspaceId === null ? {} : { workspaceId: project.workspaceId }),
-          boundary: project.boundary,
           ...(bound ? { bound: true } : {}),
         });
   const base = id === null ? null : ((await aliasBases(paseo))[id] ?? null);
-  const boundary = boundaryPostureOf({ role, base, project: project.boundary, modes, profileModeId });
   // Missions design §3.5: a Manager created in a Missions place is a Main; in a mission's own workspace (ADR-034), that mission's.
   const home = role === "manager" ? dataHome() : null;
   const place = home === null ? null : (missionsPlaceOf(project.workspaceId, home) ?? missionsPlaceOf(cwd, home));
@@ -530,30 +461,13 @@ async function prepare(
   const withMain = main === null ? facts : { ...facts, main };
   return {
     modes,
-    facts: boundary === null ? withMain : { ...withMain, actionBoundary: boundary },
+    facts: withMain,
     profileModeId,
     profile,
     features,
     base,
-    boundary,
     workspaceId: project.workspaceId,
   };
-}
-
-/**
- * Keeps the boundary this hook applies to a Worker or Reviewer for its
- * `agent.created`, whose snapshot has no prompt to read yet (`created-boundary.ts`,
- * live check 2026-10-01 F1). No posture — the lookups timed out — is off: the
- * agent starts without the facts line and outside the boundary. Never throws.
- */
-function rememberBoundaryOf(request: AgentCreateRequest, posture: BoundaryPosture | null): void {
-  try {
-    const role = roleOfProvider(request.config.provider);
-    if (role !== "worker" && role !== "reviewer") return;
-    rememberCreatedBoundary(request.config.provider, request.config.cwd, posture?.on === true ? "on" : "off");
-  } catch {
-    // The label is best effort; the permission handler still reads the prompt.
-  }
 }
 
 /** The request with its role marker in the title (`role-title.ts`), or `undefined` when nothing changed at all. */
@@ -620,8 +534,7 @@ export function applyAgentTools(request: AgentCreateRequest, tools: RoleHookTool
     if (role === null) return undefined;
     const roleUrl = tools === null ? null : tools.urlFor(role);
     if (tools === null || roleUrl === null || base === null || !TOOL_PROVIDERS.includes(base)) return withoutToolServer(request);
-    // Every role has its own path. The Orchestrator's carries the endpoint's secret and serves its
-    // read tools and its decision and command tools — and it never gets Paseo's tools (orchestrator design §3.1, §5.1).
+    // Every role has its own path.
     let url = roleUrl;
     let bound = false;
     if (isBoundRole(role) && tools.bindings !== null && tools.bindings !== undefined) {
@@ -754,8 +667,8 @@ function discardHookBinding(tools: RoleHookTools | null, tokenSha256: string): v
 }
 
 /**
- * The part of the endpoint the hook uses; `usePaseo` hands the Orchestrator's
- * tools the hook's Paseo handle, `bindings` tells a bound creation (§16.5).
+ * The part of the endpoint the hook uses; `usePaseo` hands the endpoint the
+ * hook's Paseo handle, `bindings` tells a bound creation (§16.5).
  */
 export type RoleHookTools = Pick<AgentToolsEndpoint, "urlFor"> & Partial<Pick<AgentToolsEndpoint, "usePaseo" | "bindings">>;
 
@@ -763,9 +676,7 @@ export type RoleHookTools = Pick<AgentToolsEndpoint, "urlFor"> & Partial<Pick<Ag
  * Registers the `before("agent.create")` hook and returns its remover. On a
  * host without `before` it logs one line and returns a no-op.
  *
- * Each paseo-bm creation also hands the endpoint the context's Paseo handle:
- * the Orchestrator's tools have no context of their own, and an Orchestrator
- * only gets their URL from this hook (orchestrator design §5.1).
+ * Each paseo-bm creation also hands the endpoint the context's Paseo handle.
  */
 export function registerRoleHook(host: RoleHookHost, tools: RoleHookTools | null = null): () => void {
   if (typeof host.before !== "function") {
@@ -810,13 +721,11 @@ export function registerRoleHook(host: RoleHookHost, tools: RoleHookTools | null
         );
         // The base provider is unknown here, so no tools: an agent Paseo refuses would cost more than a hand-written block.
         // A token URL the plugin put there goes too: never attached, its binding is dropped and the agent is unbound.
-        rememberBoundaryOf(request, null);
         const plain = withoutToolServer(request) ?? request;
         return marked(applyRoleInstructions(plain) ?? (plain === request ? undefined : plain), request);
       }
       const configure = (from: AgentCreateRequest, facts: RuntimeFacts) =>
-        applyRoleConfig(from, prepared.modes, facts, prepared.profileModeId, prepared.profile, prepared.features, { posture: prepared.boundary, base: prepared.base });
-      rememberBoundaryOf(request, prepared.boundary);
+        applyRoleConfig(from, prepared.modes, facts, prepared.profileModeId, prepared.profile, prepared.features, prepared.base);
       // Design §7.17.7: a Manager the owner opened is bound by this hook, decided before the instructions are composed.
       const hooked = bound || !claims ? null : hookBindingFor(request, tools, prepared.base, prepared.workspaceId);
       const from = hooked?.request ?? request;

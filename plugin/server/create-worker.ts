@@ -6,17 +6,16 @@
  *   `bm-worker` profile, the mode by the Worker rules (`modeFactsOf`, the same
  *   value a Manager's Runtime facts name, §7.2), `cwd` given, `parent` = the
  *   Manager, a concise title derived from the owner's request, labels `bm.role`, `bm.requestId`,
- *   `bm.version` (and the caller's extra ones, `bm.handoffFrom` for a handoff
- *   successor), and a token with a binding when the profile's base provider
- *   can carry one (`binderOf` issues none on any
- *   other provider: that Worker is unbound and keeps the hand path). The
- *   `agent.create` hook still runs, so the Worker gets its instructions, its
- *   profile's thinking and features, and the action boundary.
+ *   `bm.version` (and the caller's extra ones), and a token with a binding
+ *   when the profile's base provider can carry one (`binderOf` issues none on
+ *   any other provider: that Worker is unbound and keeps the hand path). The
+ *   `agent.create` hook still runs, so the Worker gets its instructions and
+ *   its profile's thinking and features.
  * - `bm_create_worker` (`createWorkerCreationTools`) is the bound Manager's
  *   tool around it: a fresh `requestId` from the request registry (§16.4) with
  *   the caller as its `managerId`, then the Worker with its `BM-BRIEF` first
- *   prompt (`workerBriefOf`). The handoff successor (`handoff.ts`) uses the
- *   same creation with the stored brief. With `peerLink` (design §7.17.3) the
+ *   prompt (`workerBriefOf`). A size continuation (`continuation.ts`) uses
+ *   the same creation. With `peerLink` (design §7.17.3) the
  *   new request takes an `open` link of the caller's workspace, and the brief
  *   carries the other project's ask in its own `peer:` / `peerAsk:` block —
  *   never as the owner's request — with the two `PEER_RULES`; only a Worker
@@ -28,8 +27,9 @@
  * a `cwd` alone would place it in the Main's home — bound and registered in
  * that repo with the mission, added to the roster, with the mission, the plan
  * step, the contracts touching the repo and the repo's memory in its brief.
- * Without `staffing` delegated, the mission keeps one live Worker per repo and
- * at most its budget's Workers. From the cut-over (delivery line design §3.3),
+ * The Main staffs its mission inside the line's rules (ADR-053 decision 3):
+ * the sequential slot and the lanes, not a per-repo or budget count of live
+ * Workers. From the cut-over (delivery line design §3.3),
  * the Worker works in the mission's placement of the repo — its worktree,
  * made at the first Worker (`placement-create.ts`) — with the placement's
  * lines in its brief (§3.4). While a mission from before the cut-over waits
@@ -56,7 +56,6 @@ import { charterKeysOf, inCharter, laneOf, placementBlockOf, repoKeyOf } from ".
 import { ROOT_WAIT_BRIEF_LINE, ensureLane, ensurePlacement, placementBriefLines, placementModeOn, type PlacementDeps } from "./placement-create";
 import { peerBriefOf } from "./peer-tools";
 import { createMemoryStore, type MemoryEntry } from "./memory-store";
-import { createMissionAutonomyStore } from "./mission-autonomy-store";
 import { HOLD_ID_PATTERN, afterStateOf, heldRequestsOf, holdRequest, type HeldCaller } from "./held-requests";
 import { readTimelinePages, type LiveTimelinePaseo } from "./live-timeline";
 import { createMissionRoster, runningRequestsOf, type RosterEntry } from "./mission-roster";
@@ -65,7 +64,7 @@ import { missionOfMain } from "./mission-tools";
 import { isMissionsHome } from "./missions-home";
 import { createRequestRegistry, type RegisteredRequest } from "./request-registry";
 import { asRecord, nonEmpty, reasonOf } from "./role-choices";
-import { creationProjectOf, modeFactsOf } from "./role-instructions";
+import { modeFactsOf } from "./role-instructions";
 import { profileOf } from "./role-mode";
 import { actingTools, boundAs, fixThese, refused, withoutNulls } from "./tool-kit";
 import { boundToolFacesFor, schemaIssues } from "../shared/bm-tools";
@@ -78,7 +77,7 @@ import { lineSupervisedOf } from "./coordination-store";
 
 /** The profile and alias a plugin-created Worker is made from. */
 export const WORKER_PROFILE_ID = "bm-worker";
-/** Fallback title when an older stored handoff has no request text. */
+/** Fallback title when the request's text masks to nothing. */
 export const WORKER_TITLE = "Beads Worker";
 /** A request's masked meaning in the tab; `applyRoleTitle` adds the Worker marker. */
 export const workerTitleOf = (request: string, env: NodeJS.ProcessEnv = process.env): string => shorten(redactText(request, env), 72) || WORKER_TITLE;
@@ -342,7 +341,7 @@ export interface PluginWorkerSpec {
   title: string;
   /** The `bm-worker` profile's model (`workerProfileOf`). */
   model: string | null;
-  /** Labels beside `bm.role`, `bm.requestId` and `bm.version` (`bm.handoffFrom`). */
+  /** Labels beside `bm.role`, `bm.requestId` and `bm.version`. */
   labels?: Record<string, string>;
   /**
    * The request's mission (missions design §4): the binding carries it, and
@@ -365,9 +364,8 @@ export interface PluginWorkerDeps {
  */
 export async function createPluginWorker(paseo: WorkerCreationPaseo, spec: PluginWorkerSpec, deps: PluginWorkerDeps = {}): Promise<{ workerId: string }> {
   const log = deps.log ?? ((message: string) => console.warn(message));
-  // The Worker rules, as a Manager's Runtime facts name them (§7.2): the action boundary of the project included.
-  const project = await creationProjectOf(spec.cwd, { workspaceId: spec.workspaceId }, log);
-  const facts = await modeFactsOf("manager", paseo, spec.cwd, log, project.boundary);
+  // The Worker rules, as a Manager's Runtime facts name them (§7.2).
+  const facts = await modeFactsOf("manager", paseo, spec.cwd, log);
   const modeId = facts.workerModeNone === true ? undefined : (facts.workerModeId ?? undefined);
   const base = (await aliasBases(paseo))[WORKER_PROFILE_ID] ?? null;
   const created = await createBound(
@@ -415,12 +413,13 @@ export async function folderOfAgent(paseo: unknown, agentId: string, workspaceId
  * The link `linkId` when it is `open` and asks `workspaceId` (§7.17.3), else
  * why it cannot be taken. Missions design §5: an `ask-main` link is taken only
  * for the mission it asks (`missionId`, the caller's), in the repo it names; a
- * `worker` or `mission` link never. Never throws.
+ * `worker` link never, nor one of a retired route (`project`, `mission`:
+ * ADR-053 decision 5, links run only inside a mission). Never throws.
  */
 export function openLinkOf(home: string, linkId: string, workspaceId: string, missionId: string | null = null): PeerLink | string {
   const link = createPeerLinkStore(home).get(linkId);
   const route = link === null ? null : routeOf(link);
-  const ours = route === "project" || (route === "ask-main" && missionId !== null && link!.missionId === missionId);
+  const ours = route === "ask-main" && missionId !== null && link!.missionId === missionId;
   return link !== null && ours && link.state === "open" && repoKeyOf(home, link.to.workspaceId) === repoKeyOf(home, workspaceId)
     ? link
     : `link ${linkId} is not an open ask of this project (bm_peers lists them).`;
@@ -474,38 +473,6 @@ export function missionRepoOf(
   const blocked = placementBlockOf(home, workspaceId);
   if (blocked !== null) return [blocked];
   return { workspaceId, directory: entry.directory };
-}
-
-/**
- * The staffing rule (missions design §4): without `staffing` delegated, a
- * mission has at most one live Worker per repo and at most its budget's
- * `workers` live Workers in all. A live Worker: an unarchived Worker of an
- * `active` roster request its registry does not show finished. One line per
- * broken rule; none when it holds or is delegated.
- */
-export async function staffingReasons(
-  home: string,
-  paseo: DashboardPaseo,
-  mission: Mission,
-  workspaceId: string,
-  listed: readonly ListedWorkspace[] | null,
-  options: { lane?: "new"; parallel?: boolean; released?: boolean } = {},
-): Promise<string[]> {
-  if (createMissionAutonomyStore(home).isDelegated(mission.missionId, "staffing")) return [];
-  const running = await runningRequestsOf(home, paseo, mission.missionId);
-  const reasons: string[] = [];
-  // Delivery line design §3.7: one live Worker per placement, counted per repo as before; §19.1: a new lane adds one.
-  const repo = repoKeyOf(home, workspaceId);
-  const here = running.find((entry) => repoKeyOf(home, entry.workspaceId) === repo && entry.parallel !== true);
-  const ask = "staffing is not delegated in this mission, so ask the owner first";
-  // ADR-045 decisions 1 and 2: the owner's explicit word, or their release of a stopped entry, is the yes; the budget below still holds.
-  if (options.parallel === true || options.released === true) {
-    // No line.
-  } else if (options.lane === "new") reasons.push(`a new lane adds a live Worker to mission ${mission.code} in ${titleIn(listed, workspaceId)}: ${ask}`);
-  else if (here !== undefined) reasons.push(`mission ${mission.code} already has a live Worker in ${titleIn(listed, workspaceId)} (request ${here.requestId}): ${lineSupervisedOf(home) ? `words about its work go to it with bm_tell_worker; ${slotChoicesOf(here.requestId)}; or` : 'give it the work with bm_tell_worker, run independent work in a new lane (lane: "new"), or'} ${ask}`);
-  const cap = mission.charter.budget?.workers ?? null;
-  if (cap !== null && running.length >= cap) reasons.push(`mission ${mission.code} has ${running.length} live Workers and its budget allows ${cap}: ${ask}`);
-  return reasons;
 }
 
 /**
@@ -716,7 +683,6 @@ export function createWorkerCreationTools(deps: WorkerCreationToolDeps): ServerT
     if (issues.length > 0) return fixThese(CREATE_WORKER_TOOL, issues);
     const { request, context, peerLink, project, planStep, lane, after, next, parallel } = input as unknown as CreateWorkerInput;
     const fromHeld = (toolCaller as Partial<HeldCaller>).fromHeld === true;
-    const released = (toolCaller as Partial<HeldCaller>).released === true;
     const home = deps.home();
     // A Main works in its mission's repos; a Manager of no mission in its own folder. A replaced Main works for none.
     const mission = missionOfMain(home, caller);
@@ -786,7 +752,7 @@ export function createWorkerCreationTools(deps: WorkerCreationToolDeps): ServerT
       cwd = await folderOfAgent(paseo, managerId, caller.workspaceId);
       if (cwd === null) return refused(`paseo-bm could not read your folder from Paseo; try again in a moment. Nothing was created.`);
     } else {
-      // The repo's folder as Paseo lists it, and the mission's rules for staffing it.
+      // The repo's folder as Paseo lists it.
       const seen = await listedWorkspaces(paseo as DashboardPaseo);
       // Delivery line design §3.3: from the cut-over, the Worker works in the mission's placement of the repo.
       const placed = placementModeOn(home);
@@ -795,8 +761,7 @@ export function createWorkerCreationTools(deps: WorkerCreationToolDeps): ServerT
       // ADR-047 decision 2: a peer answer runs in a lane of its own, as a parallel lane does.
       const newLane = lane === "new" || parallel !== undefined || (beside && placed);
       if (newLane && !placed) return refused("lanes need the mission's worktrees, which start after this repo's cut-over: leave lane and parallel out. Nothing was created.");
-      const reasons = Array.isArray(repo) ? repo : await staffingReasons(home, paseo as DashboardPaseo, mission, repo.workspaceId, listed, { ...(lane === undefined ? {} : { lane }), ...(parallel === undefined && !beside ? {} : { parallel: true }), ...(released ? { released: true } : {}) });
-      if (reasons.length > 0 || Array.isArray(repo)) return refused([...reasons, "Nothing was created."].join("\n"));
+      if (Array.isArray(repo)) return refused([...repo, "Nothing was created."].join("\n"));
       ({ workspaceId, directory: cwd } = repo);
       const repoKey = repoKeyOf(home, workspaceId);
       let placementLines: string[] = [];

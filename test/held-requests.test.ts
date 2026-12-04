@@ -8,6 +8,7 @@ import { MAX_HELD, applyLine, cancelHeld, dropLine, heldRequestsOf, holdRequest,
 import { clearRequestIndexCache, createMissionRoster } from "../plugin/server/mission-roster";
 import { createMissionStore } from "../plugin/server/mission-store";
 import { createOutbox } from "../plugin/server/outbox";
+import { createStallStore } from "../plugin/server/stall-store";
 import { clearRequestRegistryCache, createRequestRegistry } from "../plugin/server/request-registry";
 import { appendRecord, clearTraceStoreCache } from "../plugin/server/trace-store";
 import { alertKeyOf } from "../plugin/shared/alerts";
@@ -510,6 +511,27 @@ describe("stops (§5.8)", () => {
     await pass();
     expect(created).toHaveLength(1);
     expect(entryOf(home, missionId, holdId).state).toBe("started");
+  });
+
+  it("a stalled head the stall watcher told the Main of already stops the entry with no second notice; one it did not tell is told", async () => {
+    const { home, missionId, request, hold } = world();
+    const first = request();
+    const second = request();
+    const toldOf = hold([first], "After the first");
+    const notToldOf = hold([second], "After the second");
+    stall(home, first);
+    stall(home, second);
+    const stalls = createStallStore(home);
+    // Step 2 of the stall watcher went to the Main for the first; for the second it was passed over.
+    const step = (outcome: "sent" | "skipped") => ({ at: SINCE, outcome, to: "main-1", ...(outcome === "skipped" ? { why: "no Main" } : {}) });
+    stalls.put({ workspaceId: REPO, requestKey: first, stall: { since: SINCE, workerId: `w-${first}`, prompt: step("sent"), main: step("sent"), alertedAt: SINCE }, lastPrompt: null });
+    stalls.put({ workspaceId: REPO, requestKey: second, stall: { since: SINCE, workerId: `w-${second}`, prompt: step("sent"), main: step("skipped"), alertedAt: SINCE }, lastPrompt: null });
+    const { told, pass } = runner(home, paseoWith([{ id: `w-${first}` }, { id: `w-${second}` }]));
+    await pass(3);
+    expect(entryOf(home, missionId, toldOf)).toMatchObject({ state: "waiting-stopped", note: `${first} has stalled since ${SINCE}`, toldKey: `${first}:stall:${SINCE}` });
+    expect(entryOf(home, missionId, notToldOf)).toMatchObject({ state: "waiting-stopped", note: `${second} has stalled since ${SINCE}` });
+    expect(told).toHaveLength(1);
+    expect(told[0]).toContain(`waits for ${second}`);
   });
 
   it("an active head with no unarchived Worker stops the entry, one notice, and the notice sends nobody to tell a Worker it does not have", async () => {

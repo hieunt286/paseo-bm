@@ -8,7 +8,6 @@ import {
   requestTraceOf,
   ruleInputOf,
   traceOfAgent,
-  traceOfManagerTurn,
   workspaceTracesOf,
 } from "../plugin/server/request-trace";
 import type { DashboardPaseo } from "../plugin/server/paseo-directory";
@@ -305,11 +304,9 @@ describe("the shared request-trace rebuild", () => {
     expect(await requestTraceOf(deps, WS, MANAGER)).toBeNull();
   });
 
-  it("takes a Manager's request from its newest recorded turn", async () => {
+  it("finds a Worker's request among the rebuilt traces", async () => {
     await seedStore();
     const { traces } = await workspaceTracesOf({ location, paseo: daemon(), home }, WS);
-    expect(traceOfManagerTurn(traces, MANAGER)?.requestId).toBe(OTHER_REQ);
-    expect(traceOfManagerTurn(traces, "agent-other-manager")).toBeUndefined();
     expect(traceOfAgent(traces, WORKER)?.requestId).toBe(REQ);
   });
 });

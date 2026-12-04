@@ -18,7 +18,6 @@ import {
   readSetupState,
   setupStatePath,
   updateSetupState,
-  writeSetupState,
   type RolesCreatedMark,
   type SetupStateDeps,
 } from "../plugin/server/setup-state";
@@ -92,7 +91,7 @@ describe("readSetupState", () => {
   });
 });
 
-describe("writeSetupState / updateSetupState", () => {
+describe("updateSetupState", () => {
   it("round-trips every field", () => {
     const state = {
       agentTools,
@@ -102,7 +101,7 @@ describe("writeSetupState / updateSetupState", () => {
       orchestratorCreatedAt: "2026-09-28T09:00:00.000Z",
     };
 
-    writeSetupState(state, deps());
+    updateSetupState(state, deps());
 
     expect(readSetupState(deps())).toEqual(state);
   });

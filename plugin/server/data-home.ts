@@ -37,6 +37,21 @@ export const TRACES_DIR_NAME = "traces";
  */
 export const UI_DIR_NAME = "ui";
 
+/**
+ * The Orchestrator's folder inside the data folder, which removing paseo-bm's
+ * data deletes whole. A Main's compactions are kept there too
+ * (`compaction-store.ts`).
+ */
+export const ORCHESTRATOR_DIR_NAME = "orchestrator";
+
+/** The folder of the Orchestrator's own workspace, under `<data folder>/orchestrator/`. */
+export const ORCHESTRATOR_HOME_DIR_NAME = "home";
+
+/** `<data folder>/orchestrator/home`: the Orchestrator's home folder, which every project view leaves out (`plugin-homes.ts`). */
+export function orchestratorHomeOf(home: string): string {
+  return join(home, ORCHESTRATOR_DIR_NAME, ORCHESTRATOR_HOME_DIR_NAME);
+}
+
 /** Environment variable that overrides the data folder (design §5.1 step 1). */
 export const DATA_HOME_ENV_VAR = "PASEO_BM_HOME";
 

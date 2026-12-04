@@ -27,11 +27,6 @@ function wholeId(id: string): RegExp {
   return new RegExp(`(?<![A-Za-z0-9_.-])${escaped}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`);
 }
 
-/** True when `text` names `id` as a whole id. */
-export function namesBead(text: string, id: string): boolean {
-  return wholeId(id).test(text);
-}
-
 export function beadWorkOf(
   beadIds: readonly string[],
   records: readonly TraceRecord[],

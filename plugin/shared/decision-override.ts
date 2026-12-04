@@ -14,13 +14,14 @@
  *   agent (`deliveryKindOf`). The delegated decision records the reversal
  *   `overridden` with the override's id, and that is what makes a second
  *   press return the same override (`overrideIdOf`).
- * - An override is the owner's own correction: no precedent, no policy and no
- *   Orchestrator ever answers or predicts it (`shared/autonomy.ts`,
- *   `shared/precedents.ts`, `server/policy-resolve.ts` leave `r:` alone).
+ * - An override is the owner's own correction: only the owner answers it
+ *   (`shared/authority.ts`).
+ * - A decision that went to the retired Orchestrator (`o:`, ADR-053 decision
+ *   1) is never overridden: nothing would deliver the corrected answer.
  *
  * Pure: no clock, no file, no agent. `shared/`: Zod and plain values only.
  */
-import { OVERRIDE_ID_PREFIX, answeredByText, decisionClassOf, decisionKindOf, isAnswerable, type Decision } from "./decisions";
+import { OVERRIDE_ID_PREFIX, answeredByText, decisionClassOf, decisionKindOf, deliveryKindOf, isAnswerable, type Decision } from "./decisions";
 
 /** True for a decision answered for the owner: by the policy (§B.5), an owner precedent (§B.6) or a mission's Main (missions design §8). */
 export function isDecidedForOwner(decision: Pick<Decision, "status" | "answer">): boolean {
@@ -44,9 +45,13 @@ export interface OverrideRefusal {
  * answered for the owner by the policy, a precedent or a mission's Main can.
  * One still open is the owner's to answer; one the owner (or, in Phase 1, the
  * Orchestrator) answered was never decided for them; a superseded, withdrawn
- * or expired one has no answer to take back.
+ * or expired one has no answer to take back; one that went to the retired
+ * Orchestrator has nobody left to take the corrected answer (ADR-053 decision 1).
  */
-export function overrideRefusalOf(decision: Pick<Decision, "id" | "status" | "answer">): OverrideRefusal | null {
+export function overrideRefusalOf(decision: Pick<Decision, "id" | "status" | "answer" | "supersedes">): OverrideRefusal | null {
+  if (deliveryKindOf(decision) === "orchestrator") {
+    return { refusal: "settled", message: `decision ${decision.id} went to the retired Orchestrator; nothing would deliver a corrected answer, so it cannot be overridden` };
+  }
   // Autonomy design §D.2: a held request the policy allowed already ran; there is nothing to take back.
   if (decisionKindOf(decision.id) === "held" && decision.status === "answered") {
     return { refusal: "not-delegated", message: `decision ${decision.id} allowed a permission request that already ran; it cannot be overridden` };

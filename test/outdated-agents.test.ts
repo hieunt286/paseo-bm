@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,10 +15,6 @@ import {
   type OutdatedPaseo,
 } from "../plugin/server/outdated-agents";
 import { fakePaseo } from "./helpers/fake-paseo";
-import { boundaryConfigOf, boundaryOffAgentOf, detectBoundaryOff, type BoundaryConfig } from "../plugin/server/boundary-off";
-import { createAutonomyStore } from "../plugin/server/autonomy-store";
-import { handleAutonomySetBoundary } from "../plugin/server/autonomy-rpc";
-import { EMPTY_AUTONOMY_POLICY, autonomyPolicyOf } from "../plugin/shared/autonomy";
 
 /**
  * Agents on older role instructions (autonomy PRD §11 rule 3, design §A.11):
@@ -32,7 +28,8 @@ const WS = "wks_1";
 const current = (role: "manager" | "worker" | "reviewer") => ({ "bm.role": role, "bm.instructions": currentInstructionsHash(role) });
 
 function agent(overrides: Partial<OutdatedAgentSnapshot> & { id: string }): OutdatedAgentSnapshot {
-  return { workspaceId: WS, provider: "bm-worker", labels: { "bm.role": "worker" }, status: "idle", createdAt: OLD, archivedAt: null, ...overrides };
+  // A Manager by default: only a Manager is flagged (ADR-053; simplification plan §2.5 "Old agents").
+  return { workspaceId: WS, provider: "bm-manager", labels: { "bm.role": "manager" }, status: "idle", createdAt: OLD, archivedAt: null, ...overrides };
 }
 
 /** The shared fake SDK holding these agents; with `listError`, every listing rejects with it. */
@@ -56,19 +53,21 @@ const store = () => createAlertStore(home, { now: () => new Date(NOW) });
 const homeDeps = () => ({ env: { PASEO_BM_HOME: home }, homedir: () => root });
 
 describe("outdatedAgentOf", () => {
-  it("flags a Manager, Worker or Reviewer without the label or with another hash", () => {
+  it("flags a Manager without the label or with another hash; never a Worker or a Reviewer, which end with their request (ADR-053)", () => {
     expect(outdatedAgentOf(agent({ id: "m1", provider: "bm-manager", labels: { "bm.role": "manager" } }), NOW)).toEqual({
       agentId: "m1",
       workspaceId: WS,
       role: "manager",
     });
-    expect(outdatedAgentOf(agent({ id: "w1", labels: { "bm.role": "worker", "bm.instructions": "0123456789ab" } }), NOW)?.role).toBe("worker");
+    expect(outdatedAgentOf(agent({ id: "m2", labels: { "bm.role": "manager", "bm.instructions": "0123456789ab" } }), NOW)?.role).toBe("manager");
     // Recognised by its provider alone (created from the app before this build).
-    expect(outdatedAgentOf(agent({ id: "r1", provider: "bm-reviewer/gpt-5.6-sol", labels: {} }), NOW)?.role).toBe("reviewer");
+    expect(outdatedAgentOf(agent({ id: "m3", provider: "bm-manager/claude-opus-5", labels: {} }), NOW)?.role).toBe("manager");
+    expect(outdatedAgentOf(agent({ id: "w1", provider: "bm-worker", labels: { "bm.role": "worker", "bm.instructions": "0123456789ab" } }), NOW)).toBeNull();
+    expect(outdatedAgentOf(agent({ id: "r1", provider: "bm-reviewer/gpt-5.6-sol", labels: {} }), NOW)).toBeNull();
   });
 
   it("leaves out current, replaced, archived, closed, Orchestrator and non-bm agents", () => {
-    expect(outdatedAgentOf(agent({ id: "w1", labels: current("worker") }), NOW)).toBeNull();
+    expect(outdatedAgentOf(agent({ id: "m0", labels: current("manager") }), NOW)).toBeNull();
     expect(outdatedAgentOf(agent({ id: "m1", labels: { "bm.role": "manager", "bm.replacedBy": "m2" } }), NOW)).toBeNull();
     expect(outdatedAgentOf(agent({ id: "w2", archivedAt: OLD }), NOW)).toBeNull();
     expect(outdatedAgentOf(agent({ id: "w3", status: "closed" }), NOW)).toBeNull();
@@ -82,7 +81,7 @@ describe("outdatedAgentOf", () => {
     const fresh = new Date(NOW - STAMP_GRACE_MS + 1_000).toISOString();
     expect(outdatedAgentOf(agent({ id: "w1", createdAt: fresh }), NOW)).toBeNull();
     expect(outdatedAgentOf(agent({ id: "w2", createdAt: new Date(NOW - STAMP_GRACE_MS).toISOString() }), NOW)).not.toBeNull();
-    expect(outdatedAgentOf(agent({ id: "w3", createdAt: fresh, labels: { "bm.role": "worker", "bm.instructions": "0123456789ab" } }), NOW)).not.toBeNull();
+    expect(outdatedAgentOf(agent({ id: "w3", createdAt: fresh, labels: { "bm.role": "manager", "bm.instructions": "0123456789ab" } }), NOW)).not.toBeNull();
   });
 
   it("keeps the project unknown for an agent outside a workspace", () => {
@@ -93,8 +92,8 @@ describe("outdatedAgentOf", () => {
 describe("detectOutdatedAgents", () => {
   it("an agent with an older hash raises one alert, however many passes see it", async () => {
     const { paseo } = daemonWith([
-      agent({ id: "w-old", labels: { "bm.role": "worker", "bm.instructions": "0123456789ab" } }),
-      agent({ id: "w-new", labels: current("worker") }),
+      agent({ id: "w-old", labels: { "bm.role": "manager", "bm.instructions": "0123456789ab" } }),
+      agent({ id: "w-new", labels: current("manager") }),
     ]);
     const first = await detectOutdatedAgents(paseo, store(), NOW);
     const second = await detectOutdatedAgents(paseo, store(), NOW);
@@ -103,19 +102,19 @@ describe("detectOutdatedAgents", () => {
     expect(second.raised).toEqual([]);
     const open = store().list({ open: true });
     expect(open).toHaveLength(1);
-    expect(open[0]).toMatchObject({ kind: "outdated-agent", workspaceId: WS, subject: "w-old", clearedAt: null, role: "worker" });
+    expect(open[0]).toMatchObject({ kind: "outdated-agent", workspaceId: WS, subject: "w-old", clearedAt: null, role: "manager" });
     expect(open[0]!.detail).toMatch(/older paseo-bm/);
   });
 
-  it("offers a Manager's replacement and only flags a Worker", async () => {
+  it("offers a Manager's replacement and flags no Worker or Reviewer (ADR-053)", async () => {
     const { paseo } = daemonWith([
       agent({ id: "m-old", provider: "bm-manager", labels: { "bm.role": "manager" } }),
-      agent({ id: "w-old" }),
+      agent({ id: "w-old", provider: "bm-worker", labels: { "bm.role": "worker" } }),
+      agent({ id: "r-old", provider: "bm-reviewer", labels: { "bm.role": "reviewer" } }),
     ]);
     await detectOutdatedAgents(paseo, store(), NOW);
     const detail = Object.fromEntries(store().list().map((alert) => [alert.subject, alert.detail]));
-    expect(detail["m-old"]).toMatch(/^This Beads Manager .* Replace it .* the old one stays until you archive it\.$/);
-    expect(detail["w-old"]).toMatch(/^This Beads Worker .* It keeps its request/);
+    expect(detail).toEqual({ "m-old": expect.stringMatching(/^This Beads Manager .* Replace it .* the old one stays until you archive it\.$/) });
   });
 
   it("clears the alert once the agent is replaced, archived or gone, and never touches the others", async () => {
@@ -126,14 +125,18 @@ describe("detectOutdatedAgents", () => {
     ]);
     const { paseo } = fake;
     const s = store();
-    s.raise({ workspaceId: WS, kind: "stuck", subject: "w-old" });
-    await detectOutdatedAgents(paseo, s, NOW);
+    s.raise({ workspaceId: WS, kind: "permission-waiting", subject: "w-old" });
+    // An older build flagged its Reviewers too: the pass clears that alert.
+    s.raise({ workspaceId: WS, kind: "outdated-agent", subject: "r-old", role: "reviewer" });
+    const first = await detectOutdatedAgents(paseo, s, NOW);
+    expect(first.cleared).toEqual([`outdated-agent:${WS}:r-old`]);
+    s.raise({ workspaceId: WS, kind: "outdated-agent", subject: "r-old", role: "reviewer" });
     expect(s.list({ open: true, kinds: ["outdated-agent"] })).toHaveLength(3);
 
     fake.setAgents([agent({ id: "m-old", provider: "bm-manager", labels: { "bm.role": "manager", "bm.replacedBy": "m-new" } }), agent({ id: "w-old", archivedAt: OLD })]);
     const pass = await detectOutdatedAgents(paseo, s, NOW);
     expect(pass.cleared.sort()).toEqual([`outdated-agent:${WS}:m-old`, `outdated-agent:${WS}:r-old`, `outdated-agent:${WS}:w-old`]);
-    expect(s.list({ open: true }).map((alert) => alert.kind)).toEqual(["stuck"]);
+    expect(s.list({ open: true }).map((alert) => alert.kind)).toEqual(["permission-waiting"]);
   });
 
   it("a listing that fails rejects before touching the store", async () => {
@@ -209,92 +212,20 @@ describe("registerOutdatedAgents", () => {
 });
 
 /**
- * The `boundary-off` alert (autonomy design §D.2, change-009 C3, change-010
- * C6): in a project whose action boundary is on, a live Worker or Reviewer on
- * Claude or Codex created after it was turned on, on this build's
- * instructions, not labelled `bm.boundary=on` and on a profile with no
- * hand-set mode. Cleared when that stops being true or the switch goes off.
+ * ADR-053 decision 4: there is no action boundary, so the outdated pass raises
+ * no `boundary-off` alert, even for an agent an older build labelled
+ * `bm.boundary=off` in a project whose stored policy still has it on.
  */
-describe("the boundary-off alert (§D.2, change-010 C6)", () => {
-  const ON_AT = "2026-09-29T10:00:00.000Z";
-  const AFTER = "2026-09-29T11:00:00.000Z";
-  const BEFORE = "2026-09-29T09:00:00.000Z";
-  const policy = autonomyPolicyOf({ projects: {}, challenger: {}, boundary: { [WS]: { enabled: true, at: ON_AT } } });
-  const config: BoundaryConfig = { bases: { "bm-worker": "claude", "bm-reviewer": "codex", "bm-worker-fallback-1": "opencode" }, handSet: new Set() };
-  const off = (overrides: Partial<OutdatedAgentSnapshot> & { id: string }) =>
-    agent({ createdAt: AFTER, labels: { ...current("worker"), "bm.boundary": "off" }, ...overrides });
-
-  it("raises it only in an on project, for an agent created after it was turned on, current, not labelled on, on Claude or Codex, not hand-set", () => {
-    expect(boundaryOffAgentOf(off({ id: "w1" }), policy, config)).toEqual({ agentId: "w1", workspaceId: WS, role: "worker" });
-    expect(boundaryOffAgentOf(off({ id: "r1", provider: "bm-reviewer", labels: current("reviewer") }), policy, config)?.role).toBe("reviewer");
-    for (const [why, snapshot, own] of [
-      ["project off", off({ id: "a", workspaceId: "wks_2" }), config],
-      ["created before it was turned on", off({ id: "b", createdAt: BEFORE }), config],
-      ["no creation time", off({ id: "c", createdAt: "not a time" }), config],
-      ["labelled on", off({ id: "d", labels: { ...current("worker"), "bm.boundary": "on" } }), config],
-      ["outdated instructions (an outdated-agent alert instead)", off({ id: "e", labels: { "bm.role": "worker", "bm.boundary": "off" } }), config],
-      ["a provider on detection", off({ id: "f", provider: "bm-worker-fallback-1/qwen" }), config],
-      ["a base that cannot be read", off({ id: "g" }), { bases: {}, handSet: new Set<string>() }],
-      ["a hand-set profile mode", off({ id: "h" }), { ...config, handSet: new Set(["bm-worker"]) }],
-      ["a Manager", off({ id: "i", provider: "bm-manager", labels: current("manager") }), { ...config, bases: { "bm-manager": "claude" } }],
-      ["archived", off({ id: "j", archivedAt: AFTER }), config],
-      ["replaced", off({ id: "k", labels: { ...current("worker"), "bm.replacedBy": "w2" } }), config],
-      ["a bm.role label alone (design §16.3)", off({ id: "l", provider: "claude" }), { ...config, bases: { ...config.bases, claude: "claude" } }],
-    ] as const) {
-      expect(boundaryOffAgentOf(snapshot, policy, own), why).toBeNull();
-    }
-    expect(boundaryOffAgentOf(off({ id: "w1" }), EMPTY_AUTONOMY_POLICY, config)).toBeNull();
-  });
-
-  // Live check 2026-10-01 F1: until bm.boundary is written, an agent whose prompt says it runs under the boundary is not off.
-  it("reads the prompt's facts line while the agent carries no bm.boundary; a label wins over it", () => {
-    const prompt = (line: string) => ({ metadata: { systemPrompt: `Role text.\n\n## Runtime facts\n\n${line}\n` } });
-    const unlabelled = { ...current("worker") };
-    expect(boundaryOffAgentOf(off({ id: "w1", labels: unlabelled, persistence: prompt("Action boundary: on") }), policy, config)).toBeNull();
-    expect(boundaryOffAgentOf(off({ id: "w2", labels: unlabelled, persistence: prompt("Action boundary: off — the project's boundary is off") }), policy, config)?.agentId).toBe("w2");
-    expect(boundaryOffAgentOf(off({ id: "w3", labels: unlabelled, persistence: null }), policy, config)?.agentId).toBe("w3");
-    expect(boundaryOffAgentOf(off({ id: "w4", persistence: prompt("Action boundary: on") }), policy, config)?.agentId).toBe("w4");
-  });
-
-  it("a pass raises one alert per agent, and clears it once the agent is labelled on, gone, or the project is off", () => {
-    const agents = [off({ id: "w1" }), off({ id: "w2" }), agent({ id: "w3", createdAt: BEFORE, labels: current("worker") })];
-    const first = detectBoundaryOff(agents, store(), policy, config);
-    expect(first.raised).toEqual([`boundary-off:${WS}:w1`, `boundary-off:${WS}:w2`]);
-    expect(store().list({ open: true }).find((alert) => alert.subject === "w1")?.detail).toMatch(/started without the action boundary/);
-    expect(detectBoundaryOff(agents, store(), policy, config).raised).toEqual([]);
-    const next = detectBoundaryOff([off({ id: "w1", labels: { ...current("worker"), "bm.boundary": "on" } })], store(), policy, config);
-    expect(next.cleared).toEqual([`boundary-off:${WS}:w1`, `boundary-off:${WS}:w2`]);
-    detectBoundaryOff([off({ id: "w1" })], store(), policy, config);
-    expect(detectBoundaryOff([off({ id: "w1" })], store(), EMPTY_AUTONOMY_POLICY, config).cleared).toEqual([`boundary-off:${WS}:w1`]);
-  });
-
-  it("turning the switch off clears the project's alerts at once; turning it on raises nothing for agents already running", async () => {
-    const deps = { home, now: () => new Date(NOW) };
-    handleAutonomySetBoundary({ workspaceId: WS, enabled: true, confirmed: true }, deps);
-    const policyNow = createAutonomyStore(home).read();
-    // Created before the switch went on (NOW): nothing.
-    expect(detectBoundaryOff([off({ id: "w0", createdAt: OLD })], store(), policyNow, config).raised).toEqual([]);
-    detectBoundaryOff([off({ id: "w1", createdAt: new Date(NOW + 60_000).toISOString() })], store(), policyNow, config);
-    store().raise({ workspaceId: "wks_2", kind: "boundary-off", subject: "w9" });
-    handleAutonomySetBoundary({ workspaceId: WS, enabled: false, confirmed: true }, deps);
-    expect(store().list({ open: true }).map((alert) => alert.key)).toEqual(["boundary-off:wks_2:w9"]);
-  });
-
-  it("rides on the outdated pass with its listing and the config; archiving clears it; an unreadable config changes nothing", async () => {
-    createAutonomyStore(home).setBoundary({ workspaceId: WS, enabled: true, confirmed: true }, ON_AT);
-    const agents = [off({ id: "w1" })];
+describe("no boundary-off alert (ADR-053 decision 4)", () => {
+  it("the outdated pass raises none for an agent labelled off in a project whose stored switch is on", async () => {
+    // The retired autonomy policy an older build wrote, with this project's boundary on.
+    mkdirSync(join(home, "autonomy"), { recursive: true });
+    const policy = { version: 1, projects: {}, challenger: {}, boundary: { [WS]: { enabled: true, at: "2026-09-29T10:00:00.000Z" } } };
+    writeFileSync(join(home, "autonomy", "policy.json"), JSON.stringify(policy));
+    const agents = [agent({ id: "w1", provider: "bm-worker", createdAt: "2026-09-29T11:00:00.000Z", labels: { ...current("worker"), "bm.boundary": "off" } })];
     const fake = fakePaseo<OutdatedPaseo>({ agents, config: { providers: { "bm-worker": { extends: "claude" } }, agentProfiles: [] } });
-    const pass = createOutdatedAgentsPass({ ...homeDeps(), now: () => NOW, log: () => {} });
-    await pass.run(fake.paseo);
+    await createOutdatedAgentsPass({ ...homeDeps(), now: () => NOW, log: () => {} }).run(fake.paseo);
     expect(fake.lists).toHaveLength(1);
-    expect(store().list({ open: true }).map((alert) => alert.key)).toEqual([`boundary-off:${WS}:w1`]);
-    pass.clearAgent("w1");
-    expect(store().list({ open: true })).toEqual([]);
-    expect(await boundaryConfigOf({ config: { get: async () => { throw new Error("busy"); } } })).toBeNull();
-    expect(await boundaryConfigOf({})).toBeNull();
-    expect(await boundaryConfigOf(fake.paseo)).toEqual({ bases: { "bm-worker": "claude" }, handSet: new Set() });
-    const blind = fakePaseo<OutdatedPaseo>({ agents, config: new Error("busy") });
-    await createOutdatedAgentsPass({ ...homeDeps(), now: () => NOW, log: () => {} }).run(blind.paseo);
-    expect(store().list({ open: true })).toEqual([]);
+    expect(store().list()).toEqual([]);
   });
 });

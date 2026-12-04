@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { clearBeadsCache } from "../plugin/server/beads-store";
 import { DECISIONS_FILE_VERSION } from "../plugin/server/decision-store";
-import { deriveChain } from "../plugin/server/links";
+import { deriveChain, readPrecedents } from "../scripts/eval/links-chain";
 import { reconstructTraces } from "../plugin/server/traces";
 import type { TraceRecord } from "../plugin/shared/contracts";
 import {
@@ -418,5 +418,47 @@ describe("links audit command line", () => {
       expect(result.stderr).toContain("usage: npm run eval:replay");
     }
     expect(run(["--help"]).stdout).toContain("--links-sample <n>");
+  });
+});
+
+describe("links audit: the owner's stored precedents, read only", () => {
+  const precedent = (id: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    scope: "all",
+    subject: "export-format",
+    text: "CSV",
+    sourceDecisionId: null,
+    createdAt: "2026-09-20T09:00:00.000Z",
+    expiresAt: "2026-10-20T09:00:00.000Z",
+    supersededBy: null,
+    ...extra,
+  });
+
+  it("reads each valid entry once, in file order, skipping a malformed one and a repeated id", () => {
+    const data = mkdtempSync(join(tmpdir(), "bm-links-precedents-"));
+    try {
+      mkdirSync(join(data, "autonomy"));
+      const entries = [precedent("p:one"), precedent("p:bad", { createdAt: "not a time" }), precedent("p:two", { scope: "wks_x" }), precedent("p:one", { text: "PDF" })];
+      writeFileSync(join(data, "autonomy", "precedents.json"), JSON.stringify({ version: 1, entries }));
+      expect(readPrecedents(data).map((entry) => [entry.id, entry.text])).toEqual([
+        ["p:one", "CSV"],
+        ["p:two", "CSV"],
+      ]);
+    } finally {
+      rmSync(data, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a missing or newer file as none, and creates nothing", () => {
+    const data = mkdtempSync(join(tmpdir(), "bm-links-precedents-"));
+    try {
+      expect(readPrecedents(data)).toEqual([]);
+      expect(readdirSync(data)).toEqual([]);
+      mkdirSync(join(data, "autonomy"));
+      writeFileSync(join(data, "autonomy", "precedents.json"), JSON.stringify({ version: 2, entries: [precedent("p:one")] }));
+      expect(readPrecedents(data)).toEqual([]);
+    } finally {
+      rmSync(data, { recursive: true, force: true });
+    }
   });
 });

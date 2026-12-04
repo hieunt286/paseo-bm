@@ -23,7 +23,7 @@
  * Steps 1 and 3 only narrow that window to one handler's round trip.
  *
  * Scope (ADR-008 D2): provider ids must start with `bm-`; profiles only
- * `bm-manager`, `bm-worker`, `bm-reviewer`, `bm-orchestrator`, and only when
+ * `bm-manager`, `bm-worker`, `bm-reviewer`, and only when
  * they already exist.
  * Creating one is `createRoleEntries` below — a separate path on purpose, so a
  * settings save can never bring a role into being as a side effect. The SDK
@@ -51,10 +51,18 @@ export interface ConfigPaseo {
   };
 }
 
-/** The four role profiles the plugin may edit (the fourth: orchestrator design §3.1). */
-export const ROLE_PROFILE_IDS: readonly string[] = ["bm-manager", "bm-worker", "bm-reviewer", "bm-orchestrator"];
+/**
+ * The three role profiles the plugin may edit and create. The retired
+ * Orchestrator's `bm-orchestrator` is not one any more (ADR-053 decision 1):
+ * never created or edited, and removed with the rest of paseo-bm's `bm-*`
+ * entries only by "Remove paseo-bm's settings".
+ */
+export const ROLE_PROFILE_IDS: readonly string[] = ["bm-manager", "bm-worker", "bm-reviewer"];
 
 const isBmId = (id: string): boolean => id.startsWith("bm-");
+
+/** The retired Orchestrator's alias and its fallbacks (ADR-053 decision 1): never written, only removed. */
+const isRetiredOrchestratorId = (id: string): boolean => id === "bm-orchestrator" || id.startsWith("bm-orchestrator-");
 
 /** JSON with object keys sorted at every level, so equal content gives equal text. */
 export function canonicalJson(value: unknown): string {
@@ -128,6 +136,7 @@ function checkScope(write: RoleConfigWrite, config: RoleConfigView): void {
     if (!isBmId(id)) throw invalid(`the plugin only writes bm-* providers, not "${id}"`);
   }
   for (const id of Object.keys(write.providers ?? {})) {
+    if (isRetiredOrchestratorId(id)) throw invalid(`provider "${id}" belongs to the retired Orchestrator; the plugin only removes it`);
     if (ROLE_PROFILE_IDS.includes(id) && !Object.prototype.hasOwnProperty.call(providers, id)) {
       throw invalid(`provider "${id}" is not registered; open Beads Manager → Settings, which creates it`);
     }
@@ -137,7 +146,7 @@ function checkScope(write: RoleConfigWrite, config: RoleConfigView): void {
   }
   const profiles = Array.isArray(config.agentProfiles) ? config.agentProfiles : [];
   for (const id of Object.keys(write.profiles ?? {})) {
-    if (!ROLE_PROFILE_IDS.includes(id)) throw invalid(`the plugin only edits the bm-manager, bm-worker, bm-reviewer and bm-orchestrator profiles, not "${id}"`);
+    if (!ROLE_PROFILE_IDS.includes(id)) throw invalid(`the plugin only edits the bm-manager, bm-worker and bm-reviewer profiles, not "${id}"`);
     if (!profiles.some((entry) => entry?.id === id)) throw invalid(`profile "${id}" is not registered; open Beads Manager → Settings, which creates it`);
   }
 }
@@ -231,7 +240,7 @@ export function writeRoleConfig(paseo: ConfigPaseo, write: RoleConfigWrite): Pro
  * design §7.13.2).
  *
  * This is the one path that may bring a `bm-manager`, `bm-worker`,
- * `bm-reviewer` or `bm-orchestrator` entry into being, and it is deliberately not part of
+ * or `bm-reviewer` entry into being, and it is deliberately not part of
  * `writeRoleConfig`: a settings save must never create a role as a side effect,
  * and creation carries no `expectedRevision` because nobody showed the user
  * anything to be stale about — it runs when a role is absent, which is a fact
@@ -255,7 +264,7 @@ export function createRoleEntries(
       new DashboardError("E_SETUP_ROLES_FAILED", detail, cause === undefined ? undefined : { cause });
 
     for (const id of Object.keys(roles)) {
-      if (!ROLE_PROFILE_IDS.includes(id)) throw failed(`"${id}" is not one of the four main roles`);
+      if (!ROLE_PROFILE_IDS.includes(id)) throw failed(`"${id}" is not one of the three main roles`);
     }
 
     // Read inside the lock: what is missing is decided from the config this
@@ -410,9 +419,10 @@ export interface RemoveAllResult extends RoleConfigWriteResult {
  *
  * Paseo has no hook that runs when a plugin is removed, so "uninstall" is a
  * button; this is the write half of it. It takes the whole `bm-*` prefix — the
- * four roles and every fallback alias — because a leftover alias points at a
- * provider the user may later delete, and because a partial removal is the one
- * outcome a person cannot easily finish by hand.
+ * roles (an older build's Orchestrator too) and every fallback alias —
+ * because a leftover alias points at a provider the user may later delete,
+ * and because a partial removal is the one outcome a person cannot easily
+ * finish by hand.
  *
  * `restoreAgentTools` is `null` when Paseo's switch must be left alone: it is
  * only ever set when the setup state says paseo-bm turned it on.

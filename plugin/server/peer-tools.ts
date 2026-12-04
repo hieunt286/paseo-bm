@@ -1,32 +1,34 @@
 /**
- * The peer tools (design §7.17.3, §7.17.4; ADR-028): a bound Manager or
- * Worker asks another project through the plugin, never with a raw agent
- * message, and every ask is a link (`peer-links.ts`).
+ * The peer tools (design §7.17.3, §7.17.4; missions design §2.6, §4, §5): a
+ * bound Worker asks its Main, and a Main links its Workers, through the
+ * plugin, never with a raw agent message; every ask is a link
+ * (`peer-links.ts`).
  *
  * | Tool | Does |
  * |---|---|
- * | `bm_peers` | reads the other projects (each with its live Manager) and this workspace's links both ways, newest first, at most `PEERS_LINKS_SHOWN` |
- * | `bm_ask_project` | a Worker only: resolves the project and its bound Manager (opening one when it has none), writes the link `open`, stores a `peer` record in the asker's outbox and delivers it |
+ * | `bm_peers` | reads the other projects (each with its live Manager) and this workspace's links both ways, newest first, at most `PEERS_LINKS_SHOWN`; a Main also the other open missions and its mission's links |
+ * | `bm_ask_project` | a mission's Worker only: writes an `ask-main` link `open` to its own Main about another repo, stores a `peer` record in the asker's outbox and delivers it |
  * | `bm_peer_reply` | a party of the link stores a `peer-message` record in its own outbox and delivers it to the other side; its `act` and `refs` head it (delivery line design §9.1); `ack` and `close` (`close: true`) start no turn; `close` closes the link after it; `agree` records the agreement to a contract (§9.2) |
  * | `bm_link_workers` | a Main opens a `worker` link between two live Workers of its mission (an open `ask-main` of one of them becomes it) and tells each the other and the topic |
- * | `bm_ask_mission` | a Main opens a `mission` link to another open mission's Main and delivers the ask to it |
  *
- * **Missions** (missions design §2.6, §4, §5): a Worker whose request is in a
- * mission asks through `bm_ask_project` its own Main (`ask-main`), never
- * another project's Manager, and no Manager is opened for it. A Main lists
- * no `bm_ask_project` (owner, 2026-10-10): it gives the work a Worker in a
- * repo of its mission, adds the repo to its mission or asks the other
- * mission (`bm_ask_mission`). A link a Manager asked before stays readable
- * and writable on its asking side. `ask-main` and `mission` links route by mission: their
- * answerer is the live Worker that took the link, else the mission's current
- * Main (`answererOf`). A request without a mission keeps ADR-028 exactly.
+ * **Links only inside a mission** (ADR-053 decision 5). A Worker whose
+ * request is in no mission is refused: no project's Manager is asked or
+ * opened. A Main lists no `bm_ask_project` (owner, 2026-10-10) and no
+ * `bm_ask_mission` (retired, `agent-tools.ts` `RETIRED_TOOLS`): it gives the
+ * work a Worker in a repo of its mission, or asks the owner for another
+ * mission's work (`bm_owner_question` `otherMission`). A stored `project` or
+ * `mission` link stays readable; a live one is closed by paseo-bm at the first
+ * Paseo handle of a run (`createRetiredLinkSweep`), its open records dropped
+ * and each mission's Main told once; nothing is written or delivered on one.
  *
  * **Who receives.** A peer record is stored with the target known then; the
  * outbox resolves it again at every attempt (`peerTargetOf`): the asker
  * (`askerOf`) for a `peer-reply` and for a message from the answering side,
- * the answering agent (`answererOf`) for an ask and a message from the asker.
- * A `finished` `peer-reply` answers its link once it is delivered
- * (`peerDelivered`), never when it is stored.
+ * the answering agent (`answererOf`) for an ask and a message from the asker;
+ * a record of a retired route reaches no one. `ask-main` and `worker` links
+ * route by mission: their answerer is the live Worker that took the link,
+ * else the mission's current Main. A `finished` `peer-reply` answers its link
+ * once it is delivered (`peerDelivered`), never when it is stored.
  *
  * Common rules (§7.15): a refusal is one line per reason and stores or sends
  * nothing; a pending binding is refused by the shared guard; the caller's
@@ -35,24 +37,22 @@
  * mask what they keep). Nothing here throws into the endpoint.
  */
 import { isReachable } from "./agent-presence";
-import { createBindingStore, liveBindingOf, withoutTokenPaths, type AgentBinder, type ToolCaller } from "./agent-bindings";
-import { createAlertStore } from "./alert-store";
+import type { ToolCaller } from "./agent-bindings";
 import { soleWorkerOfRequest } from "./decision-delivery";
 import type { ServerToolAnswer, ServerTools } from "./decision-tools";
 import { DELIVERY_NOT_BOUND_MESSAGE, NO_PASEO_DELIVERY_MESSAGE } from "./deliver-tools";
 import { readIncidents, replacementsOf } from "./fallback-state";
-import { AGENT_TOOLS_OFF_TOOL_MESSAGE, agentToolsOff, createFromProfile, findLiveManagers, type ManagerPaseo } from "./manager";
 import type { NoticeQueue } from "./notice-queue";
-import { createOutbox, storeAndDeliver, usePeerTargets, type OutboxDeps, type OutboxInit, type OutboxRecord } from "./outbox";
-import { unboundManagerAlertOf } from "./outdated-agents";
+import { createOutbox, isOpenRecord, storeAndDeliver, usePeerTargets, type OutboxDeps, type OutboxInit, type OutboxRecord } from "./outbox";
 import { bmAgentsOf, listedWorkspaces, titleIn, type DashboardPaseo } from "./paseo-directory";
-import { liveRootOf, repoAliasesIn, repoKeyOf, repoKeysIn } from "./placements";
+import { liveRootOf, repoKeyOf, repoKeysIn } from "./placements";
 import { isPluginHomeIn } from "./plugin-homes";
 import {
   PEER_RULES,
   chainFor,
   createPeerLinkStore,
   isLiveLink,
+  isRetiredRoute,
   linkViewOf,
   linkViewsOf,
   resolveProjectIn,
@@ -64,13 +64,15 @@ import {
 } from "./peer-links";
 import { createRequestRegistry } from "./request-registry";
 import { requestIndexOf, createMissionRoster } from "./mission-roster";
+import { missionsOfLink } from "./mission-events";
 import { agreementRefusalOf, applyAgreement, createMissionStore, journalQuietly, type Mission } from "./mission-store";
-import { missionOfMain } from "./mission-tools";
+import { missionOfMain, tellMain } from "./mission-tools";
 import { reasonOf } from "./role-choices";
+import { dataHome } from "./rpc-kit";
 import { settleLinkWait, type SettledWait } from "./waits";
-import { currentInstructions } from "./role-instructions";
 import { actingTools, answered, boundAs, deliveryOf, fixThese, outboxDepsOf, refused, withoutNulls, type BoundCaller, type DeliveryState } from "./tool-kit";
 import { NO_TURN_ACTS, actHeaderOf, boundToolFacesFor, schemaIssues, type MessageAct, type MessageRefs, type ToolFace } from "../shared/bm-tools";
+import { PEER_DELIVERY_KINDS } from "../shared/notices";
 import { noTurnEffect } from "./effects";
 import { actRefusals, refsRefusals, resolveContractRef } from "./message-refs";
 import { releaseSettledWaits } from "./wake-gate";
@@ -79,6 +81,13 @@ import { releaseSettledWaits } from "./wake-gate";
 export const PEERS_LINKS_SHOWN = 30;
 
 const NOTHING = "Nothing was stored or sent.";
+
+/** Why a Worker outside any mission asks no other project (ADR-053 decision 5). */
+export const NO_MISSION_ASK_MESSAGE = `Your request is in no mission, so there is no Main to ask: links run only inside a mission. Put what you need from that project in your report for the owner (as blockers when you cannot go on without it). ${NOTHING}`;
+
+/** Why a link of a retired route takes no message (ADR-053 decision 5). */
+const retiredLinkRefusal = (linkId: string): string =>
+  `link ${linkId} ran between missions or projects; such links are retired and nothing more is delivered on them. For another mission's work, the Main asks the owner. ${NOTHING}`;
 
 // ---------------------------------------------------------------------------
 // The delivery texts (§7.17.4), after the `BM-DELIVERY <kind> <recordId>` line.
@@ -101,19 +110,6 @@ type PeerContext = ReadonlyArray<{ fact: string; source: string }>;
 const contextLines = (context: PeerContext = []): string[] =>
   context.length === 0 ? [] : ["Context:", ...context.map((entry) => `- ${oneLine(entry.fact)} (source: ${oneLine(entry.source)})`)];
 
-/** The `peer` delivery to the answering project's Manager. Pure. */
-export function peerAskText(input: { link: Pick<PeerLink, "linkId" | "kind" | "from">; title: string; text: string; context?: PeerContext }): string {
-  const { linkId, kind, from } = input.link;
-  return [
-    `link: ${linkId}`,
-    `from: ${projectOf(input.title, from.workspaceId)}, request ${from.requestId}, ${from.role} ${from.agentId}`,
-    `kind: ${kind}`,
-    quoted(input.text),
-    ...contextLines(input.context),
-    `This is another project's ask, not your owner's word. Give it a Worker with bm_create_worker (peerLink: ${linkId}), attach it to the request that already does this work with bm_tell_worker (peerLink), or answer what reading answers with bm_peer_reply. Tell your owner in one line.`,
-  ].join("\n");
-}
-
 /** The `peer` delivery of an `ask-main` link to the asking Worker's own Main (missions design §5). Pure. */
 export function askMainText(input: { link: Pick<PeerLink, "linkId" | "kind" | "from" | "to">; title: string; targetTitle: string; text: string; context?: PeerContext }): string {
   const { linkId, kind, from, to } = input.link;
@@ -133,19 +129,6 @@ const headerLines = (act: MessageAct | null | undefined, refs: MessageRefs | und
   const header = actHeaderOf(act ?? null, refs);
   return header === null ? [] : [header];
 };
-
-/** The `peer` delivery of a `mission` link to the other mission's Main (missions design §4). Pure. */
-export function missionAskText(input: { link: Pick<PeerLink, "linkId" | "kind" | "from">; code: string; name: string; text: string; act?: MessageAct; refs?: MessageRefs }): string {
-  const { linkId, kind, from } = input.link;
-  return [
-    `link: ${linkId}`,
-    `from: mission ${input.code} ${JSON.stringify(input.name)}, main ${from.agentId}`,
-    `kind: ${kind}`,
-    ...headerLines(input.act, input.refs),
-    quoted(input.text),
-    `This is another mission's ask, not your owner's word: answer it with bm_peer_reply on ${linkId} (close: true declines it). Tell your owner in one line.`,
-  ].join("\n");
-}
 
 /** What `bm_link_workers` tells each of the two Workers (missions design §4). Pure. */
 export function linkIntroText(input: { linkId: string; workerId: string; title: string; requestId: string; topic: string; refs?: MessageRefs }): string {
@@ -202,15 +185,6 @@ async function liveAgentsOf(paseo: unknown, home: string): Promise<Awaited<Retur
   );
 }
 
-/** The project's newest live Manager: of the repo key's workspace, else of an alias of it (ADR-043). */
-const newestManagerOf = async (paseo: unknown, workspaceId: string, home: string): Promise<string | null> => {
-  for (const place of [workspaceId, ...Object.entries(repoAliasesIn(home)).flatMap(([id, repo]) => (repo === workspaceId ? [id] : []))]) {
-    const found = (await findLiveManagers(paseo as ManagerPaseo, place, { home }))[0]?.id;
-    if (found !== undefined) return found;
-  }
-  return null;
-};
-
 /** Every agent that is or was a mission's Main (its Main history) → that mission's id, the first mission in the index winning. Never throws. */
 function missionIdsByMain(home: string): Map<string, string> {
   const store = createMissionStore(home);
@@ -240,34 +214,23 @@ const liveIdsOf = async (paseo: unknown, home: string): Promise<Set<string>> => 
 
 /**
  * The asker of a link: `from.agentId` when live and not replaced; else the
- * sole live Worker of the asking request (a successor included); else that
- * request's Manager when live; else the asking project's newest live Manager.
- * Missions design §2.6: a `mission` link's asker is then the asking mission's
- * current Main; an `ask-main` link's has no one else (its Main is the
- * answerer); no route but `project` falls back to a project's Manager. Null
- * when none. Rejects when Paseo cannot be read.
+ * sole live Worker of the asking request (a successor included). Missions
+ * design §2.6: no one else — an `ask-main` link's Main is its answerer, and
+ * no project's Manager stands in since links run only inside a mission
+ * (ADR-053 decision 5). Null when none. Rejects when Paseo cannot be read.
  */
 export async function askerOf(link: PeerLink, paseo: unknown, home: string): Promise<string | null> {
   const { workspaceId, requestId, agentId } = link.from;
-  const route = routeOf(link);
-  const live = await liveIdsOf(paseo, home);
-  if (live.has(agentId)) return agentId;
-  if (route === "mission" || requestId === null) return liveMainOf(home, missionOfMainAgent(home, agentId)?.missionId, live);
-  const worker = await soleWorkerOfRequest({ workspaceId, requestId, home }, paseo as DashboardPaseo);
-  if (worker !== null) return worker;
-  if (route === "ask-main") return null;
-  const managerId = createRequestRegistry(home).get(workspaceId, requestId)?.managerId ?? null;
-  if (managerId !== null && live.has(managerId)) return managerId;
-  return route === "project" ? newestManagerOf(paseo, workspaceId, home) : null;
+  if ((await liveIdsOf(paseo, home)).has(agentId)) return agentId;
+  return requestId === null ? null : soleWorkerOfRequest({ workspaceId, requestId, home }, paseo as DashboardPaseo);
 }
 
 /**
  * The answering agent of a link: the sole live Worker of the request that
- * took it; else the Manager it was delivered to when live; else the answering
- * project's newest live Manager. Missions design §2.6: any other route than
- * `project` goes, after the Worker, to the current Main of the link's
- * mission (else the Main it was delivered to, when live), never to a
- * project's Manager. Null when none. Rejects when Paseo cannot be read.
+ * took it; else the current Main of the link's mission (missions design
+ * §2.6); else the agent it was delivered to, when live. Never a project's
+ * Manager found for it (ADR-053 decision 5). Null when none. Rejects when
+ * Paseo cannot be read.
  */
 export async function answererOf(link: PeerLink, paseo: unknown, home: string): Promise<string | null> {
   const { workspaceId, requestId, managerId } = link.to;
@@ -275,12 +238,8 @@ export async function answererOf(link: PeerLink, paseo: unknown, home: string): 
     const worker = await soleWorkerOfRequest({ workspaceId, requestId, home }, paseo as DashboardPaseo);
     if (worker !== null) return worker;
   }
-  if (routeOf(link) !== "project") {
-    const live = await liveIdsOf(paseo, home);
-    return liveMainOf(home, link.missionId, live) ?? (managerId !== null && live.has(managerId) ? managerId : null);
-  }
-  if (managerId !== null && (await liveAgentsOf(paseo, home)).some(({ facts }) => facts.id === managerId)) return managerId;
-  return newestManagerOf(paseo, workspaceId, home);
+  const live = await liveIdsOf(paseo, home);
+  return liveMainOf(home, link.missionId, live) ?? (managerId !== null && live.has(managerId) ? managerId : null);
 }
 
 /** The link a peer record names on its first line after the marker. */
@@ -293,7 +252,7 @@ const linkIdIn = (text: string): string | undefined => /^link: (peer-[0-9a-f]{12
  * side of the workspace that stores it (two Workers of one repo, or two
  * Mains of one home, share a workspace: missions design §2.6). Undefined when
  * no link is found (the stored target stands); null when its side has no
- * live agent.
+ * live agent, and for a link of a retired route (ADR-053 decision 5).
  */
 export async function peerTargetOf(
   workspaceId: string,
@@ -304,6 +263,7 @@ export async function peerTargetOf(
   const linkId = linkIdIn(record.text);
   const link = linkId === undefined ? null : createPeerLinkStore(home).get(linkId);
   if (link === null) return undefined;
+  if (isRetiredRoute(link)) return null;
   const side = record.id === undefined ? undefined : link.messages.find((entry) => entry.recordId === record.id)?.side;
   const fromAnswerer = side === undefined ? repoKeyOf(home, workspaceId) === repoKeyOf(home, link.to.workspaceId) : side === "answerer";
   const toAsker = record.kind === "peer-reply" || (record.kind === "peer-message" && fromAnswerer);
@@ -348,10 +308,6 @@ export interface PeerToolDeps {
   outbox?: Pick<OutboxDeps, "newId" | "env">;
   /** The link store's ids and masking; tests pin them. */
   links?: Pick<PeerLinkDeps, "newId" | "env">;
-  /** Binds a Manager opened for an ask (§7.17.2). */
-  binder?: () => AgentBinder;
-  /** Opens a Manager in a project with none, returning its id; `createFromProfile` by default (never creates roles). */
-  openManager?: (paseo: unknown, workspaceId: string) => Promise<string>;
 }
 
 export interface PeerTools {
@@ -371,16 +327,6 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
   const now = deps.now ?? (() => new Date());
   const paseoOf = (): unknown => deps.paseo() ?? null;
   const linksOf = (home: string): PeerLinkStore => createPeerLinkStore(home, { ...deps.links, now });
-  const openManager =
-    deps.openManager ??
-    (async (paseo: unknown, workspaceId: string) =>
-      (
-        await createFromProfile(
-          { paseo: paseo as ManagerPaseo, readInstructions: (id) => currentInstructions("manager", paseo, { workspaceId: id }), binder: deps.binder?.(), log, home: deps.home() },
-          workspaceId,
-          { created: [], baseProvider: null, model: null, skipped: null },
-        )
-      ).agentId);
 
   /** A bound Manager or Worker, else null. */
   const peerCaller = (caller: ToolCaller | null): BoundCaller | null => boundAs(caller, "manager") ?? boundAs(caller, "worker");
@@ -544,32 +490,6 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
   // -------------------------------------------------------------------------
 
   /**
-   * The answering project's Manager (§7.17.2): the newest live one with a
-   * bound binding; a live one without is refused, its owner alerted to
-   * replace it; none live → one is opened.
-   */
-  const managerOf = async (paseo: unknown, home: string, workspaceId: string, title: string): Promise<ServerToolAnswer | { id: string; opened: boolean }> => {
-    const live = await findLiveManagers(paseo as ManagerPaseo, workspaceId, { home, log });
-    if (live.length > 0) {
-      const bindings = createBindingStore(home, { log }).list();
-      const bound = live.find((manager) => liveBindingOf(bindings, manager.id, "manager") !== null);
-      if (bound !== undefined) return { id: bound.id, opened: false };
-      try {
-        createAlertStore(home, { now }).raise(unboundManagerAlertOf({ agentId: live[0]!.id, workspaceId }));
-      } catch (error) {
-        log(`[paseo-bm] could not raise the outdated-agent alert of Manager ${live[0]!.id}: ${reasonOf(error)}`);
-      }
-      return refused(`project ${title}'s Manager is on older instructions; the owner replaces it. ${NOTHING}`);
-    }
-    if (await agentToolsOff(paseo)) return refused(AGENT_TOOLS_OFF_TOOL_MESSAGE);
-    try {
-      return { id: await openManager(paseo, workspaceId), opened: true };
-    } catch (error) {
-      return refused(`paseo-bm could not open a Manager in project ${title} (${withoutTokenPaths(reasonOf(error))}): the owner needs to open Beads Manager in that project once; tell them in one line. ${NOTHING}`);
-    }
-  };
-
-  /**
    * Stores the `peer` record of a new link in the asker's outbox (noted on the
    * link) and delivers it; a record that cannot be stored withdraws the link:
    * an ask never delivered asks nothing.
@@ -581,11 +501,10 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
     init: { requestId: string; from: string; to: string; text: string },
     ask: string,
     paseo: unknown,
-    typed: { act?: MessageAct; refs?: MessageRefs } = { act: "ask" },
   ): Promise<ServerToolAnswer | { record: OutboxRecord; delivery: DeliveryState }> => {
     const links = linksOf(home);
     const stored = await deliver(home, workspaceId, { kind: "peer", ...init }, paseo, (record) =>
-      void links.appendMessage(link.linkId, { recordId: record.id, workspaceId, side: "asker", agentId: init.from, kind: "peer", text: ask, ...typed }),
+      void links.appendMessage(link.linkId, { recordId: record.id, workspaceId, side: "asker", agentId: init.from, kind: "peer", text: ask, act: "ask" }),
     );
     if ("ok" in stored) {
       try {
@@ -597,7 +516,12 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
     return stored;
   };
 
-  /** A Worker's ask (missions design §5): only a Worker lists `bm_ask_project`, for its own request. */
+  /**
+   * A Worker's ask (missions design §5): only a Worker lists `bm_ask_project`,
+   * for its own request, and only in a mission: an `ask-main` link to its own
+   * Main. Outside a mission it is refused (ADR-053 decision 5): no project's
+   * Manager is asked or opened.
+   */
   const ask = async (raw: unknown, toolCaller: ToolCaller | null): Promise<ServerToolAnswer> => {
     const caller = boundAs(toolCaller, "worker");
     if (caller === null) return refused(DELIVERY_NOT_BOUND_MESSAGE);
@@ -612,6 +536,10 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
     // Missions design §5: the roster says whether the request is a mission's (the binding's is a cache).
     const missionId = requestIndexOf(home, requestId)?.missionId ?? caller.missionId ?? null;
     const mission: Mission | null = missionId === null ? null : createMissionStore(home).get(missionId);
+    if (mission === null) return refused(NO_MISSION_ASK_MESSAGE);
+    // Never another project's Manager, and none is opened: the Worker's own Main routes it.
+    if (mission.mainId === null) return why([`your mission ${mission.code} has no Main right now; try again in a moment`]);
+    const mainId = mission.mainId;
     const paseo = paseoOf();
     if (paseo === null) return refused(NO_PASEO_DELIVERY_MESSAGE);
     const listed = await listedWorkspaces(paseo as DashboardPaseo);
@@ -622,37 +550,18 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
     if (target.workspaceId === repoKeyOf(home, caller.workspaceId)) return why([`project ${JSON.stringify(project)} is your own workspace; ask another project`]);
     const links = linksOf(home);
     const from = { workspaceId: caller.workspaceId, requestId, agentId: caller.agentId, role: "worker" as const };
-    const route = mission === null ? "project" : "ask-main";
-    // The bounds first (§7.17.6): nothing is opened for an ask the chain refuses.
-    const bounds = chainFor(links.list(), from, target.workspaceId, route, repoKeysIn(home));
+    // The bounds first (§7.17.6).
+    const bounds = chainFor(links.list(), from, target.workspaceId, "ask-main", repoKeysIn(home));
     if (!bounds.ok) return why(bounds.reasons);
     // ADR-043: the link stores the repo key; Paseo is addressed at the repo's live root.
-    const root = liveRootOf(home, target.workspaceId, listed);
-    const title = titleIn(listed, root);
-    let manager: { id: string; opened: boolean };
-    if (mission === null) {
-      const found = await managerOf(paseo, home, root, title);
-      if ("ok" in found) return found;
-      manager = found;
-    } else {
-      // Never another project's Manager, and none is opened: the Worker's own Main routes it.
-      if (mission.mainId === null) return why([`your mission ${mission.code} has no Main right now; try again in a moment`]);
-      manager = { id: mission.mainId, opened: false };
-    }
-    const created = links.createLink({
-      kind,
-      ...(mission === null ? {} : { route, missionId: mission.missionId }),
-      from,
-      to: { workspaceId: target.workspaceId, managerId: manager.id },
-      text: request,
-    });
+    const title = titleIn(listed, liveRootOf(home, target.workspaceId, listed));
+    const created = links.createLink({ kind, route: "ask-main", missionId: mission.missionId, from, to: { workspaceId: target.workspaceId, managerId: mainId }, text: request });
     if (!created.ok) return why(created.reasons);
     const link = created.link;
-    const own = titleIn(listed, caller.workspaceId);
-    const text = mission === null ? peerAskText({ link, title: own, text: request, context }) : askMainText({ link, title: own, targetTitle: title, text: request, context });
-    const stored = await sendAsk(home, caller.workspaceId, link, { requestId, from: caller.agentId, to: manager.id, text }, request, paseo);
+    const text = askMainText({ link, title: titleIn(listed, caller.workspaceId), targetTitle: title, text: request, context });
+    const stored = await sendAsk(home, caller.workspaceId, link, { requestId, from: caller.agentId, to: mainId, text }, request, paseo);
     if ("ok" in stored) return stored;
-    return answered({ linkId: link.linkId, project: target.workspaceId, managerId: manager.id, delivery: stored.delivery, openedManager: manager.opened });
+    return answered({ linkId: link.linkId, project: target.workspaceId, managerId: mainId, delivery: stored.delivery });
   };
 
   // -------------------------------------------------------------------------
@@ -660,13 +569,11 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
   // -------------------------------------------------------------------------
 
   /**
-   * The caller's side of `link`, or null when it is no party (§7.17.3): the
-   * asker, a Worker of the asking request or that request's Manager; or the
-   * answering project's Manager, or a Worker of the request that took it.
-   * Missions design §2.6: the answering side of an `ask-main` or `mission`
-   * link is the current Main of its mission, and the asking side of a
-   * `mission` link the asking mission's current Main; a `worker` link has
-   * only its two Workers.
+   * The caller's side of `link`, or null when it is no party (§7.17.3;
+   * missions design §2.6): the asker, or a Worker of the asking request; a
+   * Worker of the request that took it; the current Main of an `ask-main`
+   * link's mission, its answering side. A `worker` link has only its two
+   * Workers. A link of a retired route is refused before (ADR-053 decision 5).
    */
   const sideOf = (link: PeerLink, caller: BoundCaller, home: string): PeerSide | null => {
     if (caller.agentId === link.from.agentId) return "asker";
@@ -674,17 +581,8 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
       if (caller.workspaceId === link.from.workspaceId && caller.requestId === link.from.requestId) return "asker";
       return repoKeyOf(home, caller.workspaceId) === repoKeyOf(home, link.to.workspaceId) && link.to.requestId !== null && caller.requestId === link.to.requestId ? "answerer" : null;
     }
-    const route = routeOf(link);
-    if (route === "project") {
-      if (caller.workspaceId === link.from.workspaceId) {
-        return link.from.requestId !== null && createRequestRegistry(home, { log }).get(link.from.workspaceId, link.from.requestId)?.managerId === caller.agentId ? "asker" : null;
-      }
-      return repoKeyOf(home, caller.workspaceId) === repoKeyOf(home, link.to.workspaceId) ? "answerer" : null;
-    }
-    const mission = route === "worker" ? null : missionOfMain(home, caller);
-    if (mission === null) return null;
-    if (mission.missionId === link.missionId) return "answerer";
-    return route === "mission" && missionOfMainAgent(home, link.from.agentId)?.missionId === mission.missionId ? "asker" : null;
+    if (routeOf(link) !== "ask-main") return null;
+    return missionOfMain(home, caller)?.missionId === link.missionId ? "answerer" : null;
   };
 
   const reply = async (raw: unknown, toolCaller: ToolCaller | null): Promise<ServerToolAnswer> => {
@@ -699,10 +597,11 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
     const links = linksOf(home);
     const link = links.get(linkId);
     if (link === null) return refused(`unknown link ${linkId}; bm_peers lists this project's links. ${NOTHING}`);
+    if (isRetiredRoute(link)) return refused(retiredLinkRefusal(linkId));
     if (link.state === "closed") return refused(`link ${linkId} is closed. ${NOTHING}`);
     const side = sideOf(link, caller, home);
     if (side === null) {
-      return refused(`you are not a party to link ${linkId}: only the request that asked it, its Manager, and the project it asks write on it. ${NOTHING}`);
+      return refused(`you are not a party to link ${linkId}: only the request that asked it, the request that took it, and the Main it asks write on it. ${NOTHING}`);
     }
     // Delivery line design §9.1: the act, by default an answer from the answering side and an ask from the asker.
     const act: MessageAct = close ? "close" : (given ?? (side === "answerer" ? "answer" : "ask"));
@@ -713,7 +612,7 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
     if ("reasons" in agreements) return why(agreements.reasons);
     const paseo = paseoOf();
     if (paseo === null) return refused(NO_PASEO_DELIVERY_MESSAGE);
-    // The caller's request; the answering Manager's on a link no request took yet is the link itself (§7.17.3).
+    // The caller's request; the answering Main's on a link no request took yet is the link itself (§7.17.3).
     const requestId = caller.role === "worker" ? caller.requestId! : ((side === "asker" ? link.from.requestId : link.to.requestId) ?? link.linkId);
     // The target known now; the outbox resolves it again before the send (§7.17.4).
     const to = (side === "asker" ? (link.to.workerId ?? link.to.managerId) : link.from.agentId) ?? (await answererOf(link, paseo, home));
@@ -754,7 +653,7 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
     const main = boundAs(toolCaller, "manager");
     if (main === null) return refused(DELIVERY_NOT_BOUND_MESSAGE);
     const mission = missionOfMain(home, main);
-    return mission === null ? refused(`You are not the Main of a mission: only a Main links its Workers or asks another mission. ${NOTHING}`) : { main, mission };
+    return mission === null ? refused(`You are not the Main of a mission: only a Main links its Workers. ${NOTHING}`) : { main, mission };
   };
 
   const linkWorkers = async (raw: unknown, toolCaller: ToolCaller | null): Promise<ServerToolAnswer> => {
@@ -826,65 +725,152 @@ export function createPeerTools(deps: PeerToolDeps): PeerTools {
     return answered({ linkId: link.linkId, delivery });
   };
 
-  const askMission = async (raw: unknown, toolCaller: ToolCaller | null): Promise<ServerToolAnswer> => {
-    const home = deps.home();
-    const found = mainOf(toolCaller, home);
-    if ("ok" in found) return found;
-    const { main, mission } = found;
-    const input = withoutNulls(raw);
-    const shape = schemaIssues(faceOf("manager", "bm_ask_mission").inputSchema, input);
-    if (shape.length > 0) return fixThese("bm_ask_mission", shape);
-    const { mission: code, text, kind = "work", act = "ask", refs } = input as { mission: string; text: string; kind?: "work" | "question"; act?: MessageAct; refs?: MessageRefs };
-    // Delivery line design §9.1: a new link asks, agrees, supersedes or notes (ack); an answer or a close needs a link, on bm_peer_reply.
-    if (act === "answer" || act === "close") return fixThese("bm_ask_mission", [`input.act: ${act} is for a link that exists; use bm_peer_reply on it`]);
-    const entry = createMissionStore(home).byCode(code);
-    if (entry === null) return why([`unknown mission ${code} (bm_peers lists the missions)`]);
-    if (entry.missionId === mission.missionId) return why([`mission ${code} is your own; ask your Workers, or link them with bm_link_workers`]);
-    if (entry.state !== "open") return why([`mission ${code} is closed`]);
-    if (entry.mainId === null) return why([`mission ${code} has no Main right now; try again in a moment`]);
-    const missions = [mission.missionId, entry.missionId];
-    const invalid = [...actRefusals(act, refs), ...refsRefusals(home, refs, missions)];
-    if (invalid.length > 0) return why(invalid);
-    const agreements = act === "agree" ? agreementsOf(home, refs, missions) : [];
-    if ("reasons" in agreements) return why(agreements.reasons);
-    const paseo = paseoOf();
-    if (paseo === null) return refused(NO_PASEO_DELIVERY_MESSAGE);
-    const mainId = entry.mainId;
-    const links = linksOf(home);
-    const created = links.createLink({
-      kind,
-      route: "mission",
-      missionId: entry.missionId,
-      from: { workspaceId: main.workspaceId, requestId: null, agentId: main.agentId, role: "manager" },
-      to: { workspaceId: liveBindingOf(createBindingStore(home, { log }).list(), mainId, "manager")?.workspaceId ?? main.workspaceId, managerId: mainId },
-      text,
-    });
-    if (!created.ok) return why(created.reasons);
-    const link = created.link;
-    const message = missionAskText({ link, code: mission.code, name: mission.name, text, act, ...(refs === undefined ? {} : { refs }) });
-    const typed = { act, ...(refs === undefined ? {} : { refs }) };
-    // No asking request: the record is kept under the link id (§7.17.3).
-    const init = { requestId: link.linkId, from: main.agentId, to: mainId, text: message };
-    if (act === "ack") {
-      // Delivery line design §9.1: a note that needs no answer opens the link and starts no turn.
-      const noted = storeNoTurn(home, main.workspaceId, { kind: "peer", ...init }, (record) => void links.appendMessage(link.linkId, { recordId: record.id, workspaceId: main.workspaceId, side: "asker", agentId: main.agentId, kind: "peer", text, ...typed }));
-      if ("ok" in noted) {
-        links.closeLink(link.linkId, "asker");
-        return noted;
-      }
-      return answered({ linkId: link.linkId, mission: entry.code, mainId, delivery: "no-turn", note: noTurnEffect({ what: "Your ack", to: mainId }).sentence });
-    }
-    const stored = await sendAsk(home, main.workspaceId, link, init, text, paseo, typed);
-    if ("ok" in stored) return stored;
-    recordAgreements(home, agreements, { side: "asker", agentId: main.agentId, linkId: link.linkId });
-    return answered({ linkId: link.linkId, mission: entry.code, mainId, delivery: stored.delivery });
-  };
-
-  const runs = { bm_peers: peers, bm_ask_project: ask, bm_peer_reply: reply, bm_link_workers: linkWorkers, bm_ask_mission: askMission };
-  // A role runs only the tools it lists: a Main has no bm_ask_project (owner, 2026-10-10).
+  const runs = { bm_peers: peers, bm_ask_project: ask, bm_peer_reply: reply, bm_link_workers: linkWorkers };
+  // A role runs only the tools it lists: a Main has no bm_ask_project (owner, 2026-10-10); bm_ask_mission is retired (ADR-053).
   const toolsOf = (role: "manager" | "worker"): ServerTools => {
     const faces = boundToolFacesFor(role).filter((face) => Object.hasOwn(runs, face.name));
     return actingTools(faces, Object.fromEntries(faces.map((face) => [face.name, runs[face.name as keyof typeof runs]])), "Nothing was stored or sent");
   };
   return { manager: toolsOf("manager"), worker: toolsOf("worker") };
+}
+
+// ---------------------------------------------------------------------------
+// The retired routes (ADR-053 decision 5): links run only inside a mission.
+// ---------------------------------------------------------------------------
+
+/** Why an open record of a link of a retired route was dropped (ADR-053 decision 5). */
+export const RETIRED_LINK_REASON = "the link was closed: links run only inside a mission now";
+
+/** What each mission's Main is told, once, of its links paseo-bm closed (ADR-053 decision 5): one line per link. Pure. */
+export function retiredLinksNoticeOf(lines: readonly string[]): string {
+  return [
+    "paseo-bm closed these links of your mission: links run only inside a mission now (ADR-053), and nothing more is delivered on them.",
+    ...lines,
+    "For work or an answer from another mission, ask the owner with bm_owner_question and otherMission (its code): they send it to that mission's Main, add the repo to your mission, or say not now.",
+  ].join("\n");
+}
+
+/** What `retireLinksIn` did: the links it closed, the open records it dropped, the waits it settled. */
+export interface RetiredLinks {
+  links: PeerLink[];
+  dropped: string[];
+  settled: SettledWait[];
+}
+
+/**
+ * Closes every live link of a retired route (`retireLinks`, by paseo-bm),
+ * drops every open peer record on a link of a retired route — the ones just
+ * closed, and any an earlier close left — and settles the asking request's
+ * wait on each link closed now. Synchronous, so it runs before the outbox's
+ * resend of the run reads those records. Never throws: a failure is one log
+ * line.
+ */
+export function retireLinksIn(home: string, deps: { now?: () => Date; log?: (message: string) => void } = {}): RetiredLinks {
+  const now = deps.now ?? (() => new Date());
+  const log = deps.log ?? ((message: string) => console.warn(message));
+  const result: RetiredLinks = { links: [], dropped: [], settled: [] };
+  try {
+    result.links = createPeerLinkStore(home, { now }).retireLinks();
+    const retired = new Set(
+      createPeerLinkStore(home)
+        .list()
+        .filter((link) => isRetiredRoute(link) && link.state === "closed")
+        .map((link) => link.linkId),
+    );
+    const outbox = createOutbox(home, { now });
+    for (const workspaceId of retired.size === 0 ? [] : outbox.workspaces()) {
+      for (const record of outbox.list(workspaceId)) {
+        if (!isOpenRecord(record) || !(PEER_DELIVERY_KINDS as readonly string[]).includes(record.kind)) continue;
+        const linkId = linkIdIn(record.text);
+        if (linkId === undefined || !retired.has(linkId)) continue;
+        if (outbox.settle(workspaceId, record.id, "dropped", RETIRED_LINK_REASON)?.changed === true) result.dropped.push(record.id);
+      }
+    }
+  } catch (error) {
+    log(`[paseo-bm] could not close the links of retired routes: ${reasonOf(error)}`);
+  }
+  const at = now().toISOString();
+  for (const link of result.links) result.settled.push(...settleLinkWait(home, link, { kind: "ceiling", why: `closed by paseo-bm: ${RETIRED_LINK_REASON}` }, at, log));
+  if (result.links.length > 0 || result.dropped.length > 0) {
+    log(`[paseo-bm] closed ${result.links.length} link(s) of retired routes (${result.links.map((link) => link.linkId).join(", ") || "none"}) and dropped ${result.dropped.length} open record(s) on them.`);
+  }
+  return result;
+}
+
+/** One line per closed link, for each open mission whose Main is told of it: its asking and its answering side. Never throws. */
+function retiredLinesByMission(home: string, links: readonly PeerLink[]): Map<string, string[]> {
+  const byMission = new Map<string, string[]>();
+  const store = createMissionStore(home);
+  const codeOf = (missionId: string | null | undefined): string => (missionId == null ? "unknown" : (store.get(missionId)?.code ?? missionId));
+  const add = (missionId: string | null | undefined, line: string): void => {
+    if (missionId == null) return;
+    const lines = byMission.get(missionId) ?? [];
+    if (!lines.includes(line)) lines.push(line);
+    byMission.set(missionId, lines);
+  };
+  for (const link of links) {
+    const gist = oneLine(link.text);
+    const short = gist.length <= 160 ? gist : `${gist.slice(0, 159)}…`;
+    if (routeOf(link) === "mission") {
+      const asking = missionOfMainAgent(home, link.from.agentId)?.missionId ?? null;
+      add(asking, `- ${link.linkId}, your ask to mission ${codeOf(link.missionId)}: ${short}`);
+      add(link.missionId, `- ${link.linkId}, mission ${codeOf(asking)}'s ask to you: ${short}`);
+      continue;
+    }
+    const { asker, answerer } = missionsOfLink(home, link);
+    for (const missionId of asker) add(missionId, `- ${link.linkId}, an ask to project ${link.to.workspaceId}: ${short}`);
+    for (const missionId of answerer) add(missionId, `- ${link.linkId}, an ask from project ${link.from.workspaceId}: ${short}`);
+  }
+  return byMission;
+}
+
+export interface RetiredLinkSweepDeps {
+  /** The data folder; looked up otherwise. */
+  home?: () => string | null;
+  now?: () => Date;
+  log?: (message: string) => void;
+}
+
+export interface RetiredLinkSweep {
+  /** Once per plugin run, with the first Paseo handle: closes the links of retired routes and tells each mission's Main once. Returns the closed link ids. Never rejects. */
+  run(paseo: unknown): Promise<string[]>;
+}
+
+/**
+ * The upgrade sweep of the retired routes (ADR-053 decision 5; simplification
+ * plan §4.6): at the first Paseo handle of a run (`index.server.ts`
+ * `shareHandle`, before the outbox's resend), `retireLinksIn` closes every
+ * live `project` and `mission` link and drops their open records; then the
+ * current Main of each open mission a closed link concerned — asking or
+ * answering — gets one message (`tellMain`, from `plugin`) naming its closed
+ * links and how to ask another mission now. Idempotent: a second run finds no
+ * live link of a retired route and tells no one.
+ */
+export function createRetiredLinkSweep(deps: RetiredLinkSweepDeps = {}): RetiredLinkSweep {
+  const log = deps.log ?? ((message: string) => console.warn(message));
+  const now = deps.now ?? (() => new Date());
+  let ran = false;
+  return {
+    async run(paseo) {
+      if (ran || paseo === null || paseo === undefined) return [];
+      ran = true;
+      try {
+        const home = deps.home === undefined ? dataHome() : deps.home();
+        if (home === null) return [];
+        const retired = retireLinksIn(home, { now, log });
+        if (retired.links.length === 0) return [];
+        await releaseSettledWaits(home, retired.settled, outboxDepsOf(home, { now, log }, paseo));
+        const store = createMissionStore(home);
+        for (const [missionId, lines] of retiredLinesByMission(home, retired.links)) {
+          const mission = store.get(missionId);
+          if (mission === null || mission.state !== "open" || mission.mainId === null) continue;
+          await tellMain(missionId, missionId, retiredLinksNoticeOf(lines), { home, now: now(), log, paseo }, "plugin");
+        }
+        return retired.links.map((link) => link.linkId);
+      } catch (error) {
+        log(`[paseo-bm] the sweep of retired links failed: ${reasonOf(error)}`);
+        return [];
+      }
+    },
+  };
 }

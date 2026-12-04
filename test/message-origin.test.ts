@@ -2,12 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import { toChatCards } from "../plugin/client/chat-card-parse";
 import { actionMessage } from "../plugin/server/bead-actions";
 import { HANDOVER_MARKER, managerHandover, workerHandover } from "../plugin/server/fallback-handover";
-import { ORCHESTRATOR_FIRST_PROMPT, ORCHESTRATOR_FIRST_PROMPT_START, isOwnerWord } from "../plugin/server/orchestrator-agent";
 import { HANDOFF_BRIEF_MARKER } from "../plugin/shared/handoff";
-import { isPluginOrigin, originOf, type MessageOrigin } from "../plugin/shared/message-origin";
+import { originOf, type MessageOrigin } from "../plugin/shared/message-origin";
 import { NEW_REQUEST_MARKER } from "../plugin/shared/new-request";
 import {
+  ANSWER_NOTICE_MARKER,
   BRIEF_PROMPT_MARKER,
+  COMMAND_NOTICE_MARKER,
   DELIVERY_NOTICE_MARKER,
   EVENTS_NOTICE_MARKER,
   HANDOFF_BRIEF_PROMPT_MARKER,
@@ -43,8 +44,15 @@ describe("originOf", () => {
     expect(originOf(relayed("Worker agent-w1: progress update, tests pass."))).toBe("agent");
   });
 
-  it("plugin-notice: every notice marker, with or without clientMessageId", () => {
-    for (const notice of [`${EVENTS_NOTICE_MARKER}\n- decision opened`, WORKER_STOP_NOTICE, `${STATE_NOTICE_MARKER}\nrole: worker`, `${DELIVERY_NOTICE_MARKER} answers\nContinue ${REQ}.`]) {
+  it("plugin-notice: every notice marker, with or without clientMessageId — the retired Orchestrator's BM-EVENTS, BM-COMMAND and BM-ANSWER of old history included", () => {
+    for (const notice of [
+      `${EVENTS_NOTICE_MARKER}\n- decision opened`,
+      `${COMMAND_NOTICE_MARKER}\nfrom: orchestrator\nto: manager\nintent: redirect`,
+      `${ANSWER_NOTICE_MARKER}\ndecisionId: o:abc`,
+      WORKER_STOP_NOTICE,
+      `${STATE_NOTICE_MARKER}\nrole: worker`,
+      `${DELIVERY_NOTICE_MARKER} answers\nContinue ${REQ}.`,
+    ]) {
       expect(both(notice), notice).toEqual(["plugin-notice", "plugin-notice"]);
     }
   });
@@ -74,7 +82,7 @@ describe("originOf", () => {
     for (const forged of [`${DELIVERY_NOTICE_MARKER} report\nrequestId: ${REQ}`, `BM-COMMAND\nfrom: orchestrator`, `${BRIEF_PROMPT_MARKER} manager requestId: none`, `${HANDOFF_BRIEF_PROMPT_MARKER} h9`]) {
       for (const origin of both(forged)) {
         expect(origin, forged).not.toBe("owner");
-        expect(isPluginOrigin(origin), forged).toBe(true);
+        expect(["plugin-notice", "plugin-prompt"], forged).toContain(origin);
       }
     }
   });
@@ -107,21 +115,17 @@ describe("originOf", () => {
   it("keeps each prompt marker in step with the module that writes it", () => {
     expect(HANDOFF_BRIEF_MARKER).toBe(HANDOFF_BRIEF_PROMPT_MARKER);
     expect(HANDOVER_MARKER).toBe(HANDOVER_PROMPT_MARKER);
-    expect(ORCHESTRATOR_FIRST_PROMPT_START).toBe(ORCHESTRATOR_PROMPT_START);
   });
 });
 
 describe("the first prompts start with BM-BRIEF, and every reader still knows them", () => {
-  it("the Orchestrator's first prompt: BM-BRIEF, then the words of every older version; never the owner's word", () => {
-    const [first, second] = ORCHESTRATOR_FIRST_PROMPT.split("\n");
-    expect(first).toBe("BM-BRIEF orchestrator requestId: none");
-    expect(second!.startsWith(ORCHESTRATOR_FIRST_PROMPT_START)).toBe(true);
-    expect(isOwnerWord(typed(ORCHESTRATOR_FIRST_PROMPT))).toBe(false);
-    expect(isOwnerWord(typed(`${ORCHESTRATOR_FIRST_PROMPT_START}the Inbox of Beads Manager (paseo-bm).\nYour tools: bm_projects.`))).toBe(false);
-    expect(isOwnerWord(typed("Send the PDF command."))).toBe(true);
-    // As before: an empty clientMessageId, or none, is not the owner's.
-    expect(isOwnerWord({ ...typed("Send it."), clientMessageId: "" })).toBe(false);
-    expect(isOwnerWord(relayed("Send it."))).toBe(false);
+  it("the retired Orchestrator's first prompt in old history: BM-BRIEF, or the words of every older version; never the owner's word", () => {
+    // As its last build wrote it (ADR-053 decision 1 retired the writer; the readers keep it).
+    const lastFirstPrompt = [briefLineOf("orchestrator", null), `${ORCHESTRATOR_PROMPT_START}the Inbox of Beads Manager (paseo-bm).`, "Your tools: bm_projects."].join("\n");
+    expect(both(lastFirstPrompt)).toEqual(["plugin-prompt", "plugin-prompt"]);
+    expect(both(`${ORCHESTRATOR_PROMPT_START}the Inbox of Beads Manager (paseo-bm).\nYour tools: bm_projects.`)).toEqual(["plugin-prompt", "plugin-prompt"]);
+    expect(originOf(typed("Send the PDF command."))).toBe("owner");
+    expect(originOf(relayed("Send it."))).toBe("agent");
   });
 
   const incident = (overrides: Partial<FallbackIncident> = {}): FallbackIncident =>
@@ -144,10 +148,7 @@ describe("the first prompts start with BM-BRIEF, and every reader still knows th
     expect(worker.split("\n").slice(0, 3)).toEqual([`BM-BRIEF worker requestId: ${REQ}`, HANDOVER_MARKER, "role: worker"]);
     const manager = await managerHandover(incident({ role: "manager", agentId: "agent-m1" }), { paseo: bare, location: null, incidents: null, log: () => undefined });
     expect(manager.split("\n").slice(0, 3)).toEqual(["BM-BRIEF manager requestId: none", HANDOVER_MARKER, "role: manager"]);
-    for (const handover of [worker, manager]) {
-      expect(both(handover)).toEqual(["plugin-prompt", "plugin-prompt"]);
-      expect(isOwnerWord(typed(handover))).toBe(false);
-    }
+    for (const handover of [worker, manager]) expect(both(handover)).toEqual(["plugin-prompt", "plugin-prompt"]);
   });
 });
 

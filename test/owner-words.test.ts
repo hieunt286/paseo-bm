@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAlertStore } from "../plugin/server/alert-store";
-import { sendCommand } from "../plugin/server/command-send";
-import { createNoticeQueue, type NoticeCallbacks, type NoticePaseo, type EnqueueOptions, type NoticeOutcome } from "../plugin/server/notice-queue";
+import { createNoticeQueue, type NoticePaseo } from "../plugin/server/notice-queue";
 import { createOutbox, storeAndDeliver } from "../plugin/server/outbox";
-import { clearTurnReplacedAlert, isOwnerWords, turnReplacedKindOf, turnReplacedSignalOf } from "../plugin/server/owner-words";
+import { clearTurnReplacedAlert, isOwnerWords, turnReplacedSignalOf } from "../plugin/server/owner-words";
 import { clearRequestRegistryCache } from "../plugin/server/request-registry";
 import { deliveryOf } from "../plugin/server/tool-kit";
 import { dataFolder, removeDataFolders } from "./helpers/data-folder";
@@ -119,66 +118,5 @@ describe("the outbox: a bm_tell_worker with now: true", () => {
     // The request's end clears it.
     clearTurnReplacedAlert(home, WS, "wrk");
     expect(createAlertStore(home).list({ open: true })).toEqual([]);
-  });
-});
-
-describe("sendCommand: the owner's chosen option to a Worker", () => {
-  const command = { from: "orchestrator" as const, via: "tab" as const, to: "worker" as const, requestId: REQ, re: "Owner's choice", body: "Use option B.", intent: "answer" as const };
-
-  /** A queue that steers every `steer` notice, replacing the turn when told. */
-  const steeringQueue = (replaced: boolean) =>
-    vi.fn(async (_target: string, kind: string, _text: string, _paseo?: NoticePaseo, callbacks?: NoticeCallbacks, options?: EnqueueOptions): Promise<NoticeOutcome> => {
-      if (options?.steer !== true) return "sent";
-      callbacks?.onSteered?.(_target, kind, { at: T0.toISOString(), messageId: "m", replaced, turnBefore: "turn-1", turnAfter: replaced ? "turn-2" : "turn-1" });
-      callbacks?.onSent?.(_target, kind);
-      return replaced ? "turn-replaced" : "steered";
-    });
-
-  const send = (home: string, enqueue: ReturnType<typeof steeringQueue>, steer: boolean) =>
-    sendCommand({
-      home,
-      now: T0,
-      paseo: { agents: { ref: () => ({ refresh: async () => null, send: async () => {} }) } },
-      workspaceId: WS,
-      command,
-      targetId: "wrk",
-      copyTo: "mgr",
-      backstop: false,
-      loopGuard: "count",
-      intervention: null,
-      queue: { enqueue },
-      store: { newId: () => "cmd-1" },
-      redactEnv: {},
-      ...(steer ? { steer: true } : {}),
-      log: () => {},
-    });
-
-  it("is steered: sent, steer steered, and nothing is reported", async () => {
-    const home = dataFolder();
-    const enqueue = steeringQueue(false);
-    const result = await send(home, enqueue, true);
-    expect(result).toMatchObject({ ok: true, outcome: "sent", steer: "steered", copy: "sent" });
-    expect(enqueue.mock.calls[0]![5]).toEqual({ wake: true, steer: true });
-    expect(enqueue.mock.calls.map((call) => call[1])).not.toContain(turnReplacedKindOf("wrk"));
-    expect(createAlertStore(home).list({ open: true })).toEqual([]);
-  });
-
-  it("a replaced turn: steer replaced, the Main told and the owner's Inbox alerted", async () => {
-    const home = dataFolder();
-    const enqueue = steeringQueue(true);
-    const result = await send(home, enqueue, true);
-    expect(result).toMatchObject({ ok: true, outcome: "sent", steer: "replaced" });
-    const signal = enqueue.mock.calls.find((call) => call[1] === turnReplacedKindOf("wrk"))!;
-    expect(signal[0]).toBe("mgr");
-    expect(signal[2].split("\n")[0]).toBe("BM-SIGNAL replaced");
-    expect(createAlertStore(home).list({ open: true }).map((alert) => [alert.kind, alert.subject])).toEqual([["turn-replaced", "wrk"]]);
-  });
-
-  it("without steer goes as before: no steer option, no steer field", async () => {
-    const home = dataFolder();
-    const enqueue = steeringQueue(true);
-    const result = await send(home, enqueue, false);
-    expect(result.ok && result.steer).toBe(undefined);
-    expect(enqueue.mock.calls[0]![5]).toEqual({ wake: true });
   });
 });

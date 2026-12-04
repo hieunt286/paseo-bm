@@ -14,47 +14,26 @@ import {
 import type { DashboardPaseo } from "../plugin/server/paseo-directory";
 import { fakePaseo } from "./helpers/fake-paseo";
 import {
-  BEAD_ACTIONS_NOTE,
-  BOARD_ORDER,
-  BOARD_SHORT_TITLES,
-  EMPTY_FILTER,
   actionSpec,
-  beadFacts,
-  beadHeadLine,
-  beadRowMeta,
-  boardBucket,
-  boardColumns,
-  featureOf,
-  activeFilters,
-  previewValues,
   sortBeads,
   actionsFor,
   beadActionResults,
   beadEmphasis,
   beadResultKey,
   emphasisTone,
-  closedBeadsVisibility,
-  defaultKanbanBucket,
-  doneText,
-  kanbanColumns,
-  kanbanLayout,
-  visibleKanbanBucket,
-  beadsOverview,
-  facetsOf,
-  filterBeads,
   statusBadge,
   statusBucket,
-  toggle,
   workSummary,
-} from "../plugin/client/beads-model";
-import { TRACE_STORE_SCHEMA_VERSION, type BeadRow, type BeadStats } from "../plugin/shared/contracts";
+} from "../plugin/client/bead-row-model";
+import { TRACE_STORE_SCHEMA_VERSION, type BeadRow } from "../plugin/shared/contracts";
 import { localTimeText } from "../plugin/client/format";
-import { allNodes, pressables, renderTree, textOf, texts } from "./helpers/element-tree";
-import { dashboardStyles } from "../plugin/client/styles";
 
 /**
- * The Beads screen (design delta 20260916-beads-screen): list, detail, five
- * overview sections, filters, and three actions that go to the Manager.
+ * Beads read for the screens (design delta 20260916-beads-screen): the server's
+ * list, detail and three actions that go to the Manager, and what a bead row
+ * says and offers (`bead-row-model.ts`) — the rows of a mission's beads and of
+ * "Beads in this chat". The Beads board, its overview, filters and columns are
+ * retired (ADR-053 decision 8).
  */
 let workspace: string;
 const WS = "wks_beads";
@@ -259,13 +238,13 @@ describe("workspaces.overview", () => {
         workspaceId: WS,
         beads: { total: 4, inProgress: 1, blocked: 2, ready: 0 },
         runningWorkers: 1,
-        runningAgents: { manager: 0, worker: 1, reviewer: 1, orchestrator: 0 },
+        runningAgents: { manager: 0, worker: 1, reviewer: 1 },
       },
       {
         workspaceId: "wks_nobeads",
         beads: null,
         runningWorkers: 1,
-        runningAgents: { manager: 1, worker: 1, reviewer: 0, orchestrator: 0 },
+        runningAgents: { manager: 1, worker: 1, reviewer: 0 },
       },
     ]);
   });
@@ -279,7 +258,7 @@ describe("workspaces.overview", () => {
     const { paseo } = daemonWith({ agents: [{ id: "r1", workspaceId: WS, status: "running", provider: "bm-reviewer", labels: { "bm.role": "reviewer" } }] });
     const { workspaces } = await handleWorkspacesOverview(paseo);
     const row = workspaces[0]!;
-    expect(row.runningAgents).toEqual({ manager: 0, worker: 0, reviewer: 1, orchestrator: 0 });
+    expect(row.runningAgents).toEqual({ manager: 0, worker: 0, reviewer: 1 });
     const total = row.runningAgents.manager + row.runningAgents.worker + row.runningAgents.reviewer;
     expect(total).toBeGreaterThan(0);
     // `runningWorkers` keeps its old meaning, which is exactly why it cannot
@@ -287,7 +266,7 @@ describe("workspaces.overview", () => {
     expect(row.runningWorkers).toBe(0);
   });
 
-  it("counts a running Orchestrator assessment as a paseo-bm agent, by its label or its provider (orchestrator design §3.2)", async () => {
+  it("counts no retired Orchestrator, running or not, by its label or its provider (ADR-053 decision 1)", async () => {
     const { paseo } = daemonWith({
       agents: [
         { id: "o1", workspaceId: WS, status: "running", provider: "bm-orchestrator", labels: { "bm.role": "orchestrator" } },
@@ -296,77 +275,13 @@ describe("workspaces.overview", () => {
       ],
     });
     const { workspaces } = await handleWorkspacesOverview(paseo);
-    expect(workspaces[0]!.runningAgents).toEqual({ manager: 0, worker: 0, reviewer: 0, orchestrator: 2 });
+    expect(workspaces[0]!.runningAgents).toEqual({ manager: 0, worker: 0, reviewer: 0 });
     expect(workspaces[0]!.runningWorkers).toBe(0);
   });
 });
 
-describe("the five overview sections", () => {
+describe("sorting and buckets", () => {
   const rows = (): BeadRow[] => listBeadRows(workspace);
-  const stats: BeadStats = {
-    total: 4, open: 2, inProgress: 1, blocked: 2, closed: 1, ready: 0,
-    readAt: "", source: "", skippedLines: 0, present: true,
-  };
-
-  it("summarises status, progress, type, priority and time", () => {
-    const view = beadsOverview(rows(), stats, new Date("2026-09-16T12:00:00.000Z"));
-    expect(view.status.map((card) => [card.label, card.value])).toEqual([
-      ["Total", "4"], ["Ready", "0"], ["In progress", "1"], ["Blocked", "2"], ["Closed", "1"],
-    ]);
-    // The epic is not work: 1 of 3.
-    expect(view.progress).toMatchObject({ closed: 1, total: 3 });
-    expect(view.progress.label).toContain("33% done");
-    expect(view.byType.map((bar) => [bar.label, bar.value])).toEqual([["task", 2], ["epic", 1], ["bug", 1]]);
-    expect(view.byPriority.map((bar) => bar.label)).toEqual(["P1", "P2"]);
-    const timing = Object.fromEntries(view.timing.map((card) => [card.label, card.value]));
-    expect(timing["Median time to close"]).toBe("2 d");
-    expect(timing["Longest in progress"]).toBe("1 d 2 h");
-    // Last updated six days ago: not stale yet.
-    expect(timing["Stale"]).toBe("0");
-    const later = beadsOverview(rows(), stats, new Date("2026-09-18T12:00:00.000Z"));
-    expect(later.timing.find((card) => card.label === "Stale")?.value).toBe("2");
-  });
-});
-
-describe("filters", () => {
-  const rows = (): BeadRow[] => listBeadRows(workspace);
-
-  it("offers status, type, priority and label facets with counts", () => {
-    const facets = facetsOf(rows());
-    expect(facets.statuses).toEqual([
-      { value: "in_progress", count: 1 },
-      { value: "blocked", count: 2 },
-      { value: "closed", count: 1 },
-    ]);
-    expect(facets.types).toEqual([
-      { value: "task", count: 2 },
-      { value: "bug", count: 1 },
-      { value: "epic", count: 1 },
-    ]);
-    // Every bead is feature:demo, so that group cannot narrow anything and is hidden.
-    expect(facets.labelGroups).toEqual([{ category: "wp", values: [{ value: "wp:wp-2", count: 1 }], selected: 0 }]);
-  });
-
-  it("counts each facet against the other active filters and hides values that would show nothing", () => {
-    const facets = facetsOf(rows(), { ...EMPTY_FILTER, types: new Set(["bug"]) });
-    // Only the bug is left, so only its status and priority remain offered…
-    expect(facets.statuses).toEqual([{ value: "blocked", count: 1 }]);
-    expect(facets.priorities).toEqual([{ value: "P1", count: 1 }]);
-    // …while the type facet still shows every type, counted without itself.
-    expect(facets.types.map((entry) => entry.value)).toEqual(["task", "bug", "epic"]);
-  });
-
-  it("previews five label values, keeps selected ones visible, and lists active filters", () => {
-    const values = Array.from({ length: 9 }, (_, index) => ({ value: `wp:wp-${index}`, count: 9 - index }));
-    const preview = previewValues(values, new Set(["wp:wp-8"]), false);
-    expect(preview.shown.map((entry) => entry.value)).toEqual(["wp:wp-8", "wp:wp-0", "wp:wp-1", "wp:wp-2", "wp:wp-3"]);
-    expect(preview.hidden).toBe(4);
-    expect(previewValues(values, new Set(), true).hidden).toBe(0);
-    expect(activeFilters({ ...EMPTY_FILTER, types: new Set(["bug"]), labels: new Set(["wp:wp-2"]) })).toEqual([
-      { facet: "types", value: "bug" },
-      { facet: "labels", value: "wp:wp-2" },
-    ]);
-  });
 
   it("sorts newest first, flips direction, and keeps missing values last", () => {
     const all = rows();
@@ -376,16 +291,8 @@ describe("filters", () => {
     expect(sortBeads(all, "priority").map((row) => row.id)).toEqual(["demo-b", "demo-epic", "demo-a", "demo-c"]);
   });
 
-  it("ORs within a facet and ANDs across facets, with text search", () => {
-    const all = rows();
-    expect(filterBeads(all, EMPTY_FILTER)).toHaveLength(4);
-    const byStatus = { ...EMPTY_FILTER, statuses: new Set(["closed", "in_progress"]) };
-    expect(filterBeads(all, byStatus).map((row) => row.id).sort()).toEqual(["demo-a", "demo-c"]);
-    expect(filterBeads(all, { ...byStatus, types: new Set(["bug"]) })).toEqual([]);
-    expect(filterBeads(all, { ...EMPTY_FILTER, labels: new Set(["wp:wp-2"]) }).map((row) => row.id)).toEqual(["demo-b"]);
-    expect(filterBeads(all, { ...EMPTY_FILTER, text: "blocked ONE" }).map((row) => row.id)).toEqual(["demo-b"]);
-    expect(statusBucket(all.find((row) => row.id === "demo-b")!)).toBe("blocked");
-    expect([...toggle(new Set(["a"]), "a")]).toEqual([]);
+  it("puts an open bead that is not ready among the blocked", () => {
+    expect(statusBucket(rows().find((row) => row.id === "demo-b")!)).toBe("blocked");
   });
 });
 
@@ -395,6 +302,7 @@ describe("action wording", () => {
     expect(actionsFor({ status: "open" })).toEqual(["implement", "close", "delete"]);
     expect(actionSpec("delete", { id: "x", status: "open" }).danger).toBe(true);
     expect(actionSpec("implement", { id: "x", status: "open" }).body).toContain("uses model quota");
+    expect(actionsFor({ status: "open" }).map((action) => actionSpec(action, { id: "x", status: "open" }).label)).toEqual(["Ask Manager to implement", "Close…", "Delete…"]);
   });
 });
 
@@ -467,107 +375,7 @@ describe("a bead says its status in words and contrast, never in a hue (delta 20
   });
 });
 
-describe("the Beads board: one column per status, closed beads behind the eye (delta 20260925 §3.1)", () => {
-  // `closedBeadsVisibility` lives for the whole test run, like an app session:
-  // put it back after each case, so a failing assertion cannot leak into the
-  // next one (delta 20260918f S11). Its default is `false` since Work
-  // (experience concept §4.2: Closed hidden by default).
-  afterEach(() => {
-    closedBeadsVisibility.set(false);
-  });
-
-  // Only status and readiness decide a column; the rest of a row is not read.
-  const row = (id: string, status: string, ready = false) => ({ id, status, ready }) as unknown as BeadRow;
-  const sorted = [
-    row("r1", "open", true),
-    row("c1", "closed"),
-    row("p1", "in_progress"),
-    row("b1", "open", false),
-    row("r2", "open", true),
-    row("p2", "in_progress"),
-    row("b2", "blocked"),
-    row("c2", "closed"),
-  ];
-
-  it("puts work in progress first, then ready, blocked and closed, keeping the sort inside each column", () => {
-    const { columns, visible, closed } = kanbanColumns(sorted, { showClosed: true });
-    expect(columns.map((column) => [column.bucket, column.label, column.total, column.beads.map((bead) => bead.id)])).toEqual([
-      ["in_progress", "In progress", 2, ["p1", "p2"]],
-      ["ready", "Ready", 2, ["r1", "r2"]],
-      ["blocked", "Blocked", 2, ["b1", "b2"]],
-      ["closed", "Closed", 2, ["c1", "c2"]],
-    ]);
-    expect({ visible, closed }).toEqual({ visible: 8, closed: 2 });
-  });
-
-  it("keeps an empty column, with its own words, so the board does not jump when a filter changes", () => {
-    const { columns } = kanbanColumns([row("p1", "in_progress")], { showClosed: true });
-    expect(columns.map((column) => [column.bucket, column.total, column.empty !== ""])).toEqual([
-      ["in_progress", 1, true],
-      ["ready", 0, true],
-      ["blocked", 0, true],
-      ["closed", 0, true],
-    ]);
-  });
-
-  it("drops only the Closed column while closed beads are hidden, still counting them", () => {
-    const hidden = kanbanColumns(sorted, { showClosed: false });
-    expect(hidden.columns.map((column) => column.bucket)).toEqual(["in_progress", "ready", "blocked"]);
-    expect({ visible: hidden.visible, closed: hidden.closed }).toEqual({ visible: 6, closed: 2 });
-    expect(kanbanColumns([row("c1", "closed")], { showClosed: false }).visible).toBe(0);
-  });
-
-  it("spends the row limit per column, so a long Closed column cannot eat the room of In progress", () => {
-    const one = kanbanColumns(sorted, { showClosed: true, limit: 1 });
-    expect(one.columns.map((column) => [column.bucket, column.total, column.beads.map((bead) => bead.id), column.hidden])).toEqual([
-      ["in_progress", 2, ["p1"], 1],
-      ["ready", 2, ["r1"], 1],
-      ["blocked", 2, ["b1"], 1],
-      ["closed", 2, ["c1"], 1],
-    ]);
-    // No whole-board number: each column says its own "+N more".
-    expect(one.columns.reduce((sum, column) => sum + column.hidden, 0)).toBe(4);
-  });
-
-  it("picks the shape from the measured width, and follows the host when nothing was measured", () => {
-    expect(kanbanLayout(null, true, 4)).toEqual({ mode: "tabs", perRow: 1 });
-    expect(kanbanLayout(null, false, 4)).toEqual({ mode: "columns", perRow: 4 });
-    expect(kanbanLayout(360, false, 4)).toEqual({ mode: "tabs", perRow: 1 });
-    expect(kanbanLayout(519, false, 4)).toEqual({ mode: "tabs", perRow: 1 });
-    expect(kanbanLayout(520, false, 4)).toEqual({ mode: "columns", perRow: 2 });
-    expect(kanbanLayout(800, false, 4)).toEqual({ mode: "columns", perRow: 3 });
-    expect(kanbanLayout(1200, false, 4)).toEqual({ mode: "columns", perRow: 4 });
-    // Never more columns than there are, and never zero of them.
-    expect(kanbanLayout(1200, false, 3)).toEqual({ mode: "columns", perRow: 3 });
-    expect(kanbanLayout(1200, false, 0)).toEqual({ mode: "columns", perRow: 1 });
-  });
-
-  it("opens a narrow screen on the first column that has a bead, and goes back there when that column is gone", () => {
-    const { columns } = kanbanColumns([row("r1", "open", true), row("c1", "closed")], { showClosed: true });
-    expect(defaultKanbanBucket(columns)).toBe("ready");
-    expect(visibleKanbanBucket(columns, "closed")).toBe("closed");
-    // The user was on Closed and pressed the eye: that column no longer exists.
-    const { columns: withoutClosed } = kanbanColumns([row("r1", "open", true), row("c1", "closed")], { showClosed: false });
-    expect(visibleKanbanBucket(withoutClosed, "closed")).toBe("ready");
-    expect(visibleKanbanBucket(withoutClosed, null)).toBe("ready");
-    // Nothing anywhere: the first column of the board, not a crash.
-    expect(defaultKanbanBucket(kanbanColumns([], { showClosed: true }).columns)).toBe("in_progress");
-  });
-
-  it("hides closed beads by default and remembers the choice for the session", () => {
-    expect(closedBeadsVisibility.get()).toBe(false);
-    const heard = vi.fn();
-    const stop = closedBeadsVisibility.subscribe(heard);
-    closedBeadsVisibility.set(true);
-    expect(heard).toHaveBeenCalledTimes(1);
-    expect(closedBeadsVisibility.get()).toBe(true);
-    stop();
-    closedBeadsVisibility.set(false);
-    expect(heard).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("what an action on a bead reported survives the bead changing column (delta 20260925 §3.1, F9 of 20260918f)", () => {
+describe("what an action on a bead reported survives its row being built again (delta 20260925 §3.1, F9 of 20260918f)", () => {
   const key = (beadId: string, workspaceId = "wks_1") => beadResultKey(workspaceId, beadId);
 
   afterEach(() => {
@@ -605,189 +413,5 @@ describe("what an action on a bead reported survives the bead changing column (d
     beadActionResults.clear(key("p1"));
     expect(heard).toHaveBeenCalledTimes(2);
     stop();
-  });
-});
-
-describe("done / total at the top of the Beads screen (delta 20260918e, Q11)", () => {
-  const row = (id: string, issueType: string, status: string) =>
-    ({ id, issueType, status, ready: false, priority: 2, createdAt: null, updatedAt: null, closedAt: null, work: null, labels: [] }) as unknown as BeadRow;
-  const stats: BeadStats = {
-    total: 5, open: 2, inProgress: 0, blocked: 0, closed: 3, ready: 2,
-    readAt: "", source: "", skippedLines: 0, present: true,
-  };
-
-  it("counts closed beads over all beads, leaving epics out like the Progress card", () => {
-    const beads = [row("t1", "task", "closed"), row("t2", "bug", "closed"), row("t3", "task", "open"), row("e1", "epic", "closed"), row("e2", "epic", "open")];
-    const done = doneText(beadsOverview(beads, stats, new Date("2026-09-18T12:00:00.000Z")).progress);
-    expect(done).toEqual({ text: "✓ 2 / 3 done", label: "2 of 3 beads done, epics not counted" });
-  });
-
-  it("writes the figure the same way for any counts", () => {
-    expect(doneText({ closed: 12, total: 40 })).toEqual({ text: "✓ 12 / 40 done", label: "12 of 40 beads done, epics not counted" });
-  });
-});
-
-// ---------------------------------------------------------------------------
-// The board as the approved ProjectBeads artboard draws it (change-014 fidelity pass).
-// ---------------------------------------------------------------------------
-
-// The root tsconfig has no `jsx`, so the .tsx module loads through a non-literal specifier.
-const screenPath = "../plugin/client/beads-screen.tsx";
-type Component = (props: Record<string, unknown>) => unknown;
-const { BoardBeadRow, BoardColumnView, ShowClosedToggle, PhoneBeadActions } = (await import(screenPath)) as Record<
-  "BoardBeadRow" | "BoardColumnView" | "ShowClosedToggle" | "PhoneBeadActions",
-  Component
->;
-const theme = { colors: new Proxy({}, { get: (_target, key) => `#${String(key)}` }) };
-
-describe("the board as the artboard draws it: In progress · Ready · Open epics · Deferred, Blocked when one is, Closed while shown", () => {
-  const NOW = new Date("2026-10-01T12:00:00.000Z");
-  const full = (id: string, overrides: Partial<BeadRow> = {}): BeadRow => ({
-    id,
-    title: `Bead ${id}`,
-    status: "open",
-    issueType: "task",
-    priority: 1,
-    labels: [],
-    createdAt: "2026-09-30T10:00:00.000Z",
-    updatedAt: "2026-09-30T10:00:00.000Z",
-    closedAt: null,
-    ready: true,
-    parentId: null,
-    work: null,
-    ...overrides,
-  });
-  const epic = full("e1", { issueType: "epic", ready: false, labels: ["feature:site"] });
-  const beads = [
-    full("r1", { labels: ["feature:site", "area:verify"], parentId: "e1" }),
-    epic,
-    full("d1", { status: "deferred", ready: false, parentId: "e1" }),
-    full("c1", { status: "closed", closedAt: "2026-10-01T09:00:00.000Z", parentId: "e1" }),
-    full("p1", { status: "in_progress", ready: false }),
-  ];
-
-  it("puts each bead in its column, keeps the four columns even when empty, and adds Blocked only when a bead is blocked", () => {
-    expect(boardBucket(epic)).toBe("open_epics");
-    expect(boardBucket(full("x", { status: "blocked" }))).toBe("blocked");
-    expect(boardBucket(full("x", { ready: false }))).toBe("blocked");
-    const hidden = boardColumns(beads, { showClosed: false });
-    expect(hidden.columns.map((column) => [column.title, column.total])).toEqual([
-      ["In progress", 1],
-      ["Ready", 1],
-      ["Open epics", 1],
-      ["Deferred", 1],
-    ]);
-    expect([hidden.visible, hidden.closed]).toEqual([4, 1]);
-    const shown = boardColumns([...beads, full("b1", { ready: false })], { showClosed: true });
-    expect(shown.columns.map((column) => column.title)).toEqual(["In progress", "Ready", "Open epics", "Deferred", "Blocked", "Closed"]);
-    expect(boardColumns([], { showClosed: false }).columns.map((column) => column.total)).toEqual([0, 0, 0, 0]);
-  });
-
-  it("writes a row's meta: an epic's children, a closed bead's time, else priority, type and its first label that is not a feature", () => {
-    expect(beadRowMeta(epic, beads, NOW)).toBe("epic · 1 / 3");
-    expect(beadRowMeta(beads[0]!, beads, NOW)).toBe("P1 · task · area:verify");
-    expect(beadRowMeta(beads[3]!, beads, NOW)).toBe(`closed ${localTimeText(new Date("2026-10-01T09:00:00.000Z"), NOW)}`);
-    expect(beadRowMeta(beads[4]!, beads, NOW)).toBe("In progress · no Worker recorded on it");
-  });
-
-  it("gives the detail its head line and Status · Feature · Parent · Worker", () => {
-    expect(beadHeadLine(beads[0]!)).toBe("r1 · task · P1");
-    expect(beadFacts(beads[0]!, beads, NOW)).toEqual([
-      { key: "Status", value: "Ready", mono: false },
-      { key: "Feature", value: "site", mono: true },
-      { key: "Parent", value: "e1", mono: true },
-      { key: "Worker", value: "none yet", mono: false },
-    ]);
-    expect(beadFacts(epic, beads, NOW)[0]!.value).toBe("Open · 1 of 3 children closed");
-    expect(beadFacts(beads[2]!, beads, NOW)[0]!.value).toBe("Deferred");
-    expect(featureOf(full("x"))).toBeNull();
-  });
-
-  it("labels the actions as the artboard does, and says every action asks first", () => {
-    expect(actionsFor({ status: "open" }).map((action) => actionSpec(action, { id: "x", status: "open" }).label)).toEqual(["Ask Manager to implement", "Close…", "Delete…"]);
-    expect(BEAD_ACTIONS_NOTE).toBe("Every action asks first, then goes to this project's Manager. This screen never writes the bead store.");
-  });
-
-  it("draws a row as id, title and meta, the selected one on surface2 with the accent bar", () => {
-    const onSelect = vi.fn();
-    for (const selected of [true, false]) {
-      const tree = renderTree(BoardBeadRow({ bead: beads[0]!, meta: "P1 · task", selected, onSelect, theme }));
-      const [press] = pressables(tree);
-      expect(texts(tree)).toEqual(["r1", "Bead r1", "P1 · task"]);
-      expect(press!.props.accessibilityState).toEqual({ selected });
-      expect(JSON.stringify(press!.props.style)).toContain(selected ? "#surface2" : "transparent");
-      expect(JSON.stringify(tree).includes("#accent")).toBe(selected);
-      (press!.props.onPress as () => void)();
-    }
-    expect(onSelect).toHaveBeenCalledTimes(2);
-  });
-
-  it("heads a column with its title and count, and says Nothing here when empty", () => {
-    const [ready] = boardColumns([beads[0]!], { showClosed: false }).columns.filter((column) => column.bucket === "ready");
-    const tree = renderTree(BoardColumnView({ column: ready, renderBead: (bead: BeadRow) => bead.id, last: false, theme }));
-    expect(texts(tree)).toEqual(["Ready", "1"]);
-    expect(JSON.stringify(tree)).toContain("r1");
-    const [empty] = boardColumns([], { showClosed: false }).columns;
-    expect(texts(renderTree(BoardColumnView({ column: empty, renderBead: () => null, last: true, theme })))).toEqual(["In progress", "0", "Nothing here"]);
-  });
-
-  it("draws Show closed as a checkbox that says how many beads are closed", () => {
-    const onToggle = vi.fn();
-    const tree = renderTree(ShowClosedToggle({ on: true, count: 43, onToggle, theme }));
-    const [press] = pressables(tree);
-    expect(press!.props).toMatchObject({ accessibilityRole: "checkbox", accessibilityState: { checked: true }, accessibilityLabel: "Show closed beads (43)" });
-    expect(texts(tree)).toContain("Show closed (43)");
-    (press!.props.onPress as () => void)();
-    expect(onToggle).toHaveBeenCalled();
-  });
-});
-
-describe("the board on a phone (the MobileBeads artboard)", () => {
-  const bead = (overrides: Partial<BeadRow> = {}): BeadRow => ({
-    id: "r1",
-    title: "Bead r1",
-    status: "open",
-    issueType: "task",
-    priority: 1,
-    labels: [],
-    createdAt: null,
-    updatedAt: null,
-    closedAt: null,
-    ready: true,
-    parentId: null,
-    work: null,
-    ...overrides,
-  });
-  const styles = dashboardStyles(theme as never, true);
-  const noop = () => undefined;
-
-  it("names the columns short for one row of equal cells", () => {
-    expect(BOARD_ORDER.map((bucket) => BOARD_SHORT_TITLES[bucket])).toEqual(["In progress", "Ready", "Epics", "Deferred", "Blocked", "Closed"]);
-  });
-
-  it("draws a row padded 12/14 with a 14px title, and Show closed without its count (still read aloud)", () => {
-    const tree = renderTree(BoardBeadRow({ bead: bead(), meta: "P1 · task", selected: false, onSelect: noop, theme, compact: true }));
-    expect(pressables(tree)[0]!.props.style).toMatchObject({ paddingVertical: 12, paddingHorizontal: 14 });
-    expect(allNodes(tree).find((node) => node.type === "Text" && textOf(node) === "Bead r1")!.props.style).toMatchObject({ fontSize: 14 });
-    const toggle = renderTree(ShowClosedToggle({ on: false, count: 43, onToggle: noop, theme, compact: true }));
-    expect(texts(toggle)).toEqual(["Show closed"]);
-    expect(pressables(toggle)[0]!.props.accessibilityLabel).toBe("Show closed beads (43)");
-  });
-
-  it("puts Ask Manager to implement across the width, then Close… and Delete… as two equal cells; each asks first", () => {
-    const ask = vi.fn();
-    const state = { busy: false, ask };
-    const tree = renderTree(PhoneBeadActions({ bead: bead(), state, styles, theme }));
-    expect(texts(tree)).toEqual(["Ask Manager to implement", "Close…", "Delete…"]);
-    const [implement, close, remove] = pressables(tree);
-    const flat = (style: unknown) => Object.assign({}, ...[style].flat(Infinity)) as Record<string, unknown>;
-    expect(flat(implement!.props.style).flex).toBeUndefined();
-    expect(flat(close!.props.style)).toMatchObject({ flex: 1 });
-    expect(flat(remove!.props.style)).toMatchObject({ flex: 1 });
-    expect(JSON.stringify(allNodes([remove!]).find((node) => node.type === "Text")!.props.style)).toContain("#statusDanger");
-    (remove!.props.onPress as () => void)();
-    expect(ask).toHaveBeenCalledWith("delete");
-    // A closed bead has Delete… alone, in the first column.
-    expect(texts(renderTree(PhoneBeadActions({ bead: bead({ status: "closed" }), state, styles, theme })))).toEqual(["Delete…"]);
   });
 });

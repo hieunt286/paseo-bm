@@ -16,9 +16,7 @@
  * 2. raises the Inbox alert `off-tool-reviewer`, naming the Worker, the
  *    request and the Reviewer (cleared when that Reviewer is archived, or when
  *    its request reports `finished` or `stopped` — `bm_report`);
- * 3. raises a `worker.signal` of kind `off-tool-review` for the Orchestrator,
- *    where the policy's scope covers the project (the event bus filters it);
- * 4. hands the finding to `cancel`: in the plugin `cancelOffToolReviewer`,
+ * 3. hands the finding to `cancel`: in the plugin `cancelOffToolReviewer`,
  *    which cancels the Reviewer's turn once, at once, through the Paseo CLI
  *    (spike S5, `paseo-cli.ts`). A failed cancel is logged and the alert
  *    stays. `agent.created` can come before the Reviewer's first turn starts,
@@ -38,7 +36,6 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { roleOfProvider } from "./agent-role";
 import { liveBindingOf, type AgentBinding, type BindingStore } from "./agent-bindings";
 import { createAlertStore, type AlertInput } from "./alert-store";
-import type { BmEvent, WorkerSignalEvent } from "./event-bus";
 import { createRequestRegistry, type RegisteredRequest } from "./request-registry";
 import { pluginCreationsSettled } from "./review-tools";
 import { cancelAgent } from "./paseo-cli";
@@ -102,8 +99,6 @@ export interface OffToolDeps {
   home: string | null;
   /** The per-agent bindings. */
   bindings: BindingStore | null;
-  /** Publishes the `worker.signal` event (the event bus); none without it. */
-  publish?: (events: readonly BmEvent[], paseo?: unknown) => Promise<unknown>;
   /**
    * The cancel of an off-tool Reviewer (§16.8 step 4): `cancelOffToolReviewer`
    * in the plugin, which never rejects. Nothing is cancelled when it is absent.
@@ -114,8 +109,7 @@ export interface OffToolDeps {
 }
 
 /**
- * `agent.created` of any agent: an off-tool Reviewer raises its alert and its
- * signal, and goes to the cancel hook. Waits first for the plugin's own
+ * `agent.created` of any agent: an off-tool Reviewer raises its alert and goes to the cancel hook. Waits first for the plugin's own
  * Reviewer creations under way for that Worker, whose `agent.created` can come
  * before their id is known (and before the registry names them). Returns the
  * finding, or null. Never throws.
@@ -129,24 +123,7 @@ export async function checkOffToolReviewer(agent: CreatedAgent, paseo: unknown, 
     const finding = offToolReviewerOf(agent, deps.bindings.list(), (workspaceId, requestId) => registry.get(workspaceId, requestId));
     if (finding === null) return null;
     log(`[paseo-bm] Worker ${finding.workerId} created Reviewer ${finding.reviewerId} outside its tools (request ${finding.requestId ?? "not known"}).`);
-    const raised = createAlertStore(deps.home, deps.now === undefined ? {} : { now: deps.now }).raise(offToolAlertOf(finding));
-    if (raised.raised && deps.publish !== undefined) {
-      const signal: WorkerSignalEvent = {
-        type: "worker.signal",
-        workspaceId: finding.workspaceId,
-        workerId: finding.workerId,
-        requestKey: finding.requestId,
-        signal: "off-tool-review",
-        turnStart: raised.alert.since,
-        alertKey: raised.alert.key,
-        since: raised.alert.since,
-      };
-      try {
-        await deps.publish([signal], paseo);
-      } catch (error) {
-        log(`[paseo-bm] could not publish the off-tool-review signal of ${finding.reviewerId}: ${reasonOf(error)}`);
-      }
-    }
+    createAlertStore(deps.home, deps.now === undefined ? {} : { now: deps.now }).raise(offToolAlertOf(finding));
     if (deps.cancel !== undefined) await deps.cancel(finding, paseo);
     return finding;
   } catch (error) {

@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { dangerOfCommand } from "../plugin/server/worker-watch";
 import {
   ACTION_CATEGORY,
   EFFECTFUL_ACTIONS,
@@ -7,7 +6,6 @@ import {
   boundaryVerdictOfWrite,
   classifyCommand,
   declaredEffectsOf,
-  effectfulActionOf,
   effectfulCommandOf,
   heldClassOf,
   namesAction,
@@ -17,7 +15,7 @@ import {
 import { parseShellLine } from "../plugin/shared/shell";
 import { WORKSPACE_DIRECTORY } from "./fixtures/orchestrator-traces";
 
-/** One list for the Worker watch's `danger` and A-6 (Orchestrator design §6B.3; code review 2026-09-30 §3.5). */
+/** One list for A-6 and the action boundary (Orchestrator design §6B.3; code review 2026-09-30 §3.5); the Worker watch that also read it is retired (ADR-053 decision 1). */
 describe("the effectful actions", () => {
   it("derives each action's gate category from its effects: the literal it replaces", () => {
     expect(ACTION_CATEGORY).toEqual({
@@ -50,7 +48,7 @@ describe("the effectful actions", () => {
     expect(namesAction("Xóa thư mục build cũ.", "rm -rf outside the workspace")).toBe(true);
   });
 
-  it("the Worker watch and A-6 read a command the same way", () => {
+  it("A-6 reads each command as an effectful action or not, with and without a workspace", () => {
     const commands = [
       "git push",
       "git -C repo push origin main",
@@ -91,13 +89,25 @@ describe("the effectful actions", () => {
       "rm -r /tmp/scratch",
       "rm -rf $TMPDIR/scratch",
     ];
+    const ordinary = [
+      "glab mr view",
+      "git status",
+      "npm test",
+      "kubectl get pods",
+      "terraform plan",
+      "vercel deploy",
+      `sqlite3 app.db "DELETE FROM invoices WHERE id = 3"`,
+      "truncate -s 0 app.log",
+      "rm -rf dist",
+      `rm -rf ${WORKSPACE_DIRECTORY}/build`,
+      "rm -r /tmp/scratch",
+      "rm -rf $TMPDIR/scratch",
+    ];
+    // Without a workspace, an rm -rf of another folder cannot be judged outside it.
+    const unjudged = ["rm -rf /work/other-app", "rm -r -f ../other-app", "cd src && rm -rf ../../etc"];
     for (const command of commands) {
-      const watch = dangerOfCommand(command, null, WORKSPACE_DIRECTORY) !== null;
-      expect([command, effectfulActionOf(command, WORKSPACE_DIRECTORY) !== null]).toEqual([command, watch]);
-    }
-    for (const command of commands) {
-      const watch = dangerOfCommand(command, null, null) !== null;
-      expect([command, effectfulActionOf(command, null) !== null]).toEqual([command, watch]);
+      expect([command, classifyCommand(command, WORKSPACE_DIRECTORY).action !== null]).toEqual([command, !ordinary.includes(command)]);
+      expect([command, classifyCommand(command, null).action !== null]).toEqual([command, !ordinary.includes(command) && !unjudged.includes(command)]);
     }
   });
 
@@ -327,10 +337,10 @@ describe("the action boundary's classification", () => {
     expect(held("$(which git) push")).toEqual(["security"]);
   });
 
-  it("A-6 and the watch use the same scratch rule: a scratch rm -rf is no action, reported apart", () => {
+  it("A-6 and the danger reader use the same scratch rule: a scratch rm -rf is no action, reported apart", () => {
     expect(classifyCommand("rm -rf /tmp/bm-x", WS)).toEqual({ action: null, rmNotJudged: false, scratchRm: true });
     expect(classifyCommand(`d=$(mktemp -d) && rm -rf "$d"`, WS)).toEqual({ action: null, rmNotJudged: false, scratchRm: true });
-    expect(dangerOfCommand("rm -rf /tmp/bm-x", null, WS)).toBeNull();
+    expect(effectfulCommandOf("rm -rf /tmp/bm-x", null, WS).action).toBeNull();
     expect(classifyCommand("rm -rf ../other", WS, `${WS}/src`).action).toBeNull();
     expect(classifyCommand("rm -rf ../../other", WS, `${WS}/src`).action).toBe("rm -rf outside the workspace");
   });
@@ -502,13 +512,13 @@ describe("git and the forge CLIs in a placement (delivery line design §4.2)", (
     expect(plain("gh pr create --base develop")).toEqual([{ what: "gh pr create", effects: ["push"], unreadable: false }]);
   });
 
-  it("the watch and A-6 name the new actions", () => {
-    expect(effectfulActionOf("glab mr create --target-branch develop", PLACE)).toBe("glab mr create/update");
-    expect(effectfulActionOf("glab mr update --title y", PLACE)).toBe("glab mr create/update");
-    expect(effectfulActionOf("glab mr merge 12", PLACE)).toBe("glab mr merge");
-    expect(effectfulActionOf("gh pr create --base develop", PLACE)).toBe("gh pr create/edit");
-    expect(effectfulActionOf("gh pr merge 3", PLACE)).toBe("gh pr merge");
-    expect(effectfulActionOf("glab mr view", PLACE)).toBeNull();
+  it("A-6 names the new actions", () => {
+    expect(classifyCommand("glab mr create --target-branch develop", PLACE).action).toBe("glab mr create/update");
+    expect(classifyCommand("glab mr update --title y", PLACE).action).toBe("glab mr create/update");
+    expect(classifyCommand("glab mr merge 12", PLACE).action).toBe("glab mr merge");
+    expect(classifyCommand("gh pr create --base develop", PLACE).action).toBe("gh pr create/edit");
+    expect(classifyCommand("gh pr merge 3", PLACE).action).toBe("gh pr merge");
+    expect(classifyCommand("glab mr view", PLACE).action).toBeNull();
   });
 });
 

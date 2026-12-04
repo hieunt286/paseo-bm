@@ -1,18 +1,14 @@
 /**
  * Timing and bead actions of a rebuilt trace (WP-206.1.2; Dashboard Design
- * §4.3, §7.1; code review 2026-09-30 §4): how long the request and each of its
- * agents took, and which beads its reports and `br` commands name.
+ * §4.2, §7.1; code review 2026-09-30 §4): how long the request took, and
+ * which beads its reports and `br` commands name.
  *
  * Pure, like the rebuild it reads (`traces.ts`): a trace in, figures out.
  */
 import { brActions } from "../shared/shell";
 import { byAt } from "../shared/order";
-import type { AgentTiming, Confidence, Evidence, ParsedReport, TurnTiming } from "../shared/contracts";
-import type { AgentFacts, ReconstructedTrace } from "./traces";
-
-/** Sentence printed next to every duration, so no number is read as machine time. */
-export const TIMING_BASIS =
-  "Wall-clock time, measured from the request to the last recorded activity. It includes any time spent waiting for you to answer.";
+import type { Confidence, Evidence, ParsedReport } from "../shared/contracts";
+import type { ReconstructedTrace } from "./traces";
 
 function msBetween(from: string | null, to: string | null): number | null {
   if (from === null || to === null) return null;
@@ -20,55 +16,6 @@ function msBetween(from: string | null, to: string | null): number | null {
   const end = Date.parse(to);
   if (Number.isNaN(start) || Number.isNaN(end) || end < start) return null;
   return end - start;
-}
-
-/** Turn timings of the Manager records of a trace (design §7.1). */
-export function managerTurns(trace: ReconstructedTrace): TurnTiming[] {
-  return trace.records
-    .filter((record) => record.role === "manager")
-    .map((record) => ({
-      turnId: record.turnId,
-      startedAt: record.startedAt ?? record.sent[0]?.at ?? null,
-      endedAt: record.endedAt,
-      ms: msBetween(record.startedAt ?? record.sent[0]?.at ?? null, record.endedAt),
-    }));
-}
-
-/**
- * Lifetime of one agent inside a trace.
- *
- * A Worker ends at its `finished` report, a Reviewer at its last `BM-REVIEW`;
- * without either, the last recorded activity is used. A running agent has no
- * end, so `ms` stays null rather than being measured against "now" — the UI
- * shows elapsed time instead (REQ-043d).
- */
-export function agentTiming(
-  agentId: string,
-  role: "worker" | "reviewer",
-  trace: ReconstructedTrace,
-  agents: ReadonlyMap<string, AgentFacts>,
-): AgentTiming {
-  const own = trace.records.filter((record) => record.agentId === agentId);
-  const startedAt = agents.get(agentId)?.createdAt ?? own[0]?.startedAt ?? own[0]?.at ?? null;
-  const lastActivityAt = own.at(-1)?.at ?? null;
-
-  const finishedAt =
-    role === "worker"
-      ? (trace.reports.filter((report) => report.agentId === agentId && report.phase === "finished").at(-1)?.at ??
-        null)
-      : (trace.reviews.filter((review) => review.agentId === agentId).at(-1)?.at ?? null);
-
-  const status = agents.get(agentId)?.status ?? "closed";
-  const endedAt = status === "running" ? null : (finishedAt ?? lastActivityAt);
-
-  return {
-    agentId,
-    role,
-    startedAt,
-    lastActivityAt,
-    ms: msBetween(startedAt, endedAt),
-    state: status === "running" ? "running" : status === "error" ? "failed" : "completed",
-  };
 }
 
 /** Total duration of a request, or null while anything is still running. */

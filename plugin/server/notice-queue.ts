@@ -26,8 +26,10 @@
  *   `callbacks` (design §16.7, the outbox): `onSent(targetId, kind)` once the
  *   notice went out — at once or at a later turn end — as a batch has its
  *   own; `onDropped(targetId, kind, reason)` when a queued notice is dropped
- *   later (target gone, send failed). Neither is called for a notice replaced
- *   or forgotten by `clear()` (a reload), and a throw costs one log line.
+ *   later (target gone, send failed); `onReplaced(targetId, kind)` when a
+ *   newer notice of its kind for the same target takes its place (ADR-053
+ *   decision 7: the notes it carried are freed). None is called for a notice
+ *   forgotten by `clear()` (a reload), and a throw costs one log line.
  *   `options.first` (delivery line design §6.6: maintenance, `BM-STATE`)
  *   sends it before every other notice queued for the target, as a batch's
  *   `first` group goes; among `first` notices the oldest goes first.
@@ -76,7 +78,9 @@
  *   — or an idle, gone or unreadable target — leaves the notice to the rules
  *   above: sent now when idle, else queued for the turn end. Never a steer
  *   without `options.steer`, and never to a target not read `running` just
- *   before.
+ *   before. `options.steerOnly` (ADR-053 decision 7): a Manager's notes, under
+ *   the same guards for a Manager; a notice no guard lets in is never queued
+ *   nor sent (`"dropped"`, no callback).
  * - `registerNoticeQueue(host)` → `{ host, remove }`: the queue does not add a
  *   lifecycle hook of its own. It rides on an existing `agent.turn_ended` hook:
  *   pass the returned `host` to the module that registers one (index.server.ts
@@ -167,13 +171,15 @@ export function turnIdOf(agent: NoticeAgentSnapshot | null | undefined): string 
 }
 
 /**
- * Why the owner's words would not be steered into `agent`'s turn (delivery
- * line design §19.5 guards), or null when every guard holds: a Worker, its
- * provider's `base` Claude or Codex, `running` with a foreground turn id, and
- * a text that does not start with `/`. Pure.
+ * Why a text would not be steered into `agent`'s turn (delivery line design
+ * §19.5 guards), or null when every guard holds: a target of one of `roles`
+ * (a Worker for the owner's words; a Manager for its notes, ADR-053 decision
+ * 7), its provider's `base` Claude or Codex, `running` with a foreground turn
+ * id, and a text that does not start with `/`. Pure.
  */
-export function steerRefusalOf(agent: NoticeAgentSnapshot, text: string, base: string | null): string | null {
-  if (roleOfProvider(agent.provider) !== "worker") return "the target is not a Worker";
+export function steerRefusalOf(agent: NoticeAgentSnapshot, text: string, base: string | null, roles: readonly ("worker" | "manager")[] = ["worker"]): string | null {
+  const role = roleOfProvider(agent.provider);
+  if (!(roles as readonly string[]).includes(role ?? "")) return roles.includes("worker") ? "the target is not a Worker" : "the target is not a Manager";
   if (base === null || !STEER_PROVIDERS.includes(base)) return `its provider's base (${base ?? "not known"}) is not Claude or Codex`;
   if (agent.status !== "running") return "it is not in a running turn";
   if (turnIdOf(agent) === null) return "Paseo shows no foreground turn id for it";
@@ -261,6 +267,8 @@ export interface NoticeCallbacks {
   onHeld?(targetId: string, kind: NoticeKind): void;
   /** It was steered into the target's running turn (delivery line design §19.5); told before `onSent`. */
   onSteered?(targetId: string, kind: NoticeKind, result: SteerResult): void;
+  /** A newer notice of its kind for the same target took its place before it went out: it never goes (ADR-053 decision 7: its notes are freed). */
+  onReplaced?(targetId: string, kind: NoticeKind): void;
 }
 
 /** How a single notice is queued. */
@@ -273,6 +281,12 @@ export interface EnqueueOptions {
   wake?: boolean;
   /** The owner's words (delivery line design §19.5): steered into a running turn when every guard holds (`steerRefusalOf`). */
   steer?: boolean;
+  /**
+   * A Manager's notes (ADR-053 decision 7): steered into its running turn
+   * when every guard holds for a Manager, else never sent — `"dropped"`, no
+   * callback, nothing queued — so it never starts a turn of its own.
+   */
+  steerOnly?: boolean;
 }
 
 export interface NoticeQueue {
@@ -377,12 +391,16 @@ export function createNoticeQueue(deps: NoticeQueueDeps = {}): NoticeQueue {
 
   function put(targetId: string, entry: Entry): void {
     const kept: Entry[] = [];
+    const replaced: Entry[] = [];
     for (const old of queued.get(targetId) ?? []) {
-      if (old.kind === entry.kind) old.state = "replaced";
-      else kept.push(old);
+      if (old.kind === entry.kind) {
+        old.state = "replaced";
+        replaced.push(old);
+      } else kept.push(old);
     }
     kept.push(entry);
     queued.set(targetId, kept);
+    for (const old of replaced) tell(targetId, old, "replaced");
   }
 
   /** Takes `entry` off the target's queue; other notices stay in order. */
@@ -428,10 +446,11 @@ export function createNoticeQueue(deps: NoticeQueueDeps = {}): NoticeQueue {
   }
 
   /** Tells a single notice's sender what became of it; a throw is logged. */
-  function tell(targetId: string, entry: Entry, outcome: "sent" | "dropped" | "held", reason = ""): void {
+  function tell(targetId: string, entry: Entry, outcome: "sent" | "dropped" | "held" | "replaced", reason = ""): void {
     try {
       if (outcome === "sent") entry.callbacks?.onSent?.(targetId, entry.kind);
       else if (outcome === "held") entry.callbacks?.onHeld?.(targetId, entry.kind);
+      else if (outcome === "replaced") entry.callbacks?.onReplaced?.(targetId, entry.kind);
       else entry.callbacks?.onDropped?.(targetId, entry.kind, reason);
     } catch (error) {
       log(`[paseo-bm] after the ${entry.kind} notice to ${targetId} was ${outcome}: ${errorText(error)}`);
@@ -573,7 +592,7 @@ export function createNoticeQueue(deps: NoticeQueueDeps = {}): NoticeQueue {
    * guard fails — and the notice takes the normal path. Holds the target's
    * delivery while it runs, so no other notice is sent meanwhile.
    */
-  async function trySteer(targetId: string, entry: Entry, paseo: NoticePaseo): Promise<NoticeOutcome | null> {
+  async function trySteer(targetId: string, entry: Entry, paseo: NoticePaseo, roles?: readonly ("worker" | "manager")[]): Promise<NoticeOutcome | null> {
     if (delivering.has(targetId) || heldNow(entry)) return null;
     const flag = { again: false };
     delivering.set(targetId, flag);
@@ -592,7 +611,7 @@ export function createNoticeQueue(deps: NoticeQueueDeps = {}): NoticeQueue {
       } catch {
         base = null;
       }
-      if (steerRefusalOf(agent, entry.text, base) !== null) return null;
+      if (steerRefusalOf(agent, entry.text, base, roles) !== null) return null;
       const turnBefore = turnIdOf(agent)!;
       const messageId = newMessageId();
       try {
@@ -613,10 +632,12 @@ export function createNoticeQueue(deps: NoticeQueueDeps = {}): NoticeQueue {
       }
       const replaced = turnAfter !== null && turnAfter !== turnBefore;
       // The newest notice of a kind wins (as `put`): an older one of this kind no longer goes.
-      for (const old of queued.get(targetId) ?? []) if (old.kind === entry.kind) old.state = "replaced";
+      const replacedOld = (queued.get(targetId) ?? []).filter((old) => old.kind === entry.kind);
+      for (const old of replacedOld) old.state = "replaced";
       const kept = (queued.get(targetId) ?? []).filter((old) => old.kind !== entry.kind);
       if (kept.length === 0) queued.delete(targetId);
       else queued.set(targetId, kept);
+      for (const old of replacedOld) tell(targetId, old, "replaced");
       entry.state = replaced ? "turn-replaced" : "steered";
       if (replaced) log(`[paseo-bm] Paseo replaced ${targetId}'s running turn (${turnBefore} → ${turnAfter}) with the ${entry.kind} notice instead of steering it in.`);
       try {
@@ -644,6 +665,11 @@ export function createNoticeQueue(deps: NoticeQueueDeps = {}): NoticeQueue {
       if (options?.first === true) entry.first = true;
       if (typeof options?.isHeld === "function") entry.isHeld = options.isHeld;
       if (options?.wake === true) entry.wake = true;
+      if (options?.steerOnly === true) {
+        // ADR-053 decision 7: a Manager's notes go into its running turn, or not at all.
+        const steering = handleFor(paseo);
+        return (steering === null ? null : await trySteer(targetId, entry, steering, ["manager"])) ?? "dropped";
+      }
       if (options?.steer === true) {
         const steering = handleFor(paseo);
         const steered = steering === null ? null : await trySteer(targetId, entry, steering);

@@ -1,63 +1,59 @@
 /**
- * The authority resolver (mission runtime design §4.1, ADR-033 decision 3,
- * REQ-204): one pure function names who decides a decision — the mission's
- * Main, the Orchestrator or the owner. It is the only place these rules live;
- * `bm_answer_worker`, `bm_decide`, the mission state and the owner's views
- * ask it.
+ * The authority resolver (ADR-053 decision 3; mission runtime design §4.1):
+ * one pure function names who decides a decision — the mission's Main or the
+ * owner. It is the only place these rules live; `bm_answer_worker`,
+ * `bm_answer_fallback`, the mission state and the owner's views ask it.
  *
  * Rules, the first that holds:
- * 1. `ownerOnly`; `o:`, `r:`, `h:`; an `m:` decision; an option carrying a
- *    prepared change → the owner.
- * 2. `f:` of a mission request delegated by repo or mission → its Main
- *    (ADR-040); otherwise a repo-delegated incident → the Orchestrator.
- * 3. `q:` of a request of a mission, its class delegated by the repo cell →
- *    the Main; delegated by the mission cell only → the Main when one option
- *    settles it with no effect, else the owner, the Main recommending
- *    (`mission-effects`).
- * 4. `q:` of a request of a mission whose repo cell is `shadow` → the owner,
- *    the Main recommending (`recommend: true`).
- * 5. Anything else → the owner.
+ * 1. Always the owner's: an `ownerOnly` fact; an `m:` decision (the Main's
+ *    own question or a mission card); an `o:`, `r:` or `h:` decision (`r:`
+ *    is the owner's correction of an answer); an option carrying a prepared
+ *    change of the owner's settings or the mission.
+ * 2. `f:` of a mission request → its Main (ADR-040); outside a mission → the
+ *    owner.
+ * 3. `q:` of a mission request whose class the mission's switch gives the
+ *    Main (`mainAnswersClass`: `technical` → scope, preference,
+ *    reversible-technical; `effects` → also security, data, release, cost,
+ *    dependency, environment) → the Main, when one of its options settles it
+ *    without effect; a question whose every option carries an effect (a push
+ *    or a merge request included) is the owner's (`mission-effects`).
+ * 4. Anything else → the owner.
  *
- * A decider other than the owner is named only if one option it may choose
- * settles the question without leaving a held effect for the owner (delivery
- * line design §7.1): the Main's answer covers no effect (`grantCoverOf`
- * counts the owner's answers only), the repo cell's policy does.
- *
- * The review-budget rules are retired (delivery line design §5.6): past its
- * review cap a request gets one `review-cap` decision, `ownerOnly` (rule 1).
- *
- * The owner may answer any open decision at any time (§4.2); a decider other
- * than the owner never hides the owner's card.
+ * The Main's answer grants nothing (`answerDecision`: no grant for `by:
+ * main`), so wherever it is named it may choose only an option without
+ * effect (`withoutEffects`, delivery line design §7.1); an effect is left to
+ * the owner's answer, a push or merge request to the integration card. The
+ * repo policy (cells, levels, shadow), the challenger and precedents are not
+ * consulted. The owner may answer any open decision at any time; a decider
+ * other than the owner never hides the owner's card.
  *
  * This module is `shared/`: no Node and no React Native imports.
  */
-import { missionAnswerCellOf, type AutonomyMode, type MissionClass } from "./autonomy";
-import { carriesPreparedChange, decisionClassOf, decisionKindOf, type Decision, type DecisionClass, type DecisionOption } from "./decisions";
+import { mainAnswersClass, type AnswerSwitch } from "./autonomy";
+import { carriesPreparedChange, decisionClassOf, decisionKindOf, type Decision, type DecisionOption } from "./decisions";
 
-/** `code` is no rule's any more (delivery line design §5.6); kept so stored mission states still parse. */
+/** `code` and `orchestrator` are no rule's any more (ADR-053); kept so stored mission states still parse. */
 export const DECIDERS = ["code", "main", "orchestrator", "owner"] as const;
 export type Decider = (typeof DECIDERS)[number];
 
 /** What the resolver reads besides the decision. Every function is pure for the call. */
 export interface AuthorityFacts {
-  /** The repo cell of a class in a workspace (`modeOf` over the owner's policy). */
-  modeOf(workspaceId: string, decisionClass: DecisionClass): AutonomyMode;
   /** The mission of a request, or null. */
   missionOf(requestId: string | null): string | null;
-  /** Whether a mission's level delegates a cell. */
-  missionDelegates(missionId: string, cell: MissionClass): boolean;
+  /** The mission's switch: who answers its Workers' questions (ADR-053 decision 3). */
+  answersOf(missionId: string): AnswerSwitch;
 }
 
-export type AuthorityRule = "owner-only" | "owner-kind" | "prepared-change" | "orchestrator-incident" | "delegated-main" | "mission-effects" | "shadow-main" | "owner";
+export type AuthorityRule = "owner-only" | "owner-kind" | "prepared-change" | "mission-effects" | "mission-switch" | "mission-fallback" | "owner";
 
 export interface DeciderOf {
   decider: Decider;
   rule: AuthorityRule;
-  /** Rules 3 (`mission-effects`) and 4: the Main recommends, the owner decides. */
+  /** No rule recommends since ADR-053 (no shadow cell): always false; kept for the readers' shapes. */
   recommend: boolean;
   /** Why, in one line, for the owner's views and refusals. */
   why: string;
-  /** Rule 3 by the mission cell only: the Main may choose only an option that settles without effect (§7.1). */
+  /** Rules 2 and 3: the Main may choose only an option with no effect (its answer grants none). */
   withoutEffects?: true;
 }
 
@@ -85,36 +81,26 @@ export function heldEffectsOf(option: Pick<DecisionOption, "effects" | "action">
   return [...new Set([...option.effects, ...approved])].filter((effect) => effect !== "none");
 }
 
-/** Who decides `decision` (design §4.1). Pure. */
+/** Who decides `decision` (ADR-053 decision 3; see the module comment). Pure. */
 export function deciderOf(decision: AuthorityDecision, facts: AuthorityFacts): DeciderOf {
   if (decision.ownerOnly === true) return owner("owner-only", "a fact only the owner knows");
   if (isMissionDecisionIdShape(decision.id)) return owner("owner-kind", "a mission card or the Main's question: the owner's");
   const kind = decisionKindOf(decision.id);
-  if (kind === "orchestrator" || kind === "override" || kind === "held" || kind === null) return owner("owner-kind", "the owner's by its kind");
+  if (kind !== "question" && kind !== "fallback") return owner("owner-kind", "the owner's by its kind");
   if (carriesPreparedChange(decision)) return owner("prepared-change", "an option changes settings or the mission: the owner's");
-  const decisionClass = decisionClassOf(decision);
-  const repoMode = facts.modeOf(decision.workspaceId, decisionClass);
+  const missionId = facts.missionOf(decision.requestId);
   if (kind === "fallback") {
-    const missionId = facts.missionOf(decision.requestId);
-    if (missionId !== null) {
-      if (repoMode === "delegate") return { decider: "main", rule: "delegated-main", recommend: false, why: `${decisionClass} is delegated: the mission's Main resolves its request's fallback` };
-      if (facts.missionDelegates(missionId, "answer-effects") && decision.options.some(settlesWithoutEffect)) {
-        return { decider: "main", rule: "delegated-main", recommend: false, withoutEffects: true, why: "the mission delegates recovery without effects to its Main" };
-      }
-    }
-    if (repoMode !== "delegate") return owner("owner", `${decisionClass} is not delegated in this project`);
-    return { decider: "orchestrator", rule: "orchestrator-incident", recommend: false, why: `${decisionClass} is delegated: the Orchestrator decides the incident` };
+    if (missionId === null) return owner("owner", "a fallback incident outside a mission is the owner's");
+    return { decider: "main", rule: "mission-fallback", recommend: false, withoutEffects: true, why: "the mission's Main resolves its request's fallback" };
   }
   // A Worker's question (q:).
-  const missionId = facts.missionOf(decision.requestId);
-  const cell = missionAnswerCellOf(decisionClass);
-  const delegatedMain = { decider: "main", rule: "delegated-main", recommend: false, why: `${decisionClass} is delegated: the mission's Main decides` } as const;
-  if (missionId !== null && repoMode === "delegate") return delegatedMain;
-  if (missionId !== null && facts.missionDelegates(missionId, cell)) {
-    // Delivery line design §7.1, case 1: the mission's delegation covers no effect, so the Main settles only an option with none.
-    if (decision.options.some(settlesWithoutEffect)) return { ...delegatedMain, withoutEffects: true };
-    return { decider: "owner", rule: "mission-effects", recommend: true, why: `every option of this ${decisionClass} question leaves an effect only the owner's answer covers: the Main recommends, the owner decides` };
+  if (missionId === null) return owner("owner", "a question outside a mission is the owner's");
+  const decisionClass = decisionClassOf(decision);
+  const answers = facts.answersOf(missionId);
+  if (!mainAnswersClass(answers, decisionClass)) return owner("owner", `the mission's switch (${answers}) leaves ${decisionClass} questions to the owner`);
+  // Delivery line design §7.1: the Main's answer grants nothing, so it settles only an option with no effect.
+  if (!decision.options.some(settlesWithoutEffect)) {
+    return owner("mission-effects", `every option of this ${decisionClass} question carries an effect only the owner's answer covers`);
   }
-  if (missionId !== null && repoMode === "shadow") return { decider: "owner", rule: "shadow-main", recommend: true, why: `${decisionClass} is shadowed: the Main recommends, the owner decides` };
-  return owner("owner", `${decisionClass} is not delegated`);
+  return { decider: "main", rule: "mission-switch", recommend: false, withoutEffects: true, why: `the mission's switch (${answers}) has its Main answer ${decisionClass} questions with an option without effect` };
 }

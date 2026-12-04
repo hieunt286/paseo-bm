@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | **Accepted** (2026-10-10); decision 4's separate `BM-SIGNAL` notice and decision 2's brief source amended by [ADR-033](ADR-033-the-mission-is-the-system-of-record.md) (same day, before release) — the owner asked for every recommendation of the 2026-10-10 assessment ("Tôi muốn cập nhật lại hết các mục theo khuyến nghị"); technical choices by Claude under the owner's delegation |
+| Status | **Superseded** by [ADR-053](ADR-053-one-coordinator-one-authority-rule-enforced-session-size.md) (2026-12-03): no governor, no `BM-EVENTS` wakes; `danger` is no longer watched. Was **Accepted** (2026-10-10); decision 4's separate `BM-SIGNAL` notice and decision 2's brief source amended by [ADR-033](ADR-033-the-mission-is-the-system-of-record.md) (same day, before release) — the owner asked for every recommendation of the 2026-10-10 assessment ("Tôi muốn cập nhật lại hết các mục theo khuyến nghị"); technical choices by Claude under the owner's delegation |
 | Date | 2026-10-10 |
 | Owner | hieu.nt10 |
 | Keeps | [ADR-014](ADR-014-orchestrator-agent-proposes-owner-approves.md) decision 1 (one Orchestrator per machine) and [ADR-029](ADR-029-missions-mains-and-a-process-governor.md) decision 8 (the Orchestrator governs the process); [ADR-005](ADR-005-manager-as-agent.md) (the plugin never archives or stops an agent) |

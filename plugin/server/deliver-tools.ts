@@ -5,7 +5,7 @@
  *
  * | Tool | Caller | Does |
  * |---|---|---|
- * | `bm_report` | bound Worker | builds and checks the `BM-REPORT`, stores a `report` outbox record, delivers it to the Manager that created the Worker (`beads-done` is stored as a note and starts no turn, ADR-045 decision 14: delivery `no-turn`); any report on a finished bound request is refused, naming its continuation (delivery line design §2.3); `finished` is refused while a review call of the request has no verdict delivered (`batchesAwaitingVerdict`), but a `finished` with `remaining` after `BM-ROLLOVER now` is accepted and carries such a batch onto its continuation (ADR-046); `finished` expires the request's unsettled questions; `finished` with `remaining` after a `BM-ROLLOVER` opens a size continuation before the report goes, and at the `now` figure leaves its questions open and moves its live links to it (delivery line design §2.6); `finished` or `stopped` clears its `delivery-dropped` and `off-tool-reviewer` alerts; a placement's `finished` that changed files is refused without its `integration` commit, and its delivery gains the line of what read-only git confirmed (`line-state.ts`, delivery line design §4.4, §4.6); every `finished` records whether its chain passes the finish gate before its roster entry turns finished, and its delivery says when it failed (`finish-gate.ts`, ADR-045 decision 2); after a pass the owner's grant fast-forwards the local integration branch, and a refused merge fails the gate (`lane-merge.ts`, ADR-045 decision 4); the registry's `tier` and `finishedAt`, and a mission request's roster state (`noteRosterReport`), follow it; a step's `finished` with a next step starts no Main turn and the last step's delivery says the line is complete (`lineStepOf`, ADR-045 decision 2), and it carries `forNextStep`, stored beside the gate for the next step's brief (decision 3) |
+ * | `bm_report` | bound Worker | builds and checks the `BM-REPORT`, stores a `report` outbox record, delivers it to the Manager that created the Worker (`received` and `beads-done` are stored as notes and start no turn, ADR-053 decision 7: delivery `no-turn`; a Main in a running turn has them steered in, never while its `/compact` runs, else they head its next wake, whatever wakes it; a `received` is always shown, before the report when that wake is the request's own, and a later report of the request supersedes a `beads-done`); any report on a finished bound request is refused, naming its continuation (delivery line design §2.3); `finished` is refused while a review call of the request has no verdict delivered (`batchesAwaitingVerdict`), but a `finished` with `remaining` after `BM-ROLLOVER now` is accepted and carries such a batch onto its continuation (ADR-046); `finished` expires the request's unsettled questions; `finished` with `remaining` after a `BM-ROLLOVER` opens a size continuation before the report goes, and at the `now` figure leaves its questions open and moves its live links to it (delivery line design §2.6) — unless the chain's last two size continuations made no progress: then none opens, the report's delivery wakes the Main with what happened and its options, and the owner gets a `rollover-stopped` alert (ADR-053 decision 6); `finished` or `stopped` clears its `delivery-dropped` and `off-tool-reviewer` alerts; a placement's `finished` that changed files is refused without its `integration` commit, and its delivery gains the line of what read-only git confirmed (`line-state.ts`, delivery line design §4.4, §4.6); every `finished` records whether its chain passes the finish gate before its roster entry turns finished, and its delivery says when it failed (`finish-gate.ts`, ADR-045 decision 2); after a pass the owner's grant fast-forwards the local integration branch, and a refused merge fails the gate (`lane-merge.ts`, ADR-045 decision 4); the registry's `tier` and `finishedAt`, and a mission request's roster state (`noteRosterReport`), follow it; a step's `finished` with a next step starts no Main turn and the last step's delivery says the line is complete (`lineStepOf`, ADR-045 decision 2), and it carries `forNextStep`, stored beside the gate for the next step's brief (decision 3) |
  * | `bm_questions` | bound Worker | opens each question through the materialiser's shared open path (`openQuestions`), numbered after the request's highest `Qn` |
  * | `bm_review` | bound Reviewer | builds and checks the `BM-REVIEW`, stores a `review` record for its batch, delivers it to its Worker |
  * | `bm_answers` | bound Manager | checks each `Qn` is an open question of a request of its own and proposes the answers for its current turn (`proposed-answers.ts`); the materialiser settles them at the turn's end only with the owner's own message in it |
@@ -57,7 +57,8 @@
  */
 import { PENDING_TTL_MS, createBindingStore, liveBindingOf, type AgentBinder, type ToolCaller } from "./agent-bindings";
 import { redactText } from "./collector";
-import { endedPhaseOf, openContinuation, rolloverTextOf } from "./continuation";
+import { createAlertStore } from "./alert-store";
+import { EMPTY_SIZE_ROLLOVERS_MAX, emptySizeRolloversOf, endedPhaseOf, openContinuation, rolloverStoppedLineOf, rolloverTextOf } from "./continuation";
 import { openLinkOf, slotChoicesOf, unboundPeerReason } from "./create-worker";
 import { CUT_NOTE_LINE, followsPaseoCut } from "./interruption-watch";
 import { LIVE_PAGE_LIMIT, readTimelinePages, type LiveTimelinePaseo } from "./live-timeline";
@@ -73,7 +74,7 @@ import type { NoticeQueue } from "./notice-queue";
 import { clearOffToolAlertsOfRequest } from "./off-tool-reviewer";
 import { clearTurnReplacedAlert } from "./owner-words";
 import { stopRunningReviewers, type StopPaseo } from "./stop-propagation";
-import { OUTBOX_SETTLED_MS, clearDroppedAlert, createOutbox, deliverRecord, isOpenRecord, mainTargetOf, storeAndDeliver, type OutboxDeps, type OutboxInit, type OutboxRecord } from "./outbox";
+import { OUTBOX_SETTLED_MS, clearDroppedAlert, createOutbox, deliverRecord, isOpenRecord, mainTargetOf, steerNotesInto, storeAndDeliver, type OutboxDeps, type OutboxInit, type OutboxRecord } from "./outbox";
 import { listedWorkspaces, type DashboardPaseo } from "./paseo-directory";
 import { proposeAnswers } from "./proposed-answers";
 import { createRequestRegistry, finishedRequestRefusal, isBoundRequest, isEmptyCreateCall, newestCallOf, noteReviewResult, type RegisteredRequest, type ReviewCall } from "./request-registry";
@@ -86,9 +87,9 @@ import { openIntegrationCardIfNeeded, openLocalMergeCardIfNeeded } from "./integ
 import { committedOf, finishedLineOf, liveChecksOf, liveRecordOf, verifiedOf, type TimelineEntries } from "./line-state";
 import { finishGateLineOf, readFinishGate } from "./finish-gate";
 import { lineStepOf } from "./held-requests";
-import { integrationCiOf, lineSupervisedOf } from "./coordination-store";
+import { lineSupervisedOf } from "./coordination-store";
 import { laneOf, placementEntryOf, placementOfWorkspace } from "./placements";
-import { turnStartOf, type WorkerSnapshot } from "./worker-watch";
+import { turnStartOf, type TurnSnapshot } from "./agent-presence";
 import { laneMergeIssueOf, laneMergeLineOf, localMergeRefusalOf, mergeLane } from "./lane-merge";
 import type { GitRunner } from "./repo-tool";
 import type { ReportCiState } from "../shared/contracts";
@@ -238,7 +239,7 @@ export function newWorkRefusalOf(requestId: string, missionId: string | null): s
 async function turnMinutesOf(paseo: unknown, workerId: string, now: Date): Promise<number | null> {
   try {
     const handle = paseo as { agents?: { ref(id: string): { refresh(): Promise<{ agent?: unknown } | null> } } };
-    const agent = ((await handle.agents?.ref(workerId).refresh())?.agent ?? null) as WorkerSnapshot | null;
+    const agent = ((await handle.agents?.ref(workerId).refresh())?.agent ?? null) as TurnSnapshot | null;
     if (agent === null) return null;
     const started = turnStartOf(agent);
     return started === null ? null : Math.max(0, Math.floor((now.getTime() - Date.parse(started)) / 60_000));
@@ -258,7 +259,10 @@ export function createDeliveringTools(deps: DeliveringToolDeps): DeliveringTools
   /**
    * `storeAndDeliver` (§16.7) for a tool: a record that cannot be stored is the
    * refusal. A `noTurn` record (ADR-045 decision 14) is only stored and never
-   * reaches `deliverRecord`; `before` runs all the same.
+   * reaches `deliverRecord`; `before` runs all the same. `noteIf`, read once
+   * `before` ran, settles the stored record as a note instead of delivering it
+   * (ADR-053 decision 7: a size finish whose continuation opened); a record
+   * that cannot be settled so is delivered.
    */
   const storeThenDeliver = async (
     home: string,
@@ -266,6 +270,7 @@ export function createDeliveringTools(deps: DeliveringToolDeps): DeliveringTools
     init: OutboxInit,
     paseo: unknown,
     before?: (record: OutboxRecord) => void | Promise<void>,
+    noteIf?: () => boolean,
   ): Promise<ServerToolAnswer | { record: OutboxRecord; delivery: DeliveryState; turnReplaced?: true }> => {
     try {
       if (init.noTurn === true) {
@@ -276,6 +281,24 @@ export function createDeliveringTools(deps: DeliveringToolDeps): DeliveringTools
           log(`[paseo-bm] after storing the ${init.kind} ${record.id}: ${reasonOf(error)}`);
         }
         return { record, delivery: "no-turn" };
+      }
+      if (noteIf !== undefined) {
+        const outbox = createOutbox(home, { now, ...deps.outbox });
+        const record = outbox.add(workspaceId, init);
+        try {
+          await before?.(record);
+        } catch (error) {
+          log(`[paseo-bm] after storing the ${init.kind} ${record.id}: ${reasonOf(error)}`);
+        }
+        if (noteIf()) {
+          try {
+            return { record: outbox.settleAsNote(workspaceId, record.id)?.record ?? record, delivery: "no-turn" };
+          } catch (error) {
+            log(`[paseo-bm] could not keep the ${init.kind} ${record.id} as a note; it is delivered: ${reasonOf(error)}`);
+          }
+        }
+        const outcome = await deliverRecord(workspaceId, record, outboxDepsOf(home, { ...deps, now, log }, paseo));
+        return { record, delivery: deliveryOf(outcome), ...(outcome === "turn-replaced" ? { turnReplaced: true as const } : {}) };
       }
       const { record, outcome } = await storeAndDeliver(workspaceId, init, outboxDepsOf(home, { ...deps, now, log }, paseo), before);
       // Delivery line design §19.5: Paseo replaced the Worker's running turn with the owner's words instead of steering them in.
@@ -443,13 +466,11 @@ export function createDeliveringTools(deps: DeliveringToolDeps): DeliveringTools
     // Delivery line design §4.6: the Main's delivery says what the plugin confirmed of the commit, from read-only git.
     if (place !== null && integration !== undefined) {
       const committed = await committedOf(home, place, integration.commit, deps.git === undefined ? {} : { git: deps.git });
-      // ADR-036 (§17.1): with CI off, verified is a check detected in the Worker's own turns, read live.
-      const ci = integrationCiOf(home);
-      const checks =
-        ci === "off" && committed.committed
-          ? liveChecksOf(await timelinePagesOf(paseo, worker.agentId), worker.agentId, { buildAndTests: buildAndTests ?? null, filesChanged: filesChanged ?? [], beadsClosed: [] }, place.directory ?? null)
-          : null;
-      const verified = verifiedOf({ ci, committed: committed.committed, integration, aheadOfOrigin: committed.line?.aheadOfOrigin ?? null, checks });
+      // ADR-036 (§17.1): CI is off (a constant since ADR-053 decision 8), so verified is a check detected in the Worker's own turns, read live.
+      const checks = committed.committed
+        ? liveChecksOf(await timelinePagesOf(paseo, worker.agentId), worker.agentId, { buildAndTests: buildAndTests ?? null, filesChanged: filesChanged ?? [], beadsClosed: [] }, place.directory ?? null)
+        : null;
+      const verified = verifiedOf({ ci: "off", committed: committed.committed, integration, aheadOfOrigin: committed.line?.aheadOfOrigin ?? null, checks });
       text = `${text}\n\n${finishedLineOf(committed, place.branch, verified)}`;
     }
     // Delivery line design §19.2 step 2: the mission branch moves forward to a finished lane; the Main reads the outcome.
@@ -468,6 +489,12 @@ export function createDeliveringTools(deps: DeliveringToolDeps): DeliveringTools
     const replies: OutboxRecord[] = [];
     const settledWaits: SettledWait[] = [];
     const at = now().toISOString();
+    // ADR-053 decision 6: a size finish whose chain's last size continuations made no progress opens no further one;
+    // this report's delivery tells its Main once (it wakes the Main), and the owner gets a `rollover-stopped` alert.
+    const sizedPlace = sized === undefined ? null : locateRequest(home, requestId, worker.workspaceId);
+    const emptyRollovers = sizedPlace === null ? 0 : emptySizeRolloversOf(home, sizedPlace, parseReports(built.text, { agentId: worker.agentId, at })[0] ?? null, { log });
+    const rolloverStopped = emptyRollovers >= EMPTY_SIZE_ROLLOVERS_MAX;
+    if (rolloverStopped) text = `${text}\n\n${rolloverStoppedLineOf(requestId, emptyRollovers)}`;
     // ADR-045 decision 2: every `finished` records whether its chain passes the finish gate; the delivery says so when it does not.
     const gate =
       phase === "finished"
@@ -483,12 +510,17 @@ export function createDeliveringTools(deps: DeliveringToolDeps): DeliveringTools
     if (finishGate !== null && !finishGate.passed) text = `${text}\n\n${finishGateLineOf(finishGate.reasons)}`;
     // ADR-045 decision 2: a step with a next step costs no Main turn, whatever its gate says: the pass starts that step or tells the one stop.
     if (line?.lastOfLine === true && finishGate?.passed === true && sized === undefined) text = `${text}\n\nline complete: step ${line.step.n} of ${line.step.of}`;
-    // ADR-045 decisions 7 and 14: `beads-done`, and a Small or a step's `received`, start no Main turn; the note waits for the next delivery to the mission's Main now. The owner's switch off delivers all but `beads-done` normally.
-    const silentOnLine = line?.hasNext === true || (phase === "received" && (tier.level === "Small" || line !== null));
-    const reportInit: OutboxInit =
-      phase === "beads-done" || (silentOnLine && lineSupervisedOf(home))
-        ? { kind: "report", requestId, from: worker.agentId, to: mainTargetOf(home, worker.workspaceId, { requestId, to: managerId })?.to ?? managerId, text, noTurn: true }
-        : { kind: "report", requestId, from: worker.agentId, to: managerId, text };
+    // ADR-053 decision 7: `received` and `beads-done` start no Main turn, whatever the tier, the line or the owner's switch; the note
+    // goes into the Main's running turn, else with its next wake, whatever wakes it. ADR-045 decision 2: a step's `finished` with a
+    // next step starts none either while the line is supervised.
+    const asNote = phase === "received" || phase === "beads-done" || (line?.hasNext === true && !rolloverStopped && lineSupervisedOf(home));
+    // Simplification plan §4 item 2: a size finish whose continuation opens costs no Main turn either — paseo-bm staffs the
+    // continuation, and the Main gets a note. Its chain stopped, or a continuation that could not open, wakes the Main.
+    const sizedNote = !asNote && sizedPlace !== null && !rolloverStopped;
+    let continuationOpened = false;
+    const mainTo = asNote || sizedNote ? (mainTargetOf(home, worker.workspaceId, { requestId, to: managerId })?.to ?? managerId) : managerId;
+    const noteTo = asNote ? mainTo : null;
+    const reportInit: OutboxInit = noteTo !== null ? { kind: "report", requestId, from: worker.agentId, to: noteTo, text, noTurn: true } : { kind: "report", requestId, from: worker.agentId, to: mainTo, text };
     const stored = await storeThenDeliver(
       home,
       worker.workspaceId,
@@ -567,7 +599,7 @@ export function createDeliveringTools(deps: DeliveringToolDeps): DeliveringTools
         }
         // Delivery line design §6.3: an ended request settles the waits on it and on the requests it continues;
         // a size finish's work goes on, so its waits settle when its chain's head ends.
-        if ((phase === "finished" && sized === undefined) || phase === "stopped") settledWaits.push(...settleRequestWaits(home, worker.workspaceId, requestId, phase, reportSummaryOf(phase, { forPeer, buildAndTests, filesChanged, blockers }), at, log));
+        if ((phase === "finished" && (sized === undefined || rolloverStopped)) || phase === "stopped") settledWaits.push(...settleRequestWaits(home, worker.workspaceId, requestId, phase, reportSummaryOf(phase, { forPeer, buildAndTests, filesChanged, blockers }), at, log));
         // Missions design §2.3: a mission request's roster state follows its reports.
         noteRosterReport(home, requestId, phase, log, text);
         // Delivery line design §4.3: a placement's first finished with a commit asks the owner, once, for push and merge request.
@@ -594,6 +626,20 @@ export function createDeliveringTools(deps: DeliveringToolDeps): DeliveringTools
         // Delivery line design §2.6, §2.7: the size continuation opens before the report goes, so its delivery names it.
         const prev = sized === undefined ? null : locateRequest(home, requestId, worker.workspaceId);
         if (sized === undefined || prev === null) return;
+        if (rolloverStopped) {
+          try {
+            createAlertStore(home, { now }).raise({
+              workspaceId: prev.workspaceId,
+              kind: "rollover-stopped",
+              subject: requestId,
+              detail: `${emptyRollovers} size continuations in a row made no progress; its Main can split the step or continue it once more`,
+            });
+          } catch (error) {
+            log(`[paseo-bm] could not raise the rollover-stopped alert of request ${requestId}: ${reasonOf(error)}`);
+          }
+          log(`[paseo-bm] request ${requestId}: ${emptyRollovers} size continuations in a row made no progress; no further one was opened.`);
+          return;
+        }
         const final = parseReports(text, { agentId: worker.agentId, at })[0];
         const opened = await openContinuation(
           home,
@@ -602,8 +648,12 @@ export function createDeliveringTools(deps: DeliveringToolDeps): DeliveringTools
           { paseo, ...(deps.binder === undefined ? {} : { binder: deps.binder() }), log, now },
         );
         if ("ok" in opened) log(`[paseo-bm] could not open the size continuation of request ${requestId}: ${opened.text}`);
-        else if (carry) links.moveRequest(worker.workspaceId, requestId, opened);
+        else {
+          continuationOpened = true;
+          if (carry) links.moveRequest(worker.workspaceId, requestId, opened);
+        }
       },
+      sizedNote ? () => continuationOpened : undefined,
     );
     if ("ok" in stored) return stored;
     // After the report, in order; not awaited: none of these rejects.
@@ -614,6 +664,8 @@ export function createDeliveringTools(deps: DeliveringToolDeps): DeliveringTools
       await releaseSettledWaits(home, settledWaits, delivery);
       await releaseHeldOf({ workspaceId: worker.workspaceId, requestId, workerId: worker.agentId }, delivery);
     })();
+    // ADR-053 decision 7: a Main in a running turn reads the note there. Not awaited: it never rejects, and never starts a turn.
+    if (noteTo !== null || stored.delivery === "no-turn") void steerNotesInto(home, noteTo ?? mainTo, paseo, { now, log });
     if (phase === "stopped") {
       // Not awaited: the report is answered at once; a failure costs one log line.
       const stop = deps.stopReviewers ?? ((handle, workerId, workspaceId) => stopRunningReviewers(handle as StopPaseo, workerId, workspaceId));
@@ -866,10 +918,11 @@ export function createDeliveringTools(deps: DeliveringToolDeps): DeliveringTools
       return refused(`paseo-bm could not read the Workers of ${requestId} (${reasonOf(error)}); try again in a moment. ${nothing}`);
     }
     if (workerId === null) return refused(`request ${requestId} has no single live Worker to tell; tell the owner in one line. ${nothing}`);
-    // §7.17.3: the request takes an open link of this workspace when its Worker is bound.
+    // §7.17.3: the request takes an open link of this workspace when its Worker is bound; links run only inside a
+    // mission (ADR-053 decision 5), so the link is an ask-main of the request's own mission.
     let peer: string[] = [];
     if (peerLink !== undefined) {
-      const link = openLinkOf(home, peerLink, workspaceId);
+      const link = openLinkOf(home, peerLink, workspaceId, requestIndexOf(home, requestId)?.missionId ?? asked.missionId ?? null);
       if (typeof link === "string") return refused(`${link} ${nothing}`);
       if (liveBindingOf(createBindingStore(home, { log }).list(), workerId, "worker") === null) return refused(`${unboundPeerReason(peerLink)} ${nothing}`);
       peer = peerBriefOf(link, titleIn(await listedWorkspaces(paseo as DashboardPaseo), link.from.workspaceId));

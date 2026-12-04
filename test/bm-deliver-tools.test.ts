@@ -19,8 +19,8 @@ import {
   type DeliveringToolDeps,
   newWorkRefusalOf,
 } from "../plugin/server/deliver-tools";
-import { noteIn, peerBlockOf } from "../plugin/server/handoff";
 import { CUT_NOTE_LINE, clearSeenTurns, createInterruptionWatch } from "../plugin/server/interruption-watch";
+import { enqueueNotice } from "../plugin/server/main-channel";
 import { applyLine, heldRequestsOf, proposeLine, startHeldRequests } from "../plugin/server/held-requests";
 import { createMissionDecisionStore } from "../plugin/server/mission-decisions";
 import { createMissionRoster, noteRosterReport } from "../plugin/server/mission-roster";
@@ -29,9 +29,8 @@ import { PEER_RULES, createPeerLinkStore } from "../plugin/server/peer-links";
 import { peerReplyText } from "../plugin/server/peer-tools";
 import { offToolAlertOf } from "../plugin/server/off-tool-reviewer";
 import { createNoticeQueue } from "../plugin/server/notice-queue";
-import { OUTBOX_DIR_NAME, OUTBOX_SETTLED_MS, createOutbox } from "../plugin/server/outbox";
-import { createPrecedentStore } from "../plugin/server/precedent-store";
-import { clearProposedAnswers, proposedAnswersOf } from "../plugin/server/proposed-answers";
+import { OUTBOX_DIR_NAME, OUTBOX_SETTLED_MS, createOutbox, noTurnLeadOf } from "../plugin/server/outbox";
+import { clearProposedAnswers, proposeAnswers, takeProposedAnswers, type ProposedAnswers } from "../plugin/server/proposed-answers";
 import { clearRequestRegistryCache, createRequestRegistry } from "../plugin/server/request-registry";
 import { checkBlocks } from "../plugin/shared/bm-format";
 import { parseReports } from "../plugin/shared/bm-report";
@@ -174,7 +173,7 @@ describe("the bound lists (design §16.6)", () => {
   it("a bound Worker, Reviewer and Manager list their delivering tools; unbound agents keep today's lists", () => {
     expect(toolFacesFor("worker", true).map((face) => face.name)).toEqual(["bm_report", "bm_questions", "bm_create_reviewer", "bm_rereview", "bm_peers", "bm_ask_project", "bm_peer_reply", "bm_memory", "bm_reply"]);
     expect(toolFacesFor("reviewer", true).map((face) => face.name)).toEqual(["bm_review"]);
-    expect(toolFacesFor("manager", true).map((face) => face.name)).toEqual(["bm_create_worker", "bm_tell_worker", "bm_answers", "bm_peers", "bm_peer_reply", "bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_answer_fallback", "bm_hold_cancel", "bm_hold_release", "bm_split_mission", "bm_owner_question", "bm_memory", "bm_repo", "bm_link_workers", "bm_ask_mission", "bm_decisions"]);
+    expect(toolFacesFor("manager", true).map((face) => face.name)).toEqual(["bm_create_worker", "bm_tell_worker", "bm_answers", "bm_peers", "bm_peer_reply", "bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_answer_fallback", "bm_hold_cancel", "bm_hold_release", "bm_owner_question", "bm_memory", "bm_repo", "bm_link_workers", "bm_decisions"]);
     expect(toolFacesFor("worker").map((face) => face.name)).toEqual(["bm_report", "bm_reply"]);
     expect(toolFacesFor("reviewer").map((face) => face.name)).toEqual(["bm_review"]);
     expect(toolFacesFor("manager").map((face) => face.name)).toEqual(["bm_answers", "bm_decisions"]);
@@ -190,7 +189,7 @@ describe("the bound lists (design §16.6)", () => {
     const tools = (role: "worker" | "reviewer" | "manager") => withAgentTools(empty, role, "http://127.0.0.1:1/mcp/x", true)?.toolPolicy?.preapproved?.map((grant) => grant.tool);
     expect(tools("worker")).toEqual(["bm_report", "bm_questions", "bm_create_reviewer", "bm_rereview", "bm_peers", "bm_ask_project", "bm_peer_reply", "bm_memory", "bm_reply"]);
     expect(tools("reviewer")).toEqual(["bm_review"]);
-    expect(tools("manager")).toEqual(["bm_create_worker", "bm_tell_worker", "bm_answers", "bm_peers", "bm_peer_reply", "bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_answer_fallback", "bm_hold_cancel", "bm_hold_release", "bm_split_mission", "bm_owner_question", "bm_memory", "bm_repo", "bm_link_workers", "bm_ask_mission", "bm_decisions"]);
+    expect(tools("manager")).toEqual(["bm_create_worker", "bm_tell_worker", "bm_answers", "bm_peers", "bm_peer_reply", "bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_answer_fallback", "bm_hold_cancel", "bm_hold_release", "bm_owner_question", "bm_memory", "bm_repo", "bm_link_workers", "bm_decisions"]);
     expect(answer("reviewer", { jsonrpc: "2.0", id: 1, method: "tools/list" }, true)).toMatchObject({ result: { tools: [{ name: "bm_review" }] } });
   });
 });
@@ -203,7 +202,7 @@ describe("bm_report for a bound Worker (design §16.6)", () => {
   it("builds, stores a report record, delivers it to its Manager with the marker line, and notes tier and finishedAt", async () => {
     const { home, fake, tools } = setup();
     register(home);
-    const result = await tools.worker.call("bm_report", { ...REPORT, ...RESTATED, filesChanged: ["src/a.ts"] }, WORKER_CALLER);
+    const result = await tools.worker.call("bm_report", { ...REPORT, phase: "blocked", waitingFor: "the schema", filesChanged: ["src/a.ts"] }, WORKER_CALLER);
     expect(result.ok).toBe(true);
     expect(parsed(result)).toEqual({ recordId: "out-000000000001", delivery: "sent" });
     const [record] = createOutbox(home).list(WS);
@@ -400,13 +399,15 @@ describe("bm_report for a bound Worker (design §16.6)", () => {
     }
   });
 
-  it("keeps a handoffNote on the record, where handoff.ts reads it", async () => {
+  it("accepts an older Worker's handoffNote and drops it: the stored report carries none (ADR-053 decision 6)", async () => {
     const { home, tools } = setup();
     register(home);
     expect((await tools.worker.call("bm_report", { ...REPORT, phase: "beads-done", handoffNote: "Tried the cache; next, the CSV export." }, WORKER_CALLER)).ok).toBe(true);
     const [record] = createOutbox(home).list(WS);
-    const reports = parseReports(record!.text, { agentId: WORKER, at: record!.createdAt }).map((report) => ({ ...report, recordId: record!.id }));
-    expect(noteIn(turn({ agentId: WORKER, role: "worker", workspaceId: WS, requestId: REQ, reports }), [], REQ)).toBe("Tried the cache; next, the CSV export.");
+    expect(record!.text).not.toContain("handoffNote");
+    const reports = parseReports(record!.text, { agentId: WORKER, at: record!.createdAt });
+    expect(reports.map((report) => [report.requestId, report.phase])).toEqual([[REQ, "beads-done"]]);
+    expect(reports[0]).not.toHaveProperty("handoffNote");
   });
 
   it("beads-done starts no Main turn (ADR-045 decision 14): stored as a note, never enqueued, answering delivery no-turn; the registry and roster record it", async () => {
@@ -427,9 +428,10 @@ describe("bm_report for a bound Worker (design §16.6)", () => {
     expect(createRequestRegistry(home).get(WS, REQ)).toMatchObject({ tier: "Large", finishedAt: null });
     expect(createMissionRoster(home, { env: {} }).list(MID).find((entry) => entry.requestId === REQ)?.state).toBe("active");
 
-    // The Main reads it at the head of its next delivery.
+    // ADR-053 decision 7: a later report of the same request supersedes the note: its delivery shows none, and marks it shown.
     expect(parsed(await tools.worker.call("bm_report", { ...REPORT, phase: "blocked", waitingFor: "the schema" }, WORKER_CALLER))).toMatchObject({ delivery: "sent" });
-    expect(fake.sends[0]!.text.split("\n")[1]).toMatch(/^noted: report out-000000000001 from agent-worker: /);
+    expect(fake.sends[0]!.text).not.toContain("noted:");
+    expect(createOutbox(home).list(WS).find((record) => record.id === "out-000000000001")?.shownAt).toBe(T0.toISOString());
   });
 
   it("beads-done is addressed to the mission's current Main when the Worker's creator was replaced", async () => {
@@ -446,13 +448,45 @@ describe("bm_report for a bound Worker (design §16.6)", () => {
     expect(fake.sends).toEqual([]);
   });
 
-  it.each(["received", "blocked", "finished", "stopped"])("a %s report is delivered as before", async (phase) => {
+  it.each(["blocked", "finished", "stopped"])("a %s report is delivered as before: a turn of the Main (ADR-053 decision 7)", async (phase) => {
     const { home, fake, tools } = setup();
     register(home);
     const result = await tools.worker.call("bm_report", { ...REPORT, ...restatedAt(phase), phase, ...(phase === "blocked" ? { waitingFor: "the schema" } : {}) }, WORKER_CALLER);
     expect(parsed(result)).toMatchObject({ delivery: "sent" });
     expect(createOutbox(home).list(WS)[0]).toMatchObject({ state: "delivered", reason: null });
     expect(fake.sends.map((send) => send.id)).toEqual([MANAGER]);
+  });
+
+  it("ADR-053 decision 7: a received report starts no Main turn; it is a note the Main's next wake carries", async () => {
+    const { home, fake, queue, tools } = setup();
+    register(home);
+    const result = await tools.worker.call("bm_report", { ...REPORT, ...RESTATED }, WORKER_CALLER);
+    expect(parsed(result)).toMatchObject({ delivery: "no-turn" });
+    expect(createOutbox(home).list(WS)[0]).toMatchObject({ state: "delivered", reason: "no-turn", to: MANAGER });
+    expect(fake.sends).toEqual([]);
+    // Another wake of the Main — here a stall notice — carries the note at its head.
+    expect(await enqueueNotice({ home, targetId: MANAGER, kind: "BM-STALL", text: "BM-STALL\nrequest stalled", paseo: fake.paseo as never, queue, now: () => T0 })).toBe("sent");
+    expect(fake.sends.map((send) => send.id)).toEqual([MANAGER]);
+    expect(fake.sends[0]!.text.split("\n")[0]).toBe("BM-STALL");
+    expect(fake.sends[0]!.text.split("\n")[1]).toMatch(/^noted: report out-000000000001 from agent-worker: .*goal: The invoices page lists every invoice\./);
+    expect(createOutbox(home).list(WS).find((record) => record.id === "out-000000000001")?.shownAt).toBe(T0.toISOString());
+  });
+
+  it("ADR-045 decision 7, ADR-053 decision 7: received, beads-done, then finished with no wake between: the one wake shows the received goal and acceptance before the report, and not the beads-done", async () => {
+    const { home, fake, tools } = setup();
+    register(home);
+    expect(parsed(await tools.worker.call("bm_report", { ...REPORT, ...RESTATED }, WORKER_CALLER))).toMatchObject({ recordId: "out-000000000001", delivery: "no-turn" });
+    expect(parsed(await tools.worker.call("bm_report", { ...REPORT, phase: "beads-done" }, WORKER_CALLER))).toMatchObject({ recordId: "out-000000000002", delivery: "no-turn" });
+    expect(fake.sends).toEqual([]);
+    expect(parsed(await tools.worker.call("bm_report", { ...REPORT, phase: "finished" }, WORKER_CALLER))).toMatchObject({ recordId: "out-000000000003", delivery: "sent" });
+    expect(fake.sends).toHaveLength(1);
+    const lines = fake.sends[0]!.text.split("\n");
+    expect(lines[0]).toBe("BM-DELIVERY report out-000000000003");
+    expect(lines[1]).toMatch(/^noted: report out-000000000001 from agent-worker: goal: The invoices page lists every invoice\. acceptance: The page lists the invoices; An empty list reads as empty /);
+    expect(lines[2]).toBe("BM-REPORT");
+    expect(fake.sends[0]!.text).not.toContain("out-000000000002");
+    const notes = createOutbox(home).list(WS).filter((record) => record.reason === "no-turn");
+    expect(notes.map((record) => record.shownAt)).toEqual([T0.toISOString(), T0.toISOString()]);
   });
 
   it("finished or stopped clears the request's delivery-dropped alert", async () => {
@@ -633,7 +667,7 @@ describe("bm_report in a mission's placement (delivery line design §4.4, §4.6)
     expect(fake.sends[0]!.text).toContain(`finished, committed on ${BRANCH}.`);
   });
 
-  it.skipIf(!hasGit)("integration.ci off, the default (ADR-036 §17.1): verified is a check detected in the Worker's own turns; the report's ci is ignored; on restores CI", async () => {
+  it.skipIf(!hasGit)("integration.ci off, a constant (ADR-036 §17.1, ADR-053 decision 8): verified is a check detected in the Worker's own turns; the report's ci is ignored", async () => {
     const shell = (status: string, at: string) => ({ item: { type: "tool_call", callId: "c1", name: "Bash", status, error: null, detail: { type: "shell", command: "npm test" } }, timestamp: at });
     const turns = (repo: string) => [
       { item: { type: "tool_call", callId: "e1", name: "Edit", status: "completed", error: null, detail: { type: "edit", filePath: join(repo, "b.ts") } }, timestamp: "2026-10-23T10:01:00.000Z" },
@@ -641,14 +675,16 @@ describe("bm_report in a mission's placement (delivery line design §4.4, §4.6)
       shell("completed", "2026-10-23T10:03:00.000Z"),
     ];
     const finish = (sha: string) => ({ ...FINISHED, buildAndTests: "`npm test` passed", integration: { branch: BRANCH, commit: sha, pushed: true, mr: "https://gitlab.example/mr/7", ci: "failure" } });
-    for (const ci of ["off", "on"] as const) {
+    {
       const home = dataFolder();
       const { repo, sha } = placed(home);
       const run = setup({ home, timelines: { [WORKER]: turns(repo) } });
       register(home);
-      if (ci === "on") createCoordinationStore(home).set({ key: "integration.ci", value: "on" });
+      // A file 0.9.0 wrote with CI on is read as off.
+      mkdirSync(join(home, "coordination"), { recursive: true });
+      writeFileSync(join(home, "coordination", "settings.json"), JSON.stringify({ version: 1, integration: { ci: "on" } }));
       expect((await run.tools.worker.call("bm_report", finish(sha), WORKER_CALLER)).ok).toBe(true);
-      expect(run.fake.sends[0]!.text, ci).toContain(`${ci === "off" ? `\n\nfinished, committed on ${BRANCH}; verified.` : `\n\nfinished, committed on ${BRANCH}; CI red.`}\n\nfinish gate not passed: `);
+      expect(run.fake.sends[0]!.text).toContain(`\n\nfinished, committed on ${BRANCH}; verified.\n\nfinish gate not passed: `);
     }
     // Off, with no detected check (none run after the last edit): committed, with no CI words.
     const home = dataFolder();
@@ -920,7 +956,7 @@ describe("bm_questions for a bound Worker (design §16.6)", () => {
       ],
       prediction: { recommended: { optionKey: "a" } },
     });
-    // The delegation events see what opened (decision.opened, autonomy design §B.5).
+    // The opened hook sees what opened (onDecisionsOpened).
     expect(opened.map((batch) => batch.map((decision) => decision.id))).toEqual([[`q:${REQ}:Q1`, `q:${REQ}:Q2`]]);
     // The next call goes on from Q2, in a new round, and supersedes by its tag.
     const next = parsed(await tools.worker.call("bm_questions", { questions: [QUESTION({ text: "Push only the contract now?", supersedes: "Q1" })] }, WORKER_CALLER)) as unknown as Array<{ qn: string }>;
@@ -929,13 +965,12 @@ describe("bm_questions for a bound Worker (design §16.6)", () => {
     expect(store.get(`q:${REQ}:Q1`, WS)?.status).toBe("superseded");
   });
 
-  it("a question a precedent answers at once comes back answered, its delivery recorded as reaching the Worker", async () => {
+  it("nothing answers a question at open (ADR-053 decision 3): it comes back open, unanswered and undelivered", async () => {
     const { home, tools } = setup();
     register(home);
-    createPrecedentStore(home).save({ scope: WS, subject: "push-backends", text: "Push contract only", sourceDecisionId: null, expiresInDays: 30 }, T0);
     const [result] = parsed(await tools.worker.call("bm_questions", { questions: [QUESTION()] }, WORKER_CALLER)) as unknown as Array<Record<string, unknown>>;
-    expect(result).toEqual({ qn: "Q1", decisionId: `q:${REQ}:Q1`, state: "answered", answer: "a — Push contract only" });
-    expect(createDecisionStore(home).get(`q:${REQ}:Q1`, WS)).toMatchObject({ status: "answered", answer: { by: "precedent", optionKey: "a" }, delivery: { to: WORKER, outcome: "sent" } });
+    expect(result).toMatchObject({ qn: "Q1", decisionId: `q:${REQ}:Q1`, state: "open" });
+    expect(createDecisionStore(home).get(`q:${REQ}:Q1`, WS)).toMatchObject({ status: "open", answer: null, delivery: null });
   });
 
   it("a review-cap or review-budget question is refused, opening nothing (delivery line design §5.4, §5.6)", async () => {
@@ -1062,6 +1097,12 @@ describe("bm_review for a bound Reviewer (design §16.6)", () => {
 
 describe("bm_answers for a bound Manager: proposed, settled only with the owner's own message (design §16.6)", () => {
   const START = T0.toISOString();
+  /** What is held for the Manager's turn at START: taken, then held again as it was. */
+  const heldFor = (managerId: string): ProposedAnswers[] => {
+    const held = takeProposedAnswers(managerId, START);
+    for (const proposal of held) proposeAnswers(managerId, START, proposal);
+    return held;
+  };
   const managerTurn = (sent: ReturnType<typeof msg>[]) =>
     turn({ agentId: MANAGER, role: "manager", workspaceId: WS, startedAt: START, endedAt: new Date(T0.getTime() + 60_000).toISOString(), sent });
   const ANSWERS = { requestId: REQ, answers: [{ id: "Q1", option: "a", optionText: "Push contract only" }] };
@@ -1079,7 +1120,7 @@ describe("bm_answers for a bound Manager: proposed, settled only with the owner'
     const { home, tools } = await asked();
     const result = await tools.manager.call("bm_answers", { requestId: REQ, answers: [ANSWERS.answers[0], { id: "Q2", other: "SQLite, as in CI" }] }, MANAGER_CALLER);
     expect(parsed(result)).toEqual({ proposed: ["Q1", "Q2"] });
-    expect(proposedAnswersOf(MANAGER, START)).toHaveLength(1);
+    expect(heldFor(MANAGER)).toHaveLength(1);
     // Nothing is settled during the turn.
     expect(createDecisionStore(home).get(`q:${REQ}:Q1`, WS)?.status).toBe("open");
     const settled: Decision[][] = [];
@@ -1088,7 +1129,7 @@ describe("bm_answers for a bound Manager: proposed, settled only with the owner'
     expect(store.get(`q:${REQ}:Q1`, WS)).toMatchObject({ status: "answered", answer: { by: "owner", via: "chat-manager", optionKey: "a" } });
     expect(store.get(`q:${REQ}:Q2`, WS)).toMatchObject({ status: "answered", answer: { via: "chat-manager", words: "SQLite, as in CI" } });
     expect(settled.flat().map((decision) => decision.id)).toEqual([`q:${REQ}:Q1`, `q:${REQ}:Q2`]);
-    expect(proposedAnswersOf(MANAGER, START)).toEqual([]);
+    expect(takeProposedAnswers(MANAGER, START)).toEqual([]);
   });
 
   it("never settles without the owner's typed message in the same turn: a relayed agent message or a plugin notice does not count", async () => {
@@ -1127,7 +1168,7 @@ describe("bm_answers for a bound Manager: proposed, settled only with the owner'
     }
     const noStart = setup({ home, turnStart: null });
     expect((await noStart.tools.manager.call("bm_answers", ANSWERS, MANAGER_CALLER)).text).toMatch(/cannot tie these answers to your current turn/);
-    expect(proposedAnswersOf(MANAGER, START)).toEqual([]);
+    expect(takeProposedAnswers(MANAGER, START)).toEqual([]);
   });
 
   it("a Main's request in another repo: checked and proposed there, settled there at its turn's end (missions design §6)", async () => {
@@ -1142,7 +1183,7 @@ describe("bm_answers for a bound Manager: proposed, settled only with the owner'
     expect(createDecisionStore(home).get(`q:${REQ}:Q1`, BACK)?.status).toBe("open");
     const caller = { ...MANAGER_CALLER, agentId: MAIN, workspaceId: HOME_WS, missionId: "mis-0123456789" };
     expect(parsed(await tools.manager.call("bm_answers", ANSWERS, caller))).toEqual({ proposed: ["Q1"] });
-    expect(proposedAnswersOf(MAIN, START)).toEqual([{ workspaceId: BACK, requestId: REQ, answers: [{ id: "Q1", text: "a — Push contract only" }] }]);
+    expect(heldFor(MAIN)).toEqual([{ workspaceId: BACK, requestId: REQ, answers: [{ id: "Q1", text: "a — Push contract only" }] }]);
     const record = turn({ agentId: MAIN, role: "manager", workspaceId: HOME_WS, startedAt: START, endedAt: new Date(T0.getTime() + 60_000).toISOString(), sent: [msg(MAIN, new Date(T0.getTime() + 10_000).toISOString(), "a", "user")] });
     await materialise(home, record);
     expect(createDecisionStore(home).get(`q:${REQ}:Q1`, BACK)).toMatchObject({ status: "answered", answer: { by: "owner", via: "chat-manager", optionKey: "a" } });
@@ -1157,7 +1198,7 @@ describe("bm_answers for a bound Manager: proposed, settled only with the owner'
     const result = await context.tools.manager.call("bm_answers", ANSWERS, MANAGER_CALLER);
     expect(result.ok).toBe(false);
     expect(result.text).toContain(`input.answers[0]: q:${REQ}:Q1 asks a fact only the owner knows (ownerOnly)`);
-    expect(proposedAnswersOf(MANAGER, START)).toEqual([]);
+    expect(takeProposedAnswers(MANAGER, START)).toEqual([]);
   });
 
   it("an unbound Manager still gets the builder and its send line", async () => {
@@ -1336,10 +1377,12 @@ describe("peer links through bm_report and bm_tell_worker (design §7.17.3)", ()
   const ASKER: Agent = { id: "wrk-front", provider: "bm-worker/claude-opus-5", status: "idle", workspaceId: FRONT, labels: { "bm.role": "worker", "bm.requestId": REQ_FRONT } };
   const PEER_AGENTS = [...AGENTS, ASKER];
 
-  /** A link another project asked of this one; `take` gives it to REQ. */
+  /** The mission whose Worker asked: links run only inside a mission (ADR-053 decision 5). */
+  const MISSION = "mis-0000000001";
+  /** A link another repo's Worker of MISSION asked its Main; `take` gives it to REQ. */
   const askOfUs = (home: string, linkId = ANSWERED, take = true) => {
     const links = createPeerLinkStore(home, { newId: () => linkId, now: () => T0 });
-    links.createLink({ kind: "work", from: { workspaceId: FRONT, requestId: REQ_FRONT, agentId: ASKER.id, role: "worker" }, to: { workspaceId: WS, managerId: MANAGER }, text: "Add GET /api/orders." });
+    links.createLink({ kind: "work", route: "ask-main", missionId: MISSION, from: { workspaceId: FRONT, requestId: REQ_FRONT, agentId: ASKER.id, role: "worker" }, to: { workspaceId: WS, managerId: MANAGER }, text: "Add GET /api/orders." });
     if (take) links.takeLink(linkId, { workspaceId: WS, requestId: REQ, workerId: WORKER });
   };
   /** A link REQ asked of another project. */
@@ -1524,9 +1567,10 @@ describe("peer links through bm_report and bm_tell_worker (design §7.17.3)", ()
     expect(createOutbox(later.home).list(WS)[0]!.text).not.toContain(CUT_NOTE_LINE);
   });
 
-  it("bm_tell_worker with peerLink attaches an open link to a bound Worker's request and carries the peer: block and rules", async () => {
+  it("bm_tell_worker with peerLink attaches an open ask of the request's own mission to its bound Worker and carries the peer: block and rules", async () => {
     const { home, fake, tools } = setup();
     register(home);
+    createMissionRoster(home).add(MISSION, { requestId: REQ, workspaceId: WS, topic: "work", workerId: WORKER });
     askOfUs(home, ANSWERED, false);
     bindAgent(createBindingStore(home), WORKER, { role: "worker", workspaceId: WS, requestId: REQ, parentId: MANAGER });
     const result = await tools.manager.call("bm_tell_worker", { requestId: REQ, text: "The frontend needs this too.", peerLink: ANSWERED, about: "current" }, MANAGER_CALLER);
@@ -1534,13 +1578,14 @@ describe("peer links through bm_report and bm_tell_worker (design §7.17.3)", ()
     const block = [`peer: ${ANSWERED} from project "${FRONT}" (${FRONT}), request ${REQ_FRONT}`, "peerAsk:", "> Add GET /api/orders."];
     const [record] = createOutbox(home).list(WS);
     expect(fake.sends[0]!.text).toBe([`BM-DELIVERY message ${record!.id}`, `Continue ${REQ}.`, "The frontend needs this too.", ...block, "", ...PEER_RULES].join("\n"));
-    expect(peerBlockOf([record!.text])).toEqual([...block, ...PEER_RULES]);
+    expect(record!.text).toContain([...block, "", ...PEER_RULES].join("\n"));
     expect(link(home, ANSWERED)).toMatchObject({ state: "taken", to: { requestId: REQ, workerId: WORKER, managerId: MANAGER } });
   });
 
-  it("bm_tell_worker refuses a link that is not open or not this project's, and an unbound Worker, sending nothing", async () => {
+  it("bm_tell_worker refuses a link that is not open or not this project's, of another mission or a retired route, and an unbound Worker, sending nothing", async () => {
     const { home, fake, tools } = setup();
     register(home);
+    createMissionRoster(home).add(MISSION, { requestId: REQ, workspaceId: WS, topic: "work", workerId: WORKER });
     const tell = { requestId: REQ, text: "Take this on.", peerLink: ANSWERED, about: "current" };
     const notOpen = `link ${ANSWERED} is not an open ask of this project (bm_peers lists them). Nothing was sent.`;
     expect(await tools.manager.call("bm_tell_worker", tell, MANAGER_CALLER)).toEqual({ ok: false, text: notOpen });
@@ -1555,6 +1600,12 @@ describe("peer links through bm_report and bm_tell_worker (design §7.17.3)", ()
     expect(await tools.manager.call("bm_tell_worker", tell, MANAGER_CALLER)).toEqual({ ok: false, text: notOpen });
     createPeerLinkStore(home, { newId: () => "peer-0000000000f1" }).createLink({ kind: "work", from: { workspaceId: FRONT, requestId: REQ_FRONT, agentId: ASKER.id, role: "worker" }, to: { workspaceId: "wks_back", managerId: null }, text: "x" });
     expect((await tools.manager.call("bm_tell_worker", { ...tell, peerLink: "peer-0000000000f1" }, MANAGER_CALLER)).text).toBe(notOpen.replace(ANSWERED, "peer-0000000000f1"));
+    // An open ask of this repo, but of another mission, or of the retired project route (ADR-053 decision 5).
+    createPeerLinkStore(home, { newId: () => "peer-0000000000f2" }).createLink({ kind: "work", route: "ask-main", missionId: "mis-0000000002", from: { workspaceId: FRONT, requestId: REQ_FRONT, agentId: ASKER.id, role: "worker" }, to: { workspaceId: WS, managerId: MANAGER }, text: "x" });
+    createPeerLinkStore(home, { newId: () => "peer-0000000000f3" }).createLink({ kind: "work", from: { workspaceId: FRONT, requestId: REQ_FRONT, agentId: ASKER.id, role: "worker" }, to: { workspaceId: WS, managerId: MANAGER }, text: "x" });
+    for (const other of ["peer-0000000000f2", "peer-0000000000f3"]) {
+      expect((await tools.manager.call("bm_tell_worker", { ...tell, peerLink: other }, MANAGER_CALLER)).text).toBe(notOpen.replace(ANSWERED, other));
+    }
     expect(fake.sends).toEqual([]);
     expect(existsSync(join(home, OUTBOX_DIR_NAME))).toBe(false);
   });
@@ -1833,13 +1884,19 @@ describe("the goal restated at received (ADR-045 decision 7)", () => {
     }
   });
 
-  it("delivers with both lines shown, as a turn of the Main, and takes them on no other phase", async () => {
+  it("stores both lines in the report, a note that starts no Main turn (ADR-053 decision 7) and shows them at the Main's next wake; takes them on no other phase", async () => {
     const { home, fake, answer } = await received(RESTATED);
-    expect(parsed(answer).delivery).toBe("sent");
-    const delivered = fake.sends[0]!.text;
-    expect(delivered.split("\n")).toContain("goal: The invoices page lists every invoice.");
-    expect(delivered.split("\n")).toContain("acceptance: The page lists the invoices; An empty list reads as empty");
-    expect(checkBlocks(createOutbox(home).list(WS)[0]!.text).flatMap((block) => block.issues)).toEqual([]);
+    expect(parsed(answer).delivery).toBe("no-turn");
+    expect(fake.sends).toEqual([]);
+    const [note] = createOutbox(home).list(WS);
+    expect(note).toMatchObject({ kind: "report", state: "delivered", reason: "no-turn" });
+    expect(note!.text.split("\n")).toContain("goal: The invoices page lists every invoice.");
+    expect(note!.text.split("\n")).toContain("acceptance: The page lists the invoices; An empty list reads as empty");
+    expect(checkBlocks(note!.text).flatMap((block) => block.issues)).toEqual([]);
+    // The note line keeps the goal and its acceptance, so the Main can compare them with what the owner asked.
+    const line = noTurnLeadOf(home, MANAGER)!.text;
+    expect(line).toContain("goal: The invoices page lists every invoice.");
+    expect(line).toContain("acceptance: The page lists the invoices; An empty list reads as empty");
     const wrong = setup();
     register(wrong.home);
     expect((await wrong.tools.worker.call("bm_report", { ...REPORT, phase: "blocked", waitingFor: "x", ...RESTATED }, WORKER_CALLER)).text).toContain("input.goal: only a received report restates the goal; leave it out");
@@ -1857,21 +1914,20 @@ describe("the goal restated at received (ADR-045 decision 7)", () => {
     expect(createMissionRoster(home).get(missionId, REQ)).toMatchObject({ state: "active" });
   });
 
-  it("the owner's switch off: a Small received and a step's received start a Main turn as before; beads-done stays a note", async () => {
+  it("ADR-053 decision 7: whatever the owner's switch, a received and a beads-done stay notes", async () => {
     const small = setup();
     createCoordinationStore(small.home).set({ key: "line.supervised", value: false });
-    expect(parsed((await received({ tier: { level: "Small" } }, small)).answer).delivery).toBe("sent");
-    expect(small.fake.sends).toHaveLength(1);
+    expect(parsed((await received({ tier: { level: "Small" } }, small)).answer).delivery).toBe("no-turn");
+    expect(small.fake.sends).toEqual([]);
 
     const world = setup();
     register(world.home);
     const { missionId } = asStep(world.home);
     await startStep(world.home, missionId);
     createCoordinationStore(world.home).set({ key: "line.supervised", value: false });
-    expect(parsed(await world.tools.worker.call("bm_report", { ...REPORT, tier: { level: "Large" } }, WORKER_CALLER)).delivery).toBe("sent");
-    expect(world.fake.sends).toHaveLength(1);
+    expect(parsed(await world.tools.worker.call("bm_report", { ...REPORT, tier: { level: "Large" } }, WORKER_CALLER)).delivery).toBe("no-turn");
     expect(parsed(await world.tools.worker.call("bm_report", { ...REPORT, phase: "beads-done", tier: { level: "Large" } }, WORKER_CALLER)).delivery).toBe("no-turn");
-    expect(world.fake.sends).toHaveLength(1);
+    expect(world.fake.sends).toEqual([]);
   });
 
   it("a step's received needs neither at any tier: no Main turn, a note, recorded", async () => {

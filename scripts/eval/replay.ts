@@ -6,11 +6,11 @@
  *                          [--workspace <id>]... [--version <x.y.z | ISO..ISO>] [--json]
  *                          [--links-sample <n> --seed <n>]
  *
- * It reads, filters, hands everything to `plugin/shared/eval-metrics.ts` and
+ * It reads, filters, hands everything to `scripts/eval/eval-metrics.ts` and
  * prints: every number comes from that module, none is computed here.
  *
  * Read-only by construction: the data folder is read by
- * `plugin/server/eval-store.ts` (shared with the Insights RPC), which opens
+ * `scripts/eval/eval-store.ts`, which opens
  * files for reading only, takes no lock and writes nothing, so it can run
  * against the owner's real `~/.paseo-bm` while the plugin writes to it. A line
  * that does not parse, or a record that does not validate, is counted and
@@ -39,7 +39,10 @@
  *   `orchestrator/compactions.json` and `handoffs/<id>.json` (M-36, M-40,
  *   M-42);
  * - the outbox's records, `outbox/<workspaceId>.json`, without their text
- *   (M-44: the wait of each tell to a Worker).
+ *   (M-44: the wait of each tell to a Worker);
+ * - the stalls (M-45: stuck work): this build's `inbox/stalls.json` records,
+ *   the `request-stalled` alerts of `inbox/alerts.json` (0.9.0's stalls) and
+ *   an older build's `orchestrator/stalls.json` — times, ids and Workers only.
  *
  * The output holds numbers only — no message text, no path — plus the window,
  * the filters, the workspace ids and labels, and the ids of the heaviest
@@ -81,7 +84,7 @@ import {
   type ReviewTier,
   type Spread,
   type SpreadByRole,
-} from "../../plugin/shared/eval-metrics.js";
+} from "./eval-metrics.js";
 import { DECISION_CLASSES, REVERSAL_KINDS } from "../../plugin/shared/decisions.js";
 import { resolveDataHome } from "../../plugin/server/data-home.js";
 import {
@@ -92,7 +95,7 @@ import {
   workspaceDirectoriesOf,
   workspacesOfWake,
   type StoreRead,
-} from "../../plugin/server/eval-store.js";
+} from "./eval-store.js";
 import { LINKS_SAMPLE_MAX, LINKS_SEED_MAX, auditLinks, renderLinksAudit, type LinksAudit, type LinksSample, type SyncGitRunner } from "./links-audit.js";
 
 export const REPLAY_SCHEMA_VERSION = 1;
@@ -236,8 +239,8 @@ export function parseReplayArgs(argv: readonly string[], deps: ReplayDeps = {}):
 }
 
 // ── Reading the store ───────────────────────────────────────────────────────
-// The read-only reader lives in the plugin (`plugin/server/eval-store.ts`), so
-// the Insights RPC reads exactly as the replay does.
+// The read-only reader lives beside the replay (`eval-store.ts`); the suite's
+// scoring reads with it too.
 
 export { readStore, type StoreRead };
 
@@ -259,6 +262,9 @@ interface Selection {
   records: TraceRecord[];
   proposals: unknown[] | undefined;
   stalls: Record<string, unknown> | undefined;
+  /** M-45: the stall records and `request-stalled` alerts of the workspaces kept. */
+  stallRecords: unknown[] | undefined;
+  stallAlerts: unknown[] | undefined;
   notes: EvalNote[] | undefined;
   decisions: unknown[] | undefined;
   wakes: unknown[] | undefined;
@@ -294,7 +300,7 @@ interface Selection {
  */
 function select(store: StoreRead, options: ReplayOptions, workspaceIds: ReadonlySet<string> | null): Selection {
   const selected = selectWorkspaces(store, workspaceIds);
-  let { records, proposals, stalls, notes, decisions, wakes, interventions, dangers, missionDecisions, compactions, handoffs, outbox } = selected;
+  let { records, proposals, stalls, stallRecords, stallAlerts, notes, decisions, wakes, interventions, dangers, missionDecisions, compactions, handoffs, outbox } = selected;
   let recordsWithoutVersion = 0;
   let orchestratorEntriesNotAttributed = 0;
 
@@ -323,6 +329,11 @@ function select(store: StoreRead, options: ReplayOptions, workspaceIds: Readonly
       });
     }
     if (stalls !== undefined) stalls = Object.fromEntries(keep(Object.entries(stalls), ([, entry]) => inSpan(fieldOf(entry, "raisedAt"))));
+    // A stall record by its stall's start, else its last prompt, else its last write; an alert by when it was raised.
+    if (stallRecords !== undefined) {
+      stallRecords = keep(stallRecords, (entry) => inSpan(fieldOf(fieldOf(entry, "stall"), "since") ?? fieldOf(fieldOf(entry, "lastPrompt"), "at") ?? fieldOf(entry, "updatedAt")));
+    }
+    if (stallAlerts !== undefined) stallAlerts = keep(stallAlerts, (entry) => inSpan(fieldOf(entry, "since")));
     if (notes !== undefined) notes = keep(notes, (note) => inSpan(note.at));
     if (decisions !== undefined) {
       decisions = keep(decisions, (entry) => {
@@ -344,6 +355,8 @@ function select(store: StoreRead, options: ReplayOptions, workspaceIds: Readonly
     records,
     proposals,
     stalls,
+    stallRecords,
+    stallAlerts,
     notes,
     decisions,
     wakes,
@@ -395,7 +408,7 @@ function split(metrics: EvalMetrics): { metrics: ReplayMetrics; unknowns: EvalMe
 /** True when a workspace has anything in the window worth a row. */
 function hasActivity(metrics: EvalMetrics): boolean {
   const turns = Object.values(metrics.supplementary.turnsByRole).reduce((sum, count) => sum + count, 0);
-  return metrics.requests.inWindow > 0 || turns > 0 || metrics.a7.wakes > 0;
+  return metrics.requests.inWindow > 0 || turns > 0 || metrics.a7.wakes > 0 || metrics.m45.stalls > 0;
 }
 
 /** The records the replay keeps for its `--workspace` and `--version`, which the links audit draws its finished requests from. */
@@ -423,6 +436,10 @@ export function buildReport(store: StoreRead, options: ReplayOptions): ReplayRep
     if (id !== null) candidateIds.add(id);
   }
   for (const entry of whole.selection.wakes ?? []) for (const id of workspacesOfWake(entry)) if (filterIds === null || filterIds.has(id)) candidateIds.add(id);
+  for (const entry of [...(whole.selection.stallRecords ?? []), ...(whole.selection.stallAlerts ?? [])]) {
+    const id = fieldOf(entry, "workspaceId");
+    if (typeof id === "string") candidateIds.add(id);
+  }
   const byWorkspace: ReplayReport["byWorkspace"] = [];
   for (const id of [...candidateIds].sort()) {
     const { metrics } = run(new Set([id]));
@@ -774,6 +791,12 @@ export function renderMarkdown(report: ReplayReport): string {
         ? `${formatValue(tells.waitMinutes.p50)} / ${formatValue(tells.waitMinutes.p90)} · ${tells.delivered} / ${tells.tells} · ${tells.steered} · ${tells.replaced} · ${tells.queuedAtEnd}`
         : "outbox not read"
     } |`,
+  );
+  // Simplification plan §1, ADR-053 decision 2: M-45, stuck work — the wait to a stalled request's next Worker turn, and the stalls left alone for 24 hours.
+  const stuck = metrics.m45;
+  const stuckSources = [stuck.stallStoreIncluded ? null : "stall records not read", stuck.alertsIncluded ? null : "alerts not read"].filter((part) => part !== null);
+  lines.push(
+    `| M-45 stuck work: stalls (dated by their prompt) · to the Worker's next turn p50 / p90 / max minutes · no next turn · left alone 24 h · owner alerts | ${stuck.stalls} (${stuck.byPrompt}) · ${formatValue(stuck.toNextWorkerTurnMinutes.p50)} / ${formatValue(stuck.toNextWorkerTurnMinutes.p90)} / ${formatValue(stuck.toNextWorkerTurnMinutes.max)} · ${stuck.withoutNextTurn} · ${stuck.leftAlone24h} · ${stuck.ownerAlerts}${stuckSources.length === 0 ? "" : ` (${stuckSources.join(", ")})`} |`,
     "",
   );
 

@@ -15,7 +15,7 @@ import {
 import type { CliOutcome, PaseoCliDeps } from "../plugin/server/paseo-cli";
 import type { ProviderMode } from "../plugin/server/role-mode";
 import { markCleanedUpThisRun, rolePaseoToolsPolicy } from "../plugin/server/setup-roles";
-import contribute, { readManagerInstructions } from "../plugin/index.server";
+import contribute from "../plugin/index.server";
 import { managerEnsureRpc, type FallbackIncident } from "../plugin/shared/contracts";
 import { createAlertStore } from "../plugin/server/alert-store";
 import { unboundManagerAlertOf } from "../plugin/server/outdated-agents";
@@ -51,6 +51,8 @@ const managerMd = readFileSync(
   fileURLToPath(new URL("../plugin/roles/manager.md", import.meta.url)),
   "utf8",
 );
+/** The Manager's instructions as the server embeds them (`roles-content.test.ts` pins them byte for byte). */
+const readManagerInstructions = async (): Promise<string> => managerMd;
 
 const WS = "ws-1";
 
@@ -86,12 +88,12 @@ interface FakeOptions {
   available?: Array<{ provider: string; available: boolean }>;
   /** What `providers.listModels` answers per provider. */
   models?: Record<string, Array<{ id: string }>>;
-  /** The Worker, Reviewer and Orchestrator profiles; absent → `otherRoleProfiles()`. */
+  /** The Worker and Reviewer profiles; absent → `otherRoleProfiles()`. */
   otherProfiles?: ManagerAgentProfile[];
 }
 
-/** The Worker, Reviewer and Orchestrator profiles besides the Manager's; every test's config carries them. */
-const otherRoleProfiles = (): ManagerAgentProfile[] => roleProfiles(undefined, ["worker", "reviewer", "orchestrator"]);
+/** The Worker and Reviewer profiles besides the Manager's; every test's config carries them. */
+const otherRoleProfiles = (): ManagerAgentProfile[] => roleProfiles(undefined, ["worker", "reviewer"]);
 
 function agent(overrides: Partial<ManagerAgentSnapshot> & { id: string }): ManagerAgentSnapshot {
   return {
@@ -592,16 +594,16 @@ describe("manager.ensure sets the machine up (0.4.0, ADR-012 decision 4)", () =>
       ...extra,
     });
 
-  it("creates the four roles on the way in, then the Manager, and says so", async () => {
+  it("creates the three roles on the way in, then the Manager, and says so", async () => {
     const fake = fresh();
 
     const result = await ensureManager({ workspaceId: WS }, { ...deps(fake.paseo), log: () => {} });
 
     expect(fake.patches).toHaveLength(1);
-    expect(Object.keys(fake.config().providers)).toEqual(["bm-manager", "bm-worker", "bm-reviewer", "bm-orchestrator"]);
+    expect(Object.keys(fake.config().providers)).toEqual(["bm-manager", "bm-worker", "bm-reviewer"]);
     expect(result.created).toBe(true);
     expect(result.setupNotice).toBe(
-      "paseo-bm created its roles with defaults (codex · gpt-5.6-sol). Change them in Settings → Agents.",
+      "paseo-bm created its roles with defaults (codex · gpt-5.6-sol). Change them in Settings → More → Agents.",
     );
   });
 
@@ -617,20 +619,19 @@ describe("manager.ensure sets the machine up (0.4.0, ADR-012 decision 4)", () =>
 
     expect(result.setupNotice).toBe(
       "paseo-bm created its roles with defaults (codex · gpt-5.6-sol; the Reviewer on claude · claude-opus-5, another model family). " +
-        "Change them in Settings → Agents.",
+        "Change them in Settings → More → Agents.",
     );
   });
 
-  it("names only the Orchestrator on a machine updated from 0.4.x, which had the other three roles", async () => {
-    const threeRoles = roleAliases();
-    delete threeRoles["bm-orchestrator"];
-    const fake = fresh({ providers: threeRoles, profiles: [bmManagerProfile], injectIntoAgents: true });
+  it("names only the role it created on a machine that had the other two", async () => {
+    const twoRoles = roleAliases(undefined, ["manager", "worker"]);
+    const fake = fresh({ providers: twoRoles, profiles: [bmManagerProfile], otherProfiles: roleProfiles(undefined, ["worker"]), injectIntoAgents: true });
 
     const result = await ensureManager({ workspaceId: WS }, { ...deps(fake.paseo), log: () => {} });
 
-    expect(Object.keys(fake.config().providers)).toEqual(["bm-manager", "bm-worker", "bm-reviewer", "bm-orchestrator"]);
+    expect(Object.keys(fake.config().providers)).toEqual(["bm-manager", "bm-worker", "bm-reviewer"]);
     expect(result.setupNotice).toBe(
-      "paseo-bm created its Beads Orchestrator role with defaults (codex · gpt-5.6-sol). Change it in Settings → Agents.",
+      "paseo-bm created its Beads Reviewer role with defaults (codex · gpt-5.6-sol). Change it in Settings → More → Agents.",
     );
   });
 
@@ -650,7 +651,7 @@ describe("manager.ensure sets the machine up (0.4.0, ADR-012 decision 4)", () =>
     const second = await ensureManager({ workspaceId: WS }, deps(fake.paseo));
 
     expect(first.setupNotice).toBe(
-      "Paseo's agent tools are off, so the Manager may not be able to create a Worker. Allow them in Settings → Agents.",
+      "Paseo's agent tools are off, so the Manager may not be able to create a Worker. Allow them in Settings → More → Agents.",
     );
     expect(second.setupNotice).toBe(first.setupNotice);
   });
@@ -661,8 +662,8 @@ describe("manager.ensure sets the machine up (0.4.0, ADR-012 decision 4)", () =>
     const result = await ensureManager({ workspaceId: WS }, { ...deps(fake.paseo), log: () => {} });
 
     expect(result.setupNotice).toBe(
-      "paseo-bm created its roles with defaults (codex · gpt-5.6-sol). Change them in Settings → Agents. " +
-        "Paseo's agent tools are off, so the Manager may not be able to create a Worker. Allow them in Settings → Agents.",
+      "paseo-bm created its roles with defaults (codex · gpt-5.6-sol). Change them in Settings → More → Agents. " +
+        "Paseo's agent tools are off, so the Manager may not be able to create a Worker. Allow them in Settings → More → Agents.",
     );
   });
 
@@ -677,11 +678,11 @@ describe("manager.ensure sets the machine up (0.4.0, ADR-012 decision 4)", () =>
     expect((error as ManagerEnsureError).code).toBe("E_PROVIDER_UNAVAILABLE");
     // The call that created the roles still says so: a later open no longer would.
     expect((error as Error).message).toBe(
-      "E_PROVIDER_UNAVAILABLE: paseo-bm created its roles with defaults (codex · gpt-5.6-sol). Change them in Settings → Agents. " +
+      "E_PROVIDER_UNAVAILABLE: paseo-bm created its roles with defaults (codex · gpt-5.6-sol). Change them in Settings → More → Agents. " +
         AGENT_TOOLS_OFF_MESSAGE,
     );
     expect(fake.createCalls).toHaveLength(0);
-    expect(Object.keys(fake.config().providers)).toEqual(["bm-manager", "bm-worker", "bm-reviewer", "bm-orchestrator"]);
+    expect(Object.keys(fake.config().providers)).toEqual(["bm-manager", "bm-worker", "bm-reviewer"]);
   });
 
   it("refuses with the agent-tools sentence alone when the roles already existed", async () => {
@@ -779,11 +780,7 @@ describe("plugin server entry", () => {
     }
   });
 
-  it("reads roles/manager.md from the payload", async () => {
-    expect(await readManagerInstructions()).toBe(managerMd);
-  });
-
-  it("creates a new mission's Main in the Missions home with the owner's global precedents only, under the role file's label (autonomy design §B.6, missions design §3.5, §3.6)", async () => {
+  it("creates a new mission's Main in the Missions home with no owner precedents, under the role file's label (ADR-053, missions design §3.5, §3.6)", async () => {
     const dataHome = mkdtempSync(join(isolatedHome, "bm-precedents-"));
     process.env.PASEO_BM_HOME = dataHome;
     try {
@@ -814,10 +811,12 @@ describe("plugin server entry", () => {
       expect(workspaceId).not.toBe(WS);
       const prompt = String(options.config.systemPrompt);
       expect(prompt.startsWith(managerMd.trimEnd())).toBe(true);
-      expect(prompt).toContain("## Owner precedents\n\n- `subject-global` — Answer global. (all projects, until 2099-10-20)\n");
+      // A precedents file left from an earlier version is never read into the prompt (ADR-053).
+      expect(prompt).not.toContain("\n## Owner precedents\n");
+      expect(prompt).not.toContain("subject-global");
       expect(prompt).not.toContain("subject-mine");
       expect(prompt).not.toContain("subject-theirs");
-      // Precedents never make a Manager outdated: the label hashes the role file only.
+      // The label hashes the role file only.
       expect(options.labels).toMatchObject({ "bm.instructions": MANAGER_HASH });
     } finally {
       delete process.env.PASEO_BM_HOME;

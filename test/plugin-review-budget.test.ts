@@ -21,7 +21,7 @@ import { createCoordinationStore } from "../plugin/server/coordination-store";
 import { readCoordinationSettings } from "../plugin/server/coordination-rpc";
 import { DEFAULT_COORDINATION_SETTINGS } from "../plugin/shared/coordination";
 import { ruleInputOf } from "../plugin/server/request-trace";
-import { flagsOf } from "../plugin/shared/orchestrator-rules";
+import { flagsOf } from "../plugin/shared/review-cap";
 import { createRequestRegistry } from "../plugin/server/request-registry";
 import { reviewerBriefLineOf } from "../plugin/shared/notices";
 
@@ -252,38 +252,45 @@ function daemonWith(options: { managerStatus?: string; managerArchivedAt?: strin
 const ended = (id: string, provider: string) =>
   ({ agent: { id, workspaceId: WS, parentAgentId: null, provider, cwd: "/repo", title: null }, turnId: "t", outcome: { kind: "completed" }, timeline: [] }) as never;
 
-// Delivery line design §5.3: the cap is made of the owner's review settings, in Settings → Coordination.
-describe("the owner's review settings (Settings → Coordination)", () => {
+// Delivery line design §5.3: the cap is made of the review settings, constants since ADR-053 decision 8.
+describe("the review settings, constants since ADR-053 decision 8", () => {
   const store = () => createCoordinationStore(home);
+  /** A settings file an older build wrote, still storing review.callsPerBatch 4. */
+  const storeOldCallsPerBatch = () => {
+    mkdirSync(dirname(store().path), { recursive: true });
+    writeFileSync(store().path, JSON.stringify({ version: 1, review: { callsPerBatch: 4 } }));
+  };
 
-  it("a changed review.callsPerBatch changes the notice: a Small request within a cap of 4 is quiet, past it the notice names 4", async () => {
+  it("review.callsPerBatch is the constant 3 in the notice: set() refuses it, and a file that still stores 4 is ignored, so the notice names 3", async () => {
+    expect(() => store().set({ key: "review.callsPerBatch", value: 4 })).toThrow("review.callsPerBatch is no longer a setting: it is fixed at 3");
+    storeOldCallsPerBatch();
     await seedRequest();
     await reviewCall("agent-rev-1", 5);
-    await reviewCall("agent-rev-1", 7);
-    store().set({ key: "review.callsPerBatch", value: 4 });
     const { paseo, sends } = daemonWith();
     const told = createBudgetTold(() => {});
     const pending = new Map<string, BudgetOverrun>();
     expect(await checkReviewBudget(ended("agent-rev-1", "bm-reviewer"), { location, paseo, told, pending })).toBe("within");
-    await reviewCall("agent-rev-1", 9);
+    await reviewCall("agent-rev-1", 7);
     expect(await checkReviewBudget(ended("agent-rev-1", "bm-reviewer"), { location, paseo, told, pending })).toBe("sent");
-    expect(sends.map((send) => send.text)).toEqual([budgetNotice({ requestId: REQ, tier: "Small", calls: 5, budget: 4, managerAgentId: MANAGER })]);
-    expect(sends[0]!.text).toContain("the Small review cap is 4.");
+    expect(sends.map((send) => send.text)).toEqual([budgetNotice({ requestId: REQ, tier: "Small", calls: 4, budget: 3, managerAgentId: MANAGER })]);
+    expect(sends[0]!.text).toContain("the Small review cap is 3.");
   });
 
-  it("a changed review.callsPerBatch changes the review.over-budget rule the stall pass reads", () => {
+  it("review.callsPerBatch is the constant 3 in the review.over-budget rule the stall pass reads: a file that still stores 4 is ignored", () => {
     const review = () => readCoordinationSettings({ home }).review;
     const rule = (calls: number) =>
       flagsOf(ruleInputOf(trace({ tier: "Large", reviewCalls: calls, reviewerIds: ["agent-rev-1"] }), { calls: 0, milestones: 2 }), { review: review() }).find(
         (flag) => flag.rule === "review.over-budget",
       )?.state;
-    // A Large request of two milestone batches: a cap of 6.
-    expect(rule(7)).toBe("raised");
-    store().set({ key: "review.callsPerBatch", value: 4 });
-    expect(rule(7)).toBeUndefined();
-    expect(rule(9)).toBe("raised");
-    expect(overrunOf(trace({ tier: "Large", reviewCalls: 8 }), review(), { calls: 0, milestones: 2 })).toBeNull();
-    expect(overrunOf(trace({ tier: "Large", reviewCalls: 9 }), review(), { calls: 0, milestones: 2 })).toMatchObject({ calls: 9, budget: 8 });
+    // A Large request of two milestone batches: a cap of 6, with or without the stored 4.
+    for (const stored of [false, true]) {
+      if (stored) storeOldCallsPerBatch();
+      expect(review(), `stored ${stored}`).toEqual({ maxRereviews: 3, callsPerBatch: 3 });
+      expect(rule(6), `stored ${stored}`).toBeUndefined();
+      expect(rule(7), `stored ${stored}`).toBe("raised");
+      expect(overrunOf(trace({ tier: "Large", reviewCalls: 6 }), review(), { calls: 0, milestones: 2 })).toBeNull();
+      expect(overrunOf(trace({ tier: "Large", reviewCalls: 7 }), review(), { calls: 0, milestones: 2 })).toMatchObject({ calls: 7, budget: 6 });
+    }
   });
 
   it("an unreadable store reads the default review settings, with one log line; a missing one, silently", () => {

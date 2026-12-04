@@ -5,13 +5,23 @@ import { PENDING_CALLER_MESSAGE, createBindingStore, type ToolCaller } from "../
 import { createAlertStore } from "../plugin/server/alert-store";
 import { clearJsonFileCache } from "../plugin/server/data-files";
 import { DELIVERY_NOT_BOUND_MESSAGE, NO_PASEO_DELIVERY_MESSAGE } from "../plugin/server/deliver-tools";
-import { AGENT_TOOLS_OFF_TOOL_MESSAGE } from "../plugin/server/manager";
 import { createNoticeQueue, type NoticePaseo } from "../plugin/server/notice-queue";
-import { orchestratorHomeOf } from "../plugin/server/orchestrator-agent";
+import { orchestratorHomeOf } from "../plugin/server/data-home";
 import { OUTBOX_DIR_NAME, createOutbox, createOutboxResend, deliverRecord } from "../plugin/server/outbox";
-import { UNBOUND_MANAGER_DETAIL } from "../plugin/server/outdated-agents";
-import { MAX_LIVE_LINKS_PER_REQUEST, createPeerLinkStore, type PeerLink } from "../plugin/server/peer-links";
-import { PEERS_LINKS_SHOWN, answererOf, askerOf, createPeerTools, peerDelivered, peerMessageText, peerReplyText, type PeerToolDeps } from "../plugin/server/peer-tools";
+import { MAX_LIVE_LINKS_PER_REQUEST, createPeerLinkStore, type NewPeerLink, type PeerLink } from "../plugin/server/peer-links";
+import {
+  NO_MISSION_ASK_MESSAGE,
+  PEERS_LINKS_SHOWN,
+  RETIRED_LINK_REASON,
+  answererOf,
+  askerOf,
+  createPeerTools,
+  createRetiredLinkSweep,
+  peerDelivered,
+  peerMessageText,
+  peerReplyText,
+  type PeerToolDeps,
+} from "../plugin/server/peer-tools";
 import { openLinkOf } from "../plugin/server/create-worker";
 import { clearRequestIndexCache, createMissionRoster } from "../plugin/server/mission-roster";
 import { createMissionStore } from "../plugin/server/mission-store";
@@ -24,11 +34,14 @@ import { bindAgent } from "./helpers/bindings";
 import { dataFolder, removeDataFolders } from "./helpers/data-folder";
 
 /**
- * The peer tools (design §7.17.3, §7.17.4; ADR-028): bm_peers, bm_ask_project
- * and bm_peer_reply — every refusal, what each stores and sends, the pinned
- * delivery texts, and who receives at each attempt (askerOf, answererOf, a
- * resend after a reload). Temporary data folders, the shared fake Paseo and a
- * notice queue of the test's own.
+ * The peer tools (design §7.17.3, §7.17.4; missions design §2.6, §4, §5;
+ * ADR-053 decision 5): bm_peers, bm_ask_project (a mission's Worker asks its
+ * own Main), bm_peer_reply and bm_link_workers — every refusal, what each
+ * stores and sends, the pinned delivery texts, who receives at each attempt
+ * (askerOf, answererOf, a resend after a reload), and the retired routes:
+ * no link between projects outside a mission or between missions is opened,
+ * and a stored live one is closed at load, its Mains told once. Temporary
+ * data folders, the shared fake Paseo and a notice queue of the test's own.
  */
 
 const A = "wks_a";
@@ -72,14 +85,13 @@ const MANAGER_B: ToolCaller = { agentId: "mgr-b", role: "manager", workspaceId: 
 
 const ASK = { project: B, request: "Add GET /api/orders returning { id, total }.\nNeeded for the orders page.", context: [{ fact: "The page lists orders", source: "owner's message" }] };
 
-function setup(options: { agents?: FakeAgent[]; paseo?: boolean; config?: Record<string, unknown>; bindB?: boolean; openManager?: PeerToolDeps["openManager"]; workspaces?: (home: string) => Array<Record<string, unknown>> } = {}) {
+function setup(options: { agents?: FakeAgent[]; paseo?: boolean; bindB?: boolean; workspaces?: (home: string) => Array<Record<string, unknown>> } = {}) {
   const home = dataFolder();
   const agents = options.agents ?? AGENTS;
   const ids = [...agents.map((entry) => entry.id), "mgr-new", "wrk-a2", "wrk-b", "wrk-x"];
-  const fake = fakePaseo({ agents, workspaces: options.workspaces?.(home) ?? WORKSPACES, statuses: Object.fromEntries(ids.map((id) => [id, ["idle"]])), config: options.config ?? { mcp: { injectIntoAgents: true } } });
+  const fake = fakePaseo({ agents, workspaces: options.workspaces?.(home) ?? WORKSPACES, statuses: Object.fromEntries(ids.map((id) => [id, ["idle"]])), config: { mcp: { injectIntoAgents: true } } });
   const queue = createNoticeQueue({ log: () => {} });
   const logs: string[] = [];
-  const opened: string[] = [];
   let n = 0;
   let l = 0;
   const env = { PASEO_PASSWORD: "hunter2" } as NodeJS.ProcessEnv;
@@ -91,13 +103,6 @@ function setup(options: { agents?: FakeAgent[]; paseo?: boolean; config?: Record
     queue,
     outbox: { newId: () => `out-${(n += 1).toString(16).padStart(12, "0")}`, env },
     links: { newId: () => `peer-${(l += 1).toString(16).padStart(12, "0")}`, env },
-    openManager:
-      options.openManager ??
-      (async (_paseo, workspaceId) => {
-        opened.push(workspaceId);
-        fake.setAgents([...fake.agents, agent("mgr-new", workspaceId, "manager")]);
-        return "mgr-new";
-      }),
   };
   const bindings = createBindingStore(home);
   bindAgent(bindings, "mgr-a", { role: "manager", workspaceId: A });
@@ -107,7 +112,7 @@ function setup(options: { agents?: FakeAgent[]; paseo?: boolean; config?: Record
   registry.register(A, REQ_A2, { source: "tool", managerId: "mgr-other", workerId: "wrk-x" });
   const tools = createPeerTools(deps);
   const call = (role: "manager" | "worker", name: string, input: unknown, caller: ToolCaller | null) => tools[role].call(name, input, caller);
-  return { home, fake, queue, logs, opened, tools, call };
+  return { home, fake, queue, logs, tools, call };
 }
 
 const parsed = (answer: { ok: boolean; text: string }) => {
@@ -116,6 +121,63 @@ const parsed = (answer: { ok: boolean; text: string }) => {
 };
 
 const links = (home: string) => createPeerLinkStore(home);
+
+/** A link written straight to the store, as an older build or a test of the store writes it. */
+const stored = (home: string, linkId: string, init: NewPeerLink): PeerLink => {
+  const created = createPeerLinkStore(home, { newId: () => linkId, now: () => T0 }).createLink(init);
+  if (!created.ok) throw new Error(created.reasons.join("; "));
+  return created.link;
+};
+
+// ---------------------------------------------------------------------------
+// A mission (missions design §2.6, §4, §5): two missions of one home, three
+// Workers of SHOP in two repos.
+// ---------------------------------------------------------------------------
+
+const HOME_WS = "wks_home";
+const C = "wks_c";
+const REQ_M = "req-20261009T100000Z";
+const REQ_N = "req-20261009T110000Z";
+const REQ_P = "req-20261009T120000Z";
+const SHOP = "mis-0000000001";
+const OPS = "mis-0000000002";
+const MAIN = agent("main-1", HOME_WS, "manager");
+const MAIN2 = agent("main-2", HOME_WS, "manager");
+const WRK_M = agent("wrk-m", A, "worker", { "bm.requestId": REQ_M, "paseo.parent-agent-id": "main-1" });
+const WRK_N = agent("wrk-n", B, "worker", { "bm.requestId": REQ_N, "paseo.parent-agent-id": "main-1" });
+const WRK_P = agent("wrk-p", A, "worker", { "bm.requestId": REQ_P, "paseo.parent-agent-id": "main-1" });
+const MISSION_AGENTS = [...AGENTS, MAIN, MAIN2, WRK_M, WRK_N, WRK_P];
+const mainCaller = (agentId: string): ToolCaller => ({ agentId, role: "manager", workspaceId: HOME_WS, requestId: null, parentId: null, batchId: null });
+const workerCaller = (agentId: string, workspaceId: string, requestId: string): ToolCaller => ({ agentId, role: "worker", workspaceId, requestId, parentId: "main-1", batchId: null });
+const WORKER_M = workerCaller("wrk-m", A, REQ_M);
+const WORKER_N = workerCaller("wrk-n", B, REQ_N);
+const WORKER_P = workerCaller("wrk-p", A, REQ_P);
+
+function missionSetup(agents: FakeAgent[] = MISSION_AGENTS) {
+  const env = setup({ agents, workspaces: () => [...WORKSPACES, { id: HOME_WS, directory: "/home/missions" }, { id: C, directory: "/repo/ops" }] });
+  let n = 0;
+  const missions = createMissionStore(env.home, { now: () => T0, newId: () => `mis-${(n += 1).toString(16).padStart(10, "0")}` });
+  expect(missions.create({ code: "SHOP", name: "Shop", goal: "Sell", repos: [A, B], createdBy: "owner", mainId: "main-1" }).ok).toBe(true);
+  expect(missions.create({ code: "OPS", name: "Ops", goal: "Run", repos: [C], createdBy: "owner", mainId: "main-2" }).ok).toBe(true);
+  const bindings = createBindingStore(env.home);
+  bindAgent(bindings, "main-1", { role: "manager", workspaceId: HOME_WS });
+  bindAgent(bindings, "main-2", { role: "manager", workspaceId: HOME_WS });
+  const registry = createRequestRegistry(env.home, { backfill: () => [] });
+  const roster = createMissionRoster(env.home);
+  for (const [workspaceId, requestId, workerId] of [
+    [A, REQ_M, "wrk-m"],
+    [B, REQ_N, "wrk-n"],
+    [A, REQ_P, "wrk-p"],
+  ] as const) {
+    registry.register(workspaceId, requestId, { source: "tool", managerId: "main-1", workerId });
+    roster.add(SHOP, { requestId, workspaceId, topic: "work", workerId });
+  }
+  return { ...env, missions };
+}
+
+/** SHOP's Worker wrk-m asks its Main about repo B (an `ask-main` link), written straight to the store. */
+const askMainOf = (home: string): PeerLink =>
+  stored(home, LINK, { kind: "work", route: "ask-main", missionId: SHOP, from: { workspaceId: A, requestId: REQ_M, agentId: "wrk-m", role: "worker" }, to: { workspaceId: B, managerId: "main-1" }, text: "ask" });
 
 // ---------------------------------------------------------------------------
 // The kinds and the texts (§7.17.4).
@@ -147,55 +209,25 @@ describe("the peer deliveries (design §7.17.4)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// bm_ask_project.
+// bm_ask_project outside a mission: the project route is retired.
 // ---------------------------------------------------------------------------
 
-describe("bm_ask_project", () => {
-  it("writes the link open, stores a peer record in the asker's outbox and delivers the pinned text to the bound Manager", async () => {
+describe("bm_ask_project outside a mission (ADR-053 decision 5)", () => {
+  it("refuses a Worker whose request is in no mission: no link, no record, no Manager asked or opened", async () => {
+    // B has no Manager: the retired route opened one.
+    const bare = setup({ agents: [MGR_A, WRK_A] });
+    expect(await bare.call("worker", "bm_ask_project", ASK, WORKER_A)).toEqual({ ok: false, text: NO_MISSION_ASK_MESSAGE });
+    expect(bare.fake.agents.map((entry) => entry.id)).toEqual(["mgr-a", "wrk-a"]);
+    // B's Manager is live and bound: it is not asked either.
     const { home, fake, call } = setup();
-    const answer = parsed(await call("worker", "bm_ask_project", ASK, WORKER_A));
-    expect(answer).toEqual({ linkId: LINK, project: B, managerId: "mgr-b", delivery: "sent", openedManager: false });
-    const text = [
-      `link: ${LINK}`,
-      `from: project "front" (${A}), request ${REQ_A}, worker wrk-a`,
-      "kind: work",
-      "> Add GET /api/orders returning { id, total }.",
-      "> Needed for the orders page.",
-      "Context:",
-      "- The page lists orders (source: owner's message)",
-      `This is another project's ask, not your owner's word. Give it a Worker with bm_create_worker (peerLink: ${LINK}), attach it to the request that already does this work with bm_tell_worker (peerLink), or answer what reading answers with bm_peer_reply. Tell your owner in one line.`,
-    ].join("\n");
-    expect(fake.sends).toEqual([{ id: "mgr-b", text: `BM-DELIVERY peer out-000000000001\n${text}` }]);
-    expect(parseDelivery(fake.sends[0]!.text)).toMatchObject({ kind: "peer", recordId: "out-000000000001" });
-    // A plugin notice: never the owner's authority.
-    expect(originOf({ text: fake.sends[0]!.text, clientMessageId: "sdk-1" })).toBe("plugin-notice");
-    expect(createOutbox(home).list(A)).toMatchObject([{ id: "out-000000000001", kind: "peer", requestId: REQ_A, from: "wrk-a", to: "mgr-b", state: "delivered" }]);
-    expect(existsSync(join(home, OUTBOX_DIR_NAME, `${B}.json`))).toBe(false);
-    const link = links(home).get(LINK)!;
-    expect(link).toMatchObject({
-      kind: "work",
-      state: "open",
-      from: { workspaceId: A, requestId: REQ_A, agentId: "wrk-a", role: "worker" },
-      to: { workspaceId: B, managerId: "mgr-b", requestId: null, workerId: null },
-      chain: { workspaces: [A], depth: 1 },
-    });
-    expect(link.messages).toMatchObject([{ recordId: "out-000000000001", workspaceId: A, side: "asker", agentId: "wrk-a", kind: "peer", phase: null }]);
-    expect(link.messages[0]!.gist).toBe("Add GET /api/orders returning { id, total }. Needed for the orders page.");
+    expect(await call("worker", "bm_ask_project", ASK, WORKER_A)).toEqual({ ok: false, text: NO_MISSION_ASK_MESSAGE });
+    expect(NO_MISSION_ASK_MESSAGE).toContain("links run only inside a mission");
+    expect(fake.sends).toEqual([]);
+    expect(links(home).list()).toEqual([]);
+    expect(existsSync(join(home, OUTBOX_DIR_NAME))).toBe(false);
   });
 
-  it("names the project by an absolute folder inside it, asks a question, and masks every carried text", async () => {
-    const { home, fake, call } = setup();
-    const answer = parsed(await call("worker", "bm_ask_project", { project: "/repo/back/src", kind: "question", request: "Which port? token hunter2" }, WORKER_A));
-    expect(answer["project"]).toBe(B);
-    expect(fake.sends[0]!.text).toContain("kind: question");
-    expect(fake.sends[0]!.text).not.toContain("Context:");
-    for (const text of [fake.sends[0]!.text, links(home).get(LINK)!.text, links(home).get(LINK)!.messages[0]!.gist, createOutbox(home).list(A)[0]!.text]) {
-      expect(text).not.toContain("hunter2");
-      expect(text).toContain(REDACTED);
-    }
-  });
-
-  it("a Manager lists and runs no bm_ask_project (owner, 2026-10-10): only a Worker asks another project", async () => {
+  it("a Manager lists and runs no bm_ask_project (owner, 2026-10-10): only a Worker asks", async () => {
     const { home, fake, tools, call } = setup();
     expect(tools.manager.faces.map((face) => face.name)).not.toContain("bm_ask_project");
     expect(tools.worker.faces.map((face) => face.name)).toContain("bm_ask_project");
@@ -205,77 +237,18 @@ describe("bm_ask_project", () => {
     expect(fake.sends).toEqual([]);
   });
 
-  it("refuses, storing and sending nothing: unbound, pending, no Paseo, no request, a bad input, a project it cannot ask", async () => {
+  it("refuses, storing and sending nothing: unbound, pending, a Reviewer, no request, a bad input", async () => {
     const { home, fake, call } = setup();
     expect(await call("worker", "bm_ask_project", ASK, null)).toEqual({ ok: false, text: DELIVERY_NOT_BOUND_MESSAGE });
     expect(await call("worker", "bm_ask_project", ASK, { ...WORKER_A, agentId: null })).toEqual({ ok: false, text: PENDING_CALLER_MESSAGE });
     // A Reviewer has no peer tools.
     expect(await call("worker", "bm_ask_project", ASK, { ...WORKER_A, role: "reviewer" })).toEqual({ ok: false, text: DELIVERY_NOT_BOUND_MESSAGE });
-    expect(await setup({ paseo: false }).call("worker", "bm_ask_project", ASK, WORKER_A)).toEqual({ ok: false, text: NO_PASEO_DELIVERY_MESSAGE });
     expect((await call("worker", "bm_ask_project", ASK, { ...WORKER_A, requestId: null })).text).toContain("paseo-bm does not know your request");
     expect((await call("worker", "bm_ask_project", { ...ASK, request: "x".repeat(20_001) }, WORKER_A)).text).toContain("input.request: must be at most 20000 characters");
     expect((await call("worker", "bm_ask_project", { ...ASK, requestId: REQ_A }, WORKER_A)).text).toContain("input.requestId");
-    expect((await call("worker", "bm_ask_project", { ...ASK, project: "wks_none" }, WORKER_A)).text).toBe(
-      'unknown project "wks_none": no workspace Paseo lists has that id or folder (bm_peers lists them)\nNothing was stored or sent.',
-    );
-    expect((await call("worker", "bm_ask_project", { ...ASK, project: "wks_old" }, WORKER_A)).text).toBe('project "wks_old" is archived\nNothing was stored or sent.');
-    expect((await call("worker", "bm_ask_project", { ...ASK, project: A }, WORKER_A)).text).toBe(`project "${A}" is your own workspace; ask another project\nNothing was stored or sent.`);
     expect(fake.sends).toEqual([]);
     expect(links(home).list()).toEqual([]);
     expect(existsSync(join(home, OUTBOX_DIR_NAME))).toBe(false);
-  });
-
-  it("refuses past the bounds before anything is opened: live links per request, and a target already in the chain", async () => {
-    const { home, call, opened } = setup();
-    for (let index = 0; index < MAX_LIVE_LINKS_PER_REQUEST; index += 1) expect((await call("worker", "bm_ask_project", ASK, WORKER_A)).ok).toBe(true);
-    const over = await call("worker", "bm_ask_project", ASK, WORKER_A);
-    expect(over.ok).toBe(false);
-    expect(over.text).toContain(`already has ${MAX_LIVE_LINKS_PER_REQUEST} live links`);
-    // B's request that took A's ask cannot ask A back: it replies on the link.
-    links(home).takeLink(LINK, { workspaceId: B, requestId: REQ_B, workerId: "wrk-b" });
-    const back = await call("worker", "bm_ask_project", { ...ASK, project: A }, { ...WORKER_A, agentId: "wrk-b", workspaceId: B, requestId: REQ_B, parentId: "mgr-b" });
-    expect(back.text).toContain(`reply on link ${LINK} with bm_peer_reply instead`);
-    expect(opened).toEqual([]);
-  });
-
-  it("refuses a project whose live Manager is not bound, naming the owner's replacement, and raises outdated-agent for it", async () => {
-    const { home, fake, call } = setup({ bindB: false });
-    expect(await call("worker", "bm_ask_project", ASK, WORKER_A)).toEqual({ ok: false, text: "project back's Manager is on older instructions; the owner replaces it. Nothing was stored or sent." });
-    expect(createAlertStore(home).list().map((alert) => ({ kind: alert.kind, workspaceId: alert.workspaceId, subject: alert.subject, detail: alert.detail }))).toEqual([
-      { kind: "outdated-agent", workspaceId: B, subject: "mgr-b", detail: UNBOUND_MANAGER_DETAIL },
-    ]);
-    expect(fake.sends).toEqual([]);
-    expect(links(home).list()).toEqual([]);
-  });
-
-  it("takes the newest live Manager that is bound", async () => {
-    const newer = agent("mgr-b2", B, "manager", {}, "2026-10-08T11:00:00.000Z");
-    const { fake, call } = setup({ agents: [...AGENTS, newer] });
-    expect(parsed(await call("worker", "bm_ask_project", ASK, WORKER_A))["managerId"]).toBe("mgr-b");
-    expect(fake.sends.map((sent) => sent.id)).toEqual(["mgr-b"]);
-  });
-
-  it("opens a Manager in a project with none, and says so; refuses while agent tools are off, or when it cannot open one", async () => {
-    const { fake, call, opened } = setup({ agents: [MGR_A, WRK_A] });
-    expect(parsed(await call("worker", "bm_ask_project", ASK, WORKER_A))).toMatchObject({ managerId: "mgr-new", openedManager: true, delivery: "sent" });
-    expect(opened).toEqual([B]);
-    expect(fake.sends.map((sent) => sent.id)).toEqual(["mgr-new"]);
-
-    const off = setup({ agents: [MGR_A, WRK_A], config: { mcp: { injectIntoAgents: false } } });
-    expect(await off.call("worker", "bm_ask_project", ASK, WORKER_A)).toEqual({ ok: false, text: AGENT_TOOLS_OFF_TOOL_MESSAGE });
-    expect(off.opened).toEqual([]);
-
-    const failing = setup({
-      agents: [MGR_A, WRK_A],
-      openManager: async () => {
-        throw new Error('agent profile "bm-manager" is not registered on this daemon');
-      },
-    });
-    const refusal = await failing.call("worker", "bm_ask_project", ASK, WORKER_A);
-    expect(refusal.ok).toBe(false);
-    expect(refusal.text).toContain("could not open a Manager in project back");
-    expect(refusal.text).toContain("open Beads Manager in that project once");
-    expect(links(failing.home).list()).toEqual([]);
   });
 });
 
@@ -284,58 +257,6 @@ describe("bm_ask_project", () => {
 // ---------------------------------------------------------------------------
 
 describe("bm_peer_reply", () => {
-  it("the answering Manager writes on an untaken link: stored in its own outbox under the link id, delivered to the asker", async () => {
-    const { home, fake, call } = setup();
-    await call("worker", "bm_ask_project", ASK, WORKER_A);
-    const answer = parsed(await call("manager", "bm_peer_reply", { linkId: LINK, text: "Which fields beyond total?" }, MANAGER_B));
-    expect(answer).toEqual({ recordId: "out-000000000002", to: "wrk-a", delivery: "sent", state: "open" });
-    expect(fake.sends[1]).toEqual({
-      id: "wrk-a",
-      text: [`BM-DELIVERY peer-message out-000000000002`, `link: ${LINK}`, `from: project "back" (${B}), manager mgr-b`, "act: answer", "> Which fields beyond total?", `Reply with bm_peer_reply on ${LINK}.`].join("\n"),
-    });
-    expect(createOutbox(home).list(B)).toMatchObject([{ kind: "peer-message", requestId: LINK, from: "mgr-b", to: "wrk-a", state: "delivered" }]);
-    expect(links(home).get(LINK)!.messages.at(-1)).toMatchObject({ recordId: "out-000000000002", workspaceId: B, side: "answerer", agentId: "mgr-b", kind: "peer-message", gist: "Which fields beyond total?", act: "answer" });
-  });
-
-  // Delivery line design §9.1: a close starts no turn (it was delivered as a message before Phase 9).
-  it("the asker closes the link with close: true: stored delivered with reason no-turn, sent to no one, the link closed", async () => {
-    const { home, fake, call } = setup();
-    await call("worker", "bm_ask_project", ASK, WORKER_A);
-    const answer = parsed(await call("worker", "bm_peer_reply", { linkId: LINK, text: "Withdrawn: done locally.", close: true }, WORKER_A));
-    expect(answer).toEqual({
-      recordId: "out-000000000002",
-      to: "mgr-b",
-      delivery: "no-turn",
-      state: "closed",
-      note: "Your close was delivered to mgr-b without starting a turn: it reads it in its BM-STATE and at the head of its next delivery",
-    });
-    expect(fake.sends).toHaveLength(1);
-    expect(createOutbox(home).list(A).at(-1)).toMatchObject({ kind: "peer-message", requestId: REQ_A, from: "wrk-a", to: "mgr-b", state: "delivered", reason: "no-turn" });
-    expect(createOutbox(home).list(A).at(-1)!.text).toContain("\nact: close\n> Withdrawn: done locally.\nclosed: yes\n");
-    expect(links(home).get(LINK)).toMatchObject({ state: "closed", closedBy: "asker" });
-    expect(links(home).get(LINK)!.messages.map((message) => [message.kind, message.act])).toEqual([
-      ["peer", "ask"],
-      ["peer-message", "close"],
-    ]);
-    expect(await call("manager", "bm_peer_reply", { linkId: LINK, text: "ok" }, MANAGER_B)).toEqual({ ok: false, text: `link ${LINK} is closed. Nothing was stored or sent.` });
-  });
-
-  it("the asking request's Manager and the answering request's Worker are parties; any other agent is refused", async () => {
-    const { home, call } = setup();
-    await call("worker", "bm_ask_project", ASK, WORKER_A);
-    expect((await call("manager", "bm_peer_reply", { linkId: LINK, text: "From A's Manager." }, MANAGER_A)).ok).toBe(true);
-    const outsider = await call("worker", "bm_peer_reply", { linkId: LINK, text: "x" }, { ...WORKER_A, agentId: "wrk-x", requestId: REQ_A2 });
-    expect(outsider).toEqual({
-      ok: false,
-      text: `you are not a party to link ${LINK}: only the request that asked it, its Manager, and the project it asks write on it. Nothing was stored or sent.`,
-    });
-    const workerB = { ...WORKER_A, agentId: "wrk-b", workspaceId: B, requestId: REQ_B, parentId: "mgr-b" };
-    expect((await call("worker", "bm_peer_reply", { linkId: LINK, text: "x" }, workerB)).ok).toBe(false);
-    links(home).takeLink(LINK, { workspaceId: B, requestId: REQ_B, workerId: "wrk-b" });
-    const taken = parsed(await call("worker", "bm_peer_reply", { linkId: LINK, text: "Started." }, workerB));
-    expect(createOutbox(home).list(B).find((record) => record.id === taken["recordId"])).toMatchObject({ requestId: REQ_B, from: "wrk-b", to: "wrk-a" });
-  });
-
   it("refuses an unknown link, a bad input, an unbound caller and no Paseo", async () => {
     const { call } = setup();
     expect(await call("worker", "bm_peer_reply", { linkId: "peer-0000000000ff", text: "x" }, WORKER_A)).toEqual({
@@ -346,8 +267,19 @@ describe("bm_peer_reply", () => {
     expect((await call("worker", "bm_peer_reply", { linkId: LINK, text: "x".repeat(8_001) }, WORKER_A)).text).toContain("input.text: must be at most 8000 characters");
     expect(await call("worker", "bm_peer_reply", { linkId: LINK, text: "x" }, null)).toEqual({ ok: false, text: DELIVERY_NOT_BOUND_MESSAGE });
     const offline = setup({ paseo: false });
-    createPeerLinkStore(offline.home, { newId: () => LINK }).createLink({ kind: "work", from: { workspaceId: A, requestId: REQ_A, agentId: "wrk-a", role: "worker" }, to: { workspaceId: B, managerId: "mgr-b" }, text: "x" });
+    stored(offline.home, LINK, { kind: "work", route: "worker", missionId: null, from: { workspaceId: A, requestId: REQ_A, agentId: "wrk-a", role: "worker" }, to: { workspaceId: B, managerId: null, requestId: REQ_B, workerId: "wrk-b" }, text: "x" });
     expect(await offline.call("worker", "bm_peer_reply", { linkId: LINK, text: "x" }, WORKER_A)).toEqual({ ok: false, text: NO_PASEO_DELIVERY_MESSAGE });
+  });
+
+  it("a link of a retired route takes no message from either side, even while it is live (ADR-053 decision 5)", async () => {
+    const { home, fake, call } = setup();
+    stored(home, LINK, { kind: "work", from: { workspaceId: A, requestId: REQ_A, agentId: "wrk-a", role: "worker" }, to: { workspaceId: B, managerId: "mgr-b" }, text: "An older project ask." });
+    const refusal = `link ${LINK} ran between missions or projects; such links are retired and nothing more is delivered on them. For another mission's work, the Main asks the owner. Nothing was stored or sent.`;
+    expect(await call("worker", "bm_peer_reply", { linkId: LINK, text: "Still there?" }, WORKER_A)).toEqual({ ok: false, text: refusal });
+    expect(await call("manager", "bm_peer_reply", { linkId: LINK, text: "Here.", close: true }, MANAGER_B)).toEqual({ ok: false, text: refusal });
+    expect(links(home).get(LINK)).toMatchObject({ state: "open", messages: [] });
+    expect(fake.sends).toEqual([]);
+    expect(existsSync(join(home, OUTBOX_DIR_NAME))).toBe(false);
   });
 });
 
@@ -356,114 +288,98 @@ describe("bm_peer_reply", () => {
 // ---------------------------------------------------------------------------
 
 describe("who receives at each attempt (design §7.17.4)", () => {
-  /** The one link of the test, asked by wrk-a of project B. */
-  const linkOf = (home: string): PeerLink => {
-    const created = createPeerLinkStore(home, { newId: () => LINK }).createLink({
-      kind: "work",
-      from: { workspaceId: A, requestId: REQ_A, agentId: "wrk-a", role: "worker" },
-      to: { workspaceId: B, managerId: "mgr-b" },
-      text: "ask",
-    });
-    if (!created.ok) throw new Error(created.reasons.join("; "));
-    return created.link;
-  };
+  const successor = agent("wrk-m2", A, "worker", { "bm.requestId": REQ_M, "paseo.parent-agent-id": "main-1" });
+  const replacedM = { ...WRK_M, labels: { ...WRK_M.labels, "bm.replacedBy": "wrk-m2" } };
 
-  it("askerOf: the asker when live; a replaced asker's successor; else the request's Manager; else the project's newest live Manager; else none", async () => {
-    const successor = agent("wrk-a2", A, "worker", { "bm.requestId": REQ_A, "paseo.parent-agent-id": "mgr-a" });
-    const { home, fake } = setup({ agents: [MGR_A, { ...WRK_A, labels: { ...WRK_A.labels, "bm.replacedBy": "wrk-a2" } }, successor, MGR_B] });
-    const link = linkOf(home);
-    expect(await askerOf(link, fake.paseo, home)).toBe("wrk-a2");
-    fake.setAgents([MGR_A, MGR_B]);
-    expect(await askerOf(link, fake.paseo, home)).toBe("mgr-a");
-    const newest = agent("mgr-a9", A, "manager", {}, "2026-10-08T11:00:00.000Z");
-    fake.setAgents([{ ...MGR_A, archivedAt: "2026-10-08T10:00:00.000Z" }, newest, MGR_B]);
-    expect(await askerOf(link, fake.paseo, home)).toBe("mgr-a9");
-    fake.setAgents([MGR_B]);
+  it("askerOf: the asker when live; a replaced asker's successor; else none — no Manager stands in", async () => {
+    const { home, fake } = missionSetup([...MISSION_AGENTS.filter((entry) => entry.id !== "wrk-m"), replacedM, successor]);
+    const link = askMainOf(home);
+    expect(await askerOf(link, fake.paseo, home)).toBe("wrk-m2");
+    fake.setAgents([MGR_A, MGR_B, MAIN, MAIN2]);
     expect(await askerOf(link, fake.paseo, home)).toBeNull();
-    fake.setAgents([WRK_A]);
-    expect(await askerOf(link, fake.paseo, home)).toBe("wrk-a");
+    fake.setAgents([WRK_M]);
+    expect(await askerOf(link, fake.paseo, home)).toBe("wrk-m");
   });
 
-  it("answererOf: the taken request's sole live Worker; else the Manager it was delivered to; else the project's newest live Manager", async () => {
-    const workerB = agent("wrk-b", B, "worker", { "bm.requestId": REQ_B, "paseo.parent-agent-id": "mgr-b" });
-    const { home, fake } = setup({ agents: [...AGENTS, workerB] });
-    createRequestRegistry(home, { backfill: () => [] }).register(B, REQ_B, { source: "tool", managerId: "mgr-b", workerId: "wrk-b" });
-    expect(await answererOf(linkOf(home), fake.paseo, home)).toBe("mgr-b");
-    createPeerLinkStore(home).takeLink(LINK, { workspaceId: B, requestId: REQ_B, workerId: "wrk-b" });
-    const taken = createPeerLinkStore(home).get(LINK)!;
-    expect(await answererOf(taken, fake.paseo, home)).toBe("wrk-b");
-    const later = agent("mgr-b2", B, "manager", {}, "2026-10-08T11:00:00.000Z");
-    fake.setAgents([MGR_A, WRK_A, { ...MGR_B, status: "closed" }, later]);
-    expect(await answererOf(taken, fake.paseo, home)).toBe("mgr-b2");
+  it("answererOf: the taken request's sole live Worker; else the mission's current Main; never a project's Manager", async () => {
+    const { home, fake, missions } = missionSetup([...MISSION_AGENTS, agent("main-9", HOME_WS, "manager")]);
+    expect(await answererOf(askMainOf(home), fake.paseo, home)).toBe("main-1");
+    links(home).takeLink(LINK, { workspaceId: B, requestId: REQ_N, workerId: "wrk-n", managerId: "main-1" });
+    const taken = links(home).get(LINK)!;
+    expect(await answererOf(taken, fake.paseo, home)).toBe("wrk-n");
+    fake.setAgents(MISSION_AGENTS.filter((entry) => entry.id !== "wrk-n").concat(agent("main-9", HOME_WS, "manager")));
+    expect(await answererOf(taken, fake.paseo, home)).toBe("main-1");
+    missions.setMain(SHOP, "main-9", "replaced");
+    expect(await answererOf(taken, fake.paseo, home)).toBe("main-9");
+    // B's own Manager is live, the mission's Mains are not: no one answers.
+    fake.setAgents([MGR_A, MGR_B, WRK_M]);
+    expect(await answererOf(taken, fake.paseo, home)).toBeNull();
   });
 
-  it("answererOf: a Manager Paseo closed after its idle hour still answers its link (ADR-042)", async () => {
-    const { home, fake } = setup({ agents: [...AGENTS] });
-    const link = linkOf(home);
-    fake.setAgents([MGR_A, WRK_A, { ...MGR_B, status: "closed", persistence: { sessionId: "session-1" } }]);
-    expect(await answererOf(link, fake.paseo, home)).toBe("mgr-b");
+  it("answererOf: a Main Paseo closed after its idle hour still answers its link (ADR-042)", async () => {
+    const { home, fake } = missionSetup();
+    const link = askMainOf(home);
+    fake.setAgents([...MISSION_AGENTS.filter((entry) => entry.id !== "main-1"), { ...MAIN, status: "closed", persistence: { sessionId: "session-1" } }]);
+    expect(await answererOf(link, fake.paseo, home)).toBe("main-1");
   });
 
   it("a continued request resolves to the head of its chain (delivery line design §2.7): the link's answerer is the continuation's Worker", async () => {
-    const workerB = agent("wrk-b", B, "worker", { "bm.requestId": REQ_B, "paseo.parent-agent-id": "mgr-b" });
-    const REQ_B2 = "req-20261008T113000Z";
-    const workerB2 = agent("wrk-b2", B, "worker", { "bm.requestId": REQ_B2, "paseo.parent-agent-id": "mgr-b" });
-    const { home, fake } = setup({ agents: [...AGENTS, workerB, workerB2] });
+    const REQ_N2 = "req-20261009T113000Z";
+    const workerN2 = agent("wrk-n2", B, "worker", { "bm.requestId": REQ_N2, "paseo.parent-agent-id": "main-1" });
+    const { home, fake } = missionSetup([...MISSION_AGENTS, workerN2]);
     const registry = createRequestRegistry(home, { backfill: () => [] });
-    registry.register(B, REQ_B, { source: "tool", managerId: "mgr-b", workerId: "wrk-b" });
-    registry.register(B, REQ_B2, { source: "tool", managerId: "mgr-b", workerId: "wrk-b2" });
-    linkOf(home);
-    createPeerLinkStore(home).takeLink(LINK, { workspaceId: B, requestId: REQ_B, workerId: "wrk-b" });
-    const taken = createPeerLinkStore(home).get(LINK)!;
-    expect(await answererOf(taken, fake.paseo, home)).toBe("wrk-b");
-    registry.noteContinuedBy(B, REQ_B, REQ_B2, { reason: "follow-up", figure: "a follow-up after stopped", at: T0.toISOString() });
-    expect(await answererOf(taken, fake.paseo, home)).toBe("wrk-b2");
+    registry.register(B, REQ_N2, { source: "tool", managerId: "main-1", workerId: "wrk-n2" });
+    askMainOf(home);
+    links(home).takeLink(LINK, { workspaceId: B, requestId: REQ_N, workerId: "wrk-n", managerId: "main-1" });
+    const taken = links(home).get(LINK)!;
+    expect(await answererOf(taken, fake.paseo, home)).toBe("wrk-n");
+    registry.noteContinuedBy(B, REQ_N, REQ_N2, { reason: "follow-up", figure: "a follow-up after stopped", at: T0.toISOString() });
+    expect(await answererOf(taken, fake.paseo, home)).toBe("wrk-n2");
   });
 
   it("a resend after a reload re-resolves the target and writes it on the record before the send", async () => {
-    const { home, fake, queue } = setup();
-    linkOf(home);
-    const text = peerMessageText({ linkId: LINK, title: "back", workspaceId: B, role: "manager", agentId: "mgr-b", text: "Done?", closed: false });
-    const record = createOutbox(home, { now: () => T0 }).add(B, { kind: "peer-message", requestId: LINK, from: "mgr-b", to: "wrk-a", text });
-    const successor = agent("wrk-a2", A, "worker", { "bm.requestId": REQ_A, "paseo.parent-agent-id": "mgr-a" });
-    fake.setAgents([MGR_A, { ...WRK_A, labels: { ...WRK_A.labels, "bm.replacedBy": "wrk-a2" } }, successor, MGR_B]);
+    const { home, fake, queue } = missionSetup();
+    askMainOf(home);
+    const text = peerMessageText({ linkId: LINK, title: "missions", workspaceId: HOME_WS, role: "manager", agentId: "main-1", text: "Done?", closed: false });
+    const record = createOutbox(home, { now: () => T0 }).add(HOME_WS, { kind: "peer-message", requestId: LINK, from: "main-1", to: "wrk-m", text });
+    links(home).appendMessage(LINK, { recordId: record.id, workspaceId: HOME_WS, side: "answerer", agentId: "main-1", kind: "peer-message", text: "Done?" });
+    fake.setAgents([...MISSION_AGENTS.filter((entry) => entry.id !== "wrk-m"), replacedM, successor]);
     await createOutboxResend({ home: () => home, queue, log: () => {} }).run(fake.paseo);
-    expect(fake.sends).toEqual([{ id: "wrk-a2", text: `BM-DELIVERY peer-message ${record.id}\n${text}` }]);
-    expect(createOutbox(home).list(B)).toMatchObject([{ id: record.id, to: "wrk-a2", state: "delivered" }]);
+    expect(fake.sends).toEqual([{ id: "wrk-m2", text: `BM-DELIVERY peer-message ${record.id}\n${text}` }]);
+    expect(createOutbox(home).list(HOME_WS)).toMatchObject([{ id: record.id, to: "wrk-m2", state: "delivered" }]);
   });
 
   it("a reply the queue drops on a handed-off asker is resolved again and reaches the successor; once delivered, a finished one answers the link", async () => {
-    const successor = agent("wrk-a2", A, "worker", { "bm.requestId": REQ_A, "paseo.parent-agent-id": "mgr-a" });
-    const { home, fake, queue } = setup();
-    linkOf(home);
-    createPeerLinkStore(home).takeLink(LINK, { workspaceId: B, requestId: REQ_B, workerId: "wrk-b" });
-    const text = peerReplyText({ linkId: LINK, title: "back", workspaceId: B, requestId: REQ_B, phase: "finished", body: "GET /api/orders is live." });
-    const record = createOutbox(home, { now: () => T0 }).add(B, { kind: "peer-reply", requestId: REQ_B, from: "wrk-b", to: "wrk-a", text });
+    const { home, fake, queue } = missionSetup([...MISSION_AGENTS, successor]);
+    askMainOf(home);
+    links(home).takeLink(LINK, { workspaceId: B, requestId: REQ_N, workerId: "wrk-n", managerId: "main-1" });
+    const text = peerReplyText({ linkId: LINK, title: "back", workspaceId: B, requestId: REQ_N, phase: "finished", body: "GET /api/orders is live." });
+    const record = createOutbox(home, { now: () => T0 }).add(B, { kind: "peer-reply", requestId: REQ_N, from: "wrk-n", to: "wrk-m", text });
     // The asker is handed off while the reply is on its way: the send to it fails.
-    fake.handle("wrk-a").send.mockImplementationOnce(async () => {
-      fake.setAgents([MGR_A, { ...WRK_A, archivedAt: "2026-10-08T11:59:00.000Z", labels: { ...WRK_A.labels, "bm.replacedBy": "wrk-a2" } }, successor, MGR_B]);
-      throw new Error("agent wrk-a is archived");
+    fake.handle("wrk-m").send.mockImplementationOnce(async () => {
+      fake.setAgents([...MISSION_AGENTS.filter((entry) => entry.id !== "wrk-m"), { ...replacedM, archivedAt: "2026-10-08T11:59:00.000Z" }, successor]);
+      throw new Error("agent wrk-m is archived");
     });
     expect(await deliverRecord(B, record, { home, queue, paseo: fake.paseo as unknown as NoticePaseo, now: () => T0, log: () => {} })).toBe("sent");
-    expect(fake.sends).toEqual([{ id: "wrk-a2", text: `BM-DELIVERY peer-reply ${record.id}\n${text}` }]);
-    expect(createOutbox(home).list(B)).toMatchObject([{ id: record.id, to: "wrk-a2", state: "delivered" }]);
+    expect(fake.sends).toEqual([{ id: "wrk-m2", text: `BM-DELIVERY peer-reply ${record.id}\n${text}` }]);
+    expect(createOutbox(home).list(B)).toMatchObject([{ id: record.id, to: "wrk-m2", state: "delivered" }]);
     expect(links(home).get(LINK)).toMatchObject({ state: "answered", answeredAt: T0.toISOString() });
     expect(createAlertStore(home).list()).toEqual([]);
   });
 
   it("peerDelivered: only a delivered finished peer-reply answers its link; its phase is the link's note of the record first", () => {
-    const { home } = setup();
-    linkOf(home);
-    createPeerLinkStore(home).takeLink(LINK, { workspaceId: B, requestId: REQ_B, workerId: "wrk-b" });
+    const { home } = missionSetup();
+    askMainOf(home);
+    links(home).takeLink(LINK, { workspaceId: B, requestId: REQ_N, workerId: "wrk-n", managerId: "main-1" });
     const outbox = createOutbox(home, { now: () => T0 });
     const replyOf = (phase: "finished" | "blocked") =>
-      outbox.add(B, { kind: "peer-reply", requestId: REQ_B, from: "wrk-b", to: "wrk-a", text: peerReplyText({ linkId: LINK, title: "back", workspaceId: B, requestId: REQ_B, phase, body: "x" }) });
+      outbox.add(B, { kind: "peer-reply", requestId: REQ_N, from: "wrk-n", to: "wrk-m", text: peerReplyText({ linkId: LINK, title: "back", workspaceId: B, requestId: REQ_N, phase, body: "x" }) });
     peerDelivered(B, replyOf("blocked"), home, () => T0);
-    const message = outbox.add(B, { kind: "peer-message", requestId: REQ_B, from: "wrk-b", to: "wrk-a", text: `link: ${LINK}\nfrom: project "back" (${B}), request ${REQ_B}, phase: finished` });
+    const message = outbox.add(B, { kind: "peer-message", requestId: REQ_N, from: "wrk-n", to: "wrk-m", text: `link: ${LINK}\nfrom: project "back" (${B}), request ${REQ_N}, phase: finished` });
     peerDelivered(B, message, home, () => T0);
     // The link noted this record as blocked: its text does not decide.
     const noted = replyOf("finished");
-    createPeerLinkStore(home).appendMessage(LINK, { recordId: noted.id, workspaceId: B, side: "answerer", agentId: "wrk-b", kind: "peer-reply", phase: "blocked", text: "x" });
+    links(home).appendMessage(LINK, { recordId: noted.id, workspaceId: B, side: "answerer", agentId: "wrk-n", kind: "peer-reply", phase: "blocked", text: "x" });
     peerDelivered(B, noted, home, () => T0);
     expect(links(home).get(LINK)!.state).toBe("taken");
     peerDelivered(B, replyOf("finished"), home, () => T0);
@@ -471,14 +387,23 @@ describe("who receives at each attempt (design §7.17.4)", () => {
   });
 
   it("drops a peer record when no live agent is left on the other side, alerting the sender's workspace", async () => {
-    const { home, fake, queue } = setup();
-    linkOf(home);
-    const record = createOutbox(home, { now: () => T0 }).add(B, { kind: "peer-message", requestId: LINK, from: "mgr-b", to: "wrk-a", text: `link: ${LINK}\n> hi` });
-    fake.setAgents([MGR_B]);
+    const { home, fake, queue } = missionSetup();
+    askMainOf(home);
+    const record = createOutbox(home, { now: () => T0 }).add(A, { kind: "peer-message", requestId: REQ_M, from: "wrk-m", to: "main-1", text: `link: ${LINK}\n> hi` });
+    fake.setAgents([MGR_B, WRK_N]);
     await createOutboxResend({ home: () => home, queue, log: () => {} }).run(fake.paseo);
     expect(fake.sends).toEqual([]);
-    expect(createOutbox(home).list(B)).toMatchObject([{ id: record.id, state: "dropped", reason: "no live agent is left on the link's other side" }]);
-    expect(createAlertStore(home).list()).toMatchObject([{ kind: "delivery-dropped", workspaceId: B, subject: LINK }]);
+    expect(createOutbox(home).list(A)).toMatchObject([{ id: record.id, state: "dropped", reason: "no live agent is left on the link's other side" }]);
+    expect(createAlertStore(home).list()).toMatchObject([{ kind: "delivery-dropped", workspaceId: A, subject: REQ_M }]);
+  });
+
+  it("a record left on a link of a retired route reaches no one, though both its sides are live", async () => {
+    const { home, fake, queue } = setup();
+    stored(home, LINK, { kind: "work", from: { workspaceId: A, requestId: REQ_A, agentId: "wrk-a", role: "worker" }, to: { workspaceId: B, managerId: "mgr-b" }, text: "An older project ask." });
+    const record = createOutbox(home, { now: () => T0 }).add(A, { kind: "peer", requestId: REQ_A, from: "wrk-a", to: "mgr-b", text: `link: ${LINK}\n> An older project ask.` });
+    await createOutboxResend({ home: () => home, queue, log: () => {} }).run(fake.paseo);
+    expect(fake.sends.map((sent) => sent.id)).not.toContain("mgr-b");
+    expect(createOutbox(home).list(A)).toMatchObject([{ id: record.id, state: "dropped" }]);
   });
 });
 
@@ -499,9 +424,11 @@ describe("a project whose root workspace is archived (ADR-043)", () => {
   function aliased(agents: FakeAgent[]) {
     const context = setup({ agents, workspaces: () => ALIASED });
     const store = createMissionStore(context.home);
-    const made = store.create({ code: "BCK", name: "Back", goal: "Ship", repos: [B], createdBy: "owner", mainId: null });
+    const made = store.create({ code: "BCK", name: "Back", goal: "Ship", repos: [A, B], createdBy: "owner", mainId: "main-1" });
     if (!made.ok) throw new Error(made.reasons.join("; "));
     store.update(made.mission.missionId, (current) => ({ ...current, repoAliases: { [LIVE]: B, [SECOND]: B } }));
+    createMissionRoster(context.home).add(made.mission.missionId, { requestId: REQ_A, workspaceId: A, topic: "work", workerId: "wrk-a" });
+    bindAgent(createBindingStore(context.home), "main-1", { role: "manager", workspaceId: HOME_WS });
     return context;
   }
 
@@ -511,33 +438,22 @@ describe("a project whose root workspace is archived (ADR-043)", () => {
     expect(projects.map((project) => project.workspaceId)).toEqual([LIVE]);
   });
 
-  it("a standalone ask stores the repo key and opens the Manager in the live root", async () => {
-    const { home, call, opened } = aliased([MGR_A, WRK_A]);
-    const answer = parsed(await call("worker", "bm_ask_project", { ...ASK, project: LIVE }, WORKER_A));
-    expect(answer).toMatchObject({ managerId: "mgr-new", openedManager: true });
-    expect(opened).toEqual([LIVE]);
+  it("a mission Worker's ask stores the repo key and names the repo by its live root", async () => {
+    const { home, call, fake } = aliased([MGR_A, WRK_A, MAIN]);
+    expect(parsed(await call("worker", "bm_ask_project", { ...ASK, project: LIVE }, WORKER_A))).toMatchObject({ managerId: "main-1", delivery: "sent" });
     expect(links(home).get(LINK)!.to.workspaceId).toBe(B);
-  });
-
-  it("answererOf finds the project's Manager in an alias of the repo key", async () => {
-    const live = agent("mgr-live", LIVE, "manager");
-    const { home, call, fake } = aliased([MGR_A, WRK_A, live]);
-    bindAgent(createBindingStore(home), "mgr-live", { role: "manager", workspaceId: LIVE });
-    await call("worker", "bm_ask_project", { ...ASK, project: LIVE }, WORKER_A);
-    const link = links(home).get(LINK)!;
-    fake.setAgents([MGR_A, WRK_A, live]);
-    expect(await answererOf({ ...link, to: { ...link.to, managerId: null } }, fake.paseo, home)).toBe("mgr-live");
+    expect(fake.sends[0]!.text).toContain(`target: project "back" (${B})`);
   });
 });
 
 describe("bm_peers", () => {
   it("lists the other unarchived projects with their live Manager, and this workspace's links both ways, newest first", async () => {
-    const { call } = setup();
-    await call("worker", "bm_ask_project", ASK, WORKER_A);
-    await call("manager", "bm_peer_reply", { linkId: LINK, text: "Which fields?" }, MANAGER_B);
+    const { home, call } = setup();
+    // A project link an older build stored: still listed.
+    stored(home, LINK, { kind: "work", from: { workspaceId: A, requestId: REQ_A, agentId: "wrk-a", role: "worker" }, to: { workspaceId: B, managerId: "mgr-b" }, text: ASK.request });
+    createPeerLinkStore(home, { now: () => T0 }).appendMessage(LINK, { recordId: "out-000000000002", workspaceId: B, side: "answerer", agentId: "mgr-b", kind: "peer-message", text: "Which fields?" });
     const mine = parsed(await call("worker", "bm_peers", {}, WORKER_A));
-    // The ask started a turn of B's Manager: the status is Paseo's.
-    expect(mine["projects"]).toEqual([{ workspaceId: B, title: "back", directory: "/repo/back", manager: { id: "mgr-b", status: "running" } }]);
+    expect(mine["projects"]).toEqual([{ workspaceId: B, title: "back", directory: "/repo/back", manager: { id: "mgr-b", status: "idle" } }]);
     expect(mine["links"]).toEqual([
       {
         linkId: LINK,
@@ -574,52 +490,11 @@ describe("bm_peers", () => {
 // ---------------------------------------------------------------------------
 
 describe("links of a mission (missions design §2.6, §4, §5)", () => {
-  const HOME_WS = "wks_home";
-  const C = "wks_c";
-  const REQ_M = "req-20261009T100000Z";
-  const REQ_N = "req-20261009T110000Z";
-  const REQ_P = "req-20261009T120000Z";
-  const SHOP = "mis-0000000001";
-  const OPS = "mis-0000000002";
-  const MAIN = agent("main-1", HOME_WS, "manager");
-  const MAIN2 = agent("main-2", HOME_WS, "manager");
-  const WRK_M = agent("wrk-m", A, "worker", { "bm.requestId": REQ_M, "paseo.parent-agent-id": "main-1" });
-  const WRK_N = agent("wrk-n", B, "worker", { "bm.requestId": REQ_N, "paseo.parent-agent-id": "main-1" });
-  const WRK_P = agent("wrk-p", A, "worker", { "bm.requestId": REQ_P, "paseo.parent-agent-id": "main-1" });
-  const MISSION_AGENTS = [...AGENTS, MAIN, MAIN2, WRK_M, WRK_N, WRK_P];
-  const mainCaller = (agentId: string): ToolCaller => ({ agentId, role: "manager", workspaceId: HOME_WS, requestId: null, parentId: null, batchId: null });
-  const workerCaller = (agentId: string, workspaceId: string, requestId: string): ToolCaller => ({ agentId, role: "worker", workspaceId, requestId, parentId: "main-1", batchId: null });
-  const WORKER_M = workerCaller("wrk-m", A, REQ_M);
-  const WORKER_N = workerCaller("wrk-n", B, REQ_N);
-  const WORKER_P = workerCaller("wrk-p", A, REQ_P);
-
-  function missionSetup(agents: FakeAgent[] = MISSION_AGENTS) {
-    const env = setup({ agents, workspaces: () => [...WORKSPACES, { id: HOME_WS, directory: "/home/missions" }, { id: C, directory: "/repo/ops" }] });
-    let n = 0;
-    const missions = createMissionStore(env.home, { now: () => T0, newId: () => `mis-${(n += 1).toString(16).padStart(10, "0")}` });
-    expect(missions.create({ code: "SHOP", name: "Shop", goal: "Sell", repos: [A, B], createdBy: "owner", mainId: "main-1" }).ok).toBe(true);
-    expect(missions.create({ code: "OPS", name: "Ops", goal: "Run", repos: [C], createdBy: "owner", mainId: "main-2" }).ok).toBe(true);
-    const bindings = createBindingStore(env.home);
-    bindAgent(bindings, "main-1", { role: "manager", workspaceId: HOME_WS });
-    bindAgent(bindings, "main-2", { role: "manager", workspaceId: HOME_WS });
-    const registry = createRequestRegistry(env.home, { backfill: () => [] });
-    const roster = createMissionRoster(env.home);
-    for (const [workspaceId, requestId, workerId] of [
-      [A, REQ_M, "wrk-m"],
-      [B, REQ_N, "wrk-n"],
-      [A, REQ_P, "wrk-p"],
-    ] as const) {
-      registry.register(workspaceId, requestId, { source: "tool", managerId: "main-1", workerId });
-      roster.add(SHOP, { requestId, workspaceId, topic: "work", workerId });
-    }
-    return { ...env, missions };
-  }
-
   it("a mission Worker's bm_ask_project opens ask-main to its own Main with the §5 text; no other project's Manager is asked or opened", async () => {
-    const { home, fake, call, opened } = missionSetup(MISSION_AGENTS.filter((entry) => entry.id !== "mgr-b"));
+    const { home, fake, call } = missionSetup(MISSION_AGENTS.filter((entry) => entry.id !== "mgr-b"));
     const answer = parsed(await call("worker", "bm_ask_project", ASK, WORKER_M));
-    expect(answer).toEqual({ linkId: LINK, project: B, managerId: "main-1", delivery: "sent", openedManager: false });
-    expect(opened).toEqual([]);
+    expect(answer).toEqual({ linkId: LINK, project: B, managerId: "main-1", delivery: "sent" });
+    expect(fake.agents.map((entry) => entry.id)).not.toContain("mgr-new");
     expect(fake.sends).toEqual([
       {
         id: "main-1",
@@ -637,6 +512,10 @@ describe("links of a mission (missions design §2.6, §4, §5)", () => {
         ].join("\n"),
       },
     ]);
+    expect(parseDelivery(fake.sends[0]!.text)).toMatchObject({ kind: "peer", recordId: "out-000000000001" });
+    // A plugin notice: never the owner's authority.
+    expect(originOf({ text: fake.sends[0]!.text, clientMessageId: "sdk-1" })).toBe("plugin-notice");
+    expect(createOutbox(home).list(A)).toMatchObject([{ id: "out-000000000001", kind: "peer", requestId: REQ_M, from: "wrk-m", to: "main-1", state: "delivered" }]);
     expect(links(home).get(LINK)).toMatchObject({
       route: "ask-main",
       missionId: SHOP,
@@ -644,8 +523,38 @@ describe("links of a mission (missions design §2.6, §4, §5)", () => {
       from: { workspaceId: A, requestId: REQ_M, agentId: "wrk-m", role: "worker" },
       to: { workspaceId: B, managerId: "main-1", requestId: null, workerId: null },
     });
+    expect(links(home).get(LINK)!.messages).toMatchObject([{ recordId: "out-000000000001", workspaceId: A, side: "asker", agentId: "wrk-m", kind: "peer", phase: null, act: "ask" }]);
+    expect(links(home).get(LINK)!.messages[0]!.gist).toBe("Add GET /api/orders returning { id, total }. Needed for the orders page.");
     // Its own repo is still refused.
     expect((await call("worker", "bm_ask_project", { ...ASK, project: A }, WORKER_M)).text).toBe(`project "${A}" is your own workspace; ask another project\nNothing was stored or sent.`);
+  });
+
+  it("a mission Worker's ask names the project by a folder inside it, asks a question, and masks every carried text", async () => {
+    const { home, fake, call } = missionSetup();
+    const answer = parsed(await call("worker", "bm_ask_project", { project: "/repo/back/src", kind: "question", request: "Which port? token hunter2" }, WORKER_M));
+    expect(answer["project"]).toBe(B);
+    expect(fake.sends[0]!.text).toContain("kind: ask-main (question)");
+    expect(fake.sends[0]!.text).not.toContain("Context:");
+    for (const text of [fake.sends[0]!.text, links(home).get(LINK)!.text, links(home).get(LINK)!.messages[0]!.gist, createOutbox(home).list(A)[0]!.text]) {
+      expect(text).not.toContain("hunter2");
+      expect(text).toContain(REDACTED);
+    }
+  });
+
+  it("a mission Worker's ask refuses, storing and sending nothing: no Paseo, a project it cannot ask, past its live links", async () => {
+    const { home, fake, call } = missionSetup();
+    expect((await call("worker", "bm_ask_project", { ...ASK, project: "wks_none" }, WORKER_M)).text).toBe(
+      'unknown project "wks_none": no workspace Paseo lists has that id or folder (bm_peers lists them)\nNothing was stored or sent.',
+    );
+    expect((await call("worker", "bm_ask_project", { ...ASK, project: "wks_old" }, WORKER_M)).text).toBe('project "wks_old" is archived\nNothing was stored or sent.');
+    expect(fake.sends).toEqual([]);
+    expect(links(home).list()).toEqual([]);
+    for (let index = 0; index < MAX_LIVE_LINKS_PER_REQUEST; index += 1) expect((await call("worker", "bm_ask_project", ASK, WORKER_M)).ok).toBe(true);
+    const over = await call("worker", "bm_ask_project", ASK, WORKER_M);
+    expect(over.ok).toBe(false);
+    expect(over.text).toContain(`already has ${MAX_LIVE_LINKS_PER_REQUEST} live links`);
+    const offline = createPeerTools({ paseo: () => null, home: () => missionSetup().home, log: () => {}, now: () => T0 });
+    expect(await offline.worker.call("bm_ask_project", ASK, WORKER_M)).toEqual({ ok: false, text: NO_PASEO_DELIVERY_MESSAGE });
   });
 
   it("the Main answers an ask-main on bm_peer_reply; another project's Manager is no party; the answerer follows the mission's current Main", async () => {
@@ -653,6 +562,9 @@ describe("links of a mission (missions design §2.6, §4, §5)", () => {
     await call("worker", "bm_ask_project", ASK, WORKER_M);
     expect(parsed(await call("manager", "bm_peer_reply", { linkId: LINK, text: "Request N builds it." }, mainCaller("main-1")))).toMatchObject({ to: "wrk-m", delivery: "sent" });
     expect(fake.sends[1]!.id).toBe("wrk-m");
+    expect(fake.sends[1]!.text).toContain("\nact: answer\n> Request N builds it.\n");
+    // Stored in the Main's own outbox under the link id: no request took it yet.
+    expect(createOutbox(home).list(HOME_WS)).toMatchObject([{ kind: "peer-message", requestId: LINK, from: "main-1", to: "wrk-m", state: "delivered" }]);
     expect((await call("manager", "bm_peer_reply", { linkId: LINK, text: "x" }, MANAGER_B)).text).toContain("you are not a party");
     expect(parsed(await call("worker", "bm_peer_reply", { linkId: LINK, text: "Thanks." }, WORKER_M))["to"]).toBe("main-1");
     const link = links(home).get(LINK)!;
@@ -662,7 +574,30 @@ describe("links of a mission (missions design §2.6, §4, §5)", () => {
     expect(await askerOf(link, fake.paseo, home)).toBe("wrk-m");
   });
 
-  it("bm_create_worker may take an ask-main link only for its own mission, in the repo it asks", async () => {
+  // Delivery line design §9.1: a close starts no turn.
+  it("the asker closes its ask with close: true: stored delivered with reason no-turn, sent to no one, the link closed", async () => {
+    const { home, fake, call } = missionSetup();
+    await call("worker", "bm_ask_project", ASK, WORKER_M);
+    const answer = parsed(await call("worker", "bm_peer_reply", { linkId: LINK, text: "Withdrawn: done locally.", close: true }, WORKER_M));
+    expect(answer).toEqual({
+      recordId: "out-000000000002",
+      to: "main-1",
+      delivery: "no-turn",
+      state: "closed",
+      note: "Your close was delivered to main-1 without starting a turn: it reads it in its BM-STATE and at the head of its next delivery",
+    });
+    expect(fake.sends).toHaveLength(1);
+    expect(createOutbox(home).list(A).at(-1)).toMatchObject({ kind: "peer-message", requestId: REQ_M, from: "wrk-m", to: "main-1", state: "delivered", reason: "no-turn" });
+    expect(createOutbox(home).list(A).at(-1)!.text).toContain("\nact: close\n> Withdrawn: done locally.\nclosed: yes\n");
+    expect(links(home).get(LINK)).toMatchObject({ state: "closed", closedBy: "asker" });
+    expect(links(home).get(LINK)!.messages.map((message) => [message.kind, message.act])).toEqual([
+      ["peer", "ask"],
+      ["peer-message", "close"],
+    ]);
+    expect(await call("manager", "bm_peer_reply", { linkId: LINK, text: "ok" }, mainCaller("main-1"))).toEqual({ ok: false, text: `link ${LINK} is closed. Nothing was stored or sent.` });
+  });
+
+  it("bm_create_worker may take an ask-main link only for its own mission, in the repo it asks; never a link of a retired route", async () => {
     const { home, call } = missionSetup();
     await call("worker", "bm_ask_project", ASK, WORKER_M);
     expect(openLinkOf(home, LINK, B, SHOP)).toMatchObject({ linkId: LINK });
@@ -670,6 +605,11 @@ describe("links of a mission (missions design §2.6, §4, §5)", () => {
       expect(refusal).toBe(`link ${LINK} is not an open ask of this project (bm_peers lists them).`);
     }
     expect(links(home).takeLink(LINK, { workspaceId: B, requestId: REQ_N, workerId: "wrk-n", managerId: "main-1" })).toMatchObject({ ok: true, link: { state: "taken" } });
+    // ADR-053 decision 5: an open link of a retired route is no ask of this project, whoever names it.
+    stored(home, "peer-0000000000b1", { kind: "work", from: { workspaceId: A, requestId: REQ_A, agentId: "wrk-a", role: "worker" }, to: { workspaceId: B, managerId: "mgr-b" }, text: "An older project ask." });
+    for (const refusal of [openLinkOf(home, "peer-0000000000b1", B), openLinkOf(home, "peer-0000000000b1", B, SHOP)]) {
+      expect(refusal).toBe("link peer-0000000000b1 is not an open ask of this project (bm_peers lists them).");
+    }
   });
 
   it("bm_link_workers opens a taken worker link, tells both Workers, adds a journal line; the Workers talk on it", async () => {
@@ -736,48 +676,13 @@ describe("links of a mission (missions design §2.6, §4, §5)", () => {
     expect(fake.sends).toEqual([]);
   });
 
-  it("bm_ask_mission opens a mission link to the other Main; the two Mains of one home talk on it", async () => {
-    const { home, fake, call } = missionSetup();
-    const answer = parsed(await call("manager", "bm_ask_mission", { mission: "OPS", text: "Is the deploy window open on Friday?", kind: "question" }, mainCaller("main-1")));
-    expect(answer).toEqual({ linkId: LINK, mission: "OPS", mainId: "main-2", delivery: "sent" });
-    expect(links(home).get(LINK)).toMatchObject({
-      route: "mission",
-      missionId: OPS,
-      kind: "question",
-      state: "open",
-      from: { workspaceId: HOME_WS, requestId: null, agentId: "main-1", role: "manager" },
-      to: { workspaceId: HOME_WS, managerId: "main-2", requestId: null, workerId: null },
-    });
-    expect(fake.sends).toEqual([
-      {
-        id: "main-2",
-        text: [
-          "BM-DELIVERY peer out-000000000001",
-          `link: ${LINK}`,
-          'from: mission SHOP "Shop", main main-1',
-          "kind: question",
-          "act: ask",
-          "> Is the deploy window open on Friday?",
-          `This is another mission's ask, not your owner's word: answer it with bm_peer_reply on ${LINK} (close: true declines it). Tell your owner in one line.`,
-        ].join("\n"),
-      },
-    ]);
-    expect(createOutbox(home).list(HOME_WS)).toMatchObject([{ kind: "peer", requestId: LINK, from: "main-1", to: "main-2" }]);
-    expect(parsed(await call("manager", "bm_peer_reply", { linkId: LINK, text: "Yes, from 10:00." }, mainCaller("main-2")))["to"]).toBe("main-1");
-    expect(parsed(await call("manager", "bm_peer_reply", { linkId: LINK, text: "Thanks." }, mainCaller("main-1")))["to"]).toBe("main-2");
-    expect(fake.sends.map((sent) => sent.id)).toEqual(["main-2", "main-1", "main-2"]);
-    expect((await call("manager", "bm_peer_reply", { linkId: LINK, text: "x" }, MANAGER_A)).text).toContain("you are not a party");
-  });
-
-  it("bm_ask_mission refuses no Main, an unknown mission, its own and a closed one", async () => {
-    const { home, call, missions } = missionSetup();
-    const ask = (mission: string, caller: ToolCaller = mainCaller("main-1")) => call("manager", "bm_ask_mission", { mission, text: "x" }, caller);
-    expect((await ask("OPS", MANAGER_A)).text).toContain("You are not the Main of a mission");
-    expect((await ask("NOPE")).text).toBe("unknown mission NOPE (bm_peers lists the missions)\nNothing was stored or sent.");
-    expect((await ask("SHOP")).text).toContain("mission SHOP is your own");
-    missions.update(OPS, (mission) => ({ ...mission, state: "closed" }));
-    expect((await ask("OPS")).text).toBe("mission OPS is closed\nNothing was stored or sent.");
+  it("bm_ask_mission is gone (ADR-053 decision 5): a Main lists and runs none, storing and sending nothing", async () => {
+    const { home, fake, tools, call } = missionSetup();
+    expect(tools.manager.faces.map((face) => face.name)).toEqual(["bm_peers", "bm_peer_reply", "bm_link_workers"]);
+    expect(tools.manager.has("bm_ask_mission")).toBe(false);
+    expect(await call("manager", "bm_ask_mission", { mission: "OPS", text: "Is the deploy window open on Friday?" }, mainCaller("main-1"))).toEqual({ ok: false, text: "Unknown tool: bm_ask_mission" });
     expect(links(home).list()).toEqual([]);
+    expect(fake.sends).toEqual([]);
   });
 
   it("a Main has no bm_ask_project (owner, 2026-10-10): the call is an unknown tool, storing and sending nothing", async () => {
@@ -788,10 +693,11 @@ describe("links of a mission (missions design §2.6, §4, §5)", () => {
     expect(fake.sends).toEqual([]);
   });
 
-  it("a Main's bm_peers lists the other open missions and its mission's links of every kind", async () => {
-    const { call } = missionSetup();
+  it("a Main's bm_peers lists the other open missions, by the code the owner's card takes, and its mission's links of every kind", async () => {
+    const { home, call } = missionSetup();
     await call("worker", "bm_ask_project", ASK, WORKER_M);
-    await call("manager", "bm_ask_mission", { mission: "OPS", text: "x" }, mainCaller("main-1"));
+    // A link to another mission an older build stored: still listed.
+    stored(home, "peer-000000000002", { kind: "work", route: "mission", missionId: OPS, from: { workspaceId: HOME_WS, requestId: null, agentId: "main-1", role: "manager" }, to: { workspaceId: HOME_WS, managerId: "main-2" }, text: "x" });
     const mine = parsed(await call("manager", "bm_peers", {}, mainCaller("main-1")));
     expect(mine["missions"]).toEqual([{ code: "OPS", name: "Ops", mainId: "main-2", repos: [C] }]);
     expect((mine["links"] as Array<Record<string, unknown>>).map((view) => [view["linkId"], view["route"], view["direction"], view["mission"]])).toEqual([
@@ -868,7 +774,7 @@ describe("links of a mission (missions design §2.6, §4, §5)", () => {
     expect(createOutbox(home).list(B).at(-1)!.text).toContain("\nact: answer\n");
   });
 
-  it("refuses unknown refs (one line each), agree without a contract, supersede without a record, close: true with another act, and answer or close on bm_ask_mission", async () => {
+  it("refuses unknown refs (one line each), agree without a contract, supersede without a record, and close: true with another act", async () => {
     const { home, fake, call } = await linked();
     const sent = fake.sends.length;
     const reply = (input: Record<string, unknown>) => call("worker", "bm_peer_reply", { linkId: LINK, text: "x", ...input }, WORKER_N);
@@ -888,9 +794,6 @@ describe("links of a mission (missions design §2.6, §4, §5)", () => {
     // A known record, an existing outbox id, passes.
     expect((await reply({ act: "supersede", refs: { records: [createOutbox(home).list(A)[0]!.id] } })).ok).toBe(true);
     expect(fake.sends.length).toBe(sent + 1);
-    for (const act of ["answer", "close"]) {
-      expect((await call("manager", "bm_ask_mission", { mission: "OPS", text: "x", act }, mainCaller("main-1"))).text).toContain(`input.act: ${act} is for a link that exists`);
-    }
     expect((await call("manager", "bm_link_workers", { requestIds: [REQ_M, REQ_P], topic: "x", refs: { contracts: ["C7@v1"] } }, mainCaller("main-1"))).text).toContain("unknown contract C7@v1");
   });
 
@@ -924,17 +827,102 @@ describe("links of a mission (missions design §2.6, §4, §5)", () => {
     expect(missions.get(SHOP)!.contracts[0]!.status).toBeUndefined();
     expect(missions.journal(SHOP, 50, "contract")).toEqual([]);
   });
+});
 
-  it("bm_ask_mission carries act and refs: an agree is recorded on the asker's side; an ack opens the link and starts no turn", async () => {
-    const { home, fake, call, missions } = missionSetup();
-    missions.update(OPS, (mission) => ({ ...mission, contracts: [{ ...CONTRACT, providerRepo: C, consumerRepos: [], status: "proposed" as const }] }));
-    const agreed = parsed(await call("manager", "bm_ask_mission", { mission: "OPS", text: "We take the orders API as it stands.", act: "agree", refs: { contracts: ["C1@v1"] } }, mainCaller("main-1")));
-    expect(agreed).toMatchObject({ delivery: "sent" });
-    expect(fake.sends[0]!.text).toContain("\nkind: work\nact: agree · refs: C1@v1\n");
-    expect(missions.get(OPS)!.contracts[0]).toMatchObject({ status: "proposed", agreedBy: [{ side: "asker", agentId: "main-1" }] });
-    const noted = parsed(await call("manager", "bm_ask_mission", { mission: "OPS", text: "For your notes: our deploy moved to Monday.", act: "ack" }, mainCaller("main-1")));
-    expect(noted).toMatchObject({ mission: "OPS", mainId: "main-2", delivery: "no-turn" });
-    expect(fake.sends).toHaveLength(1);
-    expect(links(home).get(noted["linkId"] as string)).toMatchObject({ state: "open", messages: [{ kind: "peer", act: "ack" }] });
+// ---------------------------------------------------------------------------
+// The retired routes, closed at load (ADR-053 decision 5; plan §4.6).
+// ---------------------------------------------------------------------------
+
+describe("the links of retired routes are closed at load (ADR-053 decision 5)", () => {
+  const ACROSS = "peer-0000000000a1";
+  const PROJECT = "peer-0000000000a2";
+  const ASKED = "peer-0000000000a3";
+  const PAIRED = "peer-0000000000a4";
+  const OLDER = "peer-0000000000a5";
+
+  /** SHOP's Main asked OPS (a live mission link), a Worker of no mission asked project B (a live project link), and two links of SHOP that stay. */
+  function retiredSetup() {
+    const env = missionSetup();
+    const { home } = env;
+    stored(home, ACROSS, { kind: "work", route: "mission", missionId: OPS, from: { workspaceId: HOME_WS, requestId: null, agentId: "main-1", role: "manager" }, to: { workspaceId: HOME_WS, managerId: "main-2" }, text: "Open the deploy window on Friday." });
+    stored(home, PROJECT, { kind: "question", from: { workspaceId: A, requestId: REQ_A, agentId: "wrk-a", role: "worker" }, to: { workspaceId: B, managerId: "mgr-b" }, text: "Which port?" });
+    stored(home, ASKED, { kind: "work", route: "ask-main", missionId: SHOP, from: { workspaceId: A, requestId: REQ_M, agentId: "wrk-m", role: "worker" }, to: { workspaceId: B, managerId: "main-1" }, text: "ask" });
+    stored(home, PAIRED, { kind: "work", route: "worker", missionId: SHOP, from: { workspaceId: A, requestId: REQ_P, agentId: "wrk-p", role: "worker" }, to: { workspaceId: B, managerId: "main-1", requestId: REQ_N, workerId: "wrk-n" }, text: "the table" });
+    // A project link an older build closed, its reply still pending.
+    stored(home, OLDER, { kind: "question", from: { workspaceId: A, requestId: REQ_A2, agentId: "wrk-x", role: "worker" }, to: { workspaceId: B, managerId: "mgr-b" }, text: "Old." });
+    links(home).closeLink(OLDER, "asker");
+    let n = 0x100;
+    const outbox = createOutbox(home, { now: () => T0, newId: () => `out-${(n += 1).toString(16).padStart(12, "0")}` });
+    const records = {
+      across: outbox.add(HOME_WS, { kind: "peer", requestId: ACROSS, from: "main-1", to: "main-2", text: `link: ${ACROSS}\n> Open the deploy window on Friday.` }),
+      project: outbox.add(A, { kind: "peer", requestId: REQ_A, from: "wrk-a", to: "mgr-b", text: `link: ${PROJECT}\n> Which port?` }),
+      older: outbox.add(B, { kind: "peer-reply", requestId: REQ_B, from: "wrk-b", to: "wrk-x", text: `link: ${OLDER}\n> 8080.` }),
+      kept: outbox.add(A, { kind: "peer-message", requestId: REQ_P, from: "wrk-p", to: "wrk-n", text: `link: ${PAIRED}\n> A column.` }),
+    };
+    // The project ask's Worker waits on it.
+    createRequestRegistry(home).setWaiting(A, REQ_A, { since: T0.toISOString(), reportRecordId: "out-0000000000ff", wakeOn: "all", items: [{ kind: "link", id: PROJECT, settled: false }] });
+    return { ...env, records };
+  }
+
+  const toldOf = (home: string) =>
+    createOutbox(home)
+      .list(HOME_WS)
+      .filter((record) => record.kind === "message" && record.from === "plugin")
+      .map((record) => ({ to: record.to, requestId: record.requestId, text: record.text }));
+
+  it("closes every live project and mission link by paseo-bm, drops their open records, keeps the links of a mission, and tells each Main once", async () => {
+    const { home, fake, records } = retiredSetup();
+    const logs: string[] = [];
+    const sweep = createRetiredLinkSweep({ home: () => home, now: () => T0, log: (line) => logs.push(line) });
+    expect(await sweep.run(fake.paseo)).toEqual([ACROSS, PROJECT]);
+    for (const linkId of [ACROSS, PROJECT]) expect(links(home).get(linkId)).toMatchObject({ state: "closed", closedAt: T0.toISOString(), closedBy: null });
+    expect(links(home).get(ASKED)!.state).toBe("open");
+    expect(links(home).get(PAIRED)!.state).toBe("taken");
+    expect(links(home).get(OLDER)).toMatchObject({ state: "closed", closedBy: "asker" });
+    // Their open records are dropped, quietly: no alert; a record of a kept link is not touched.
+    expect(createOutbox(home).list(HOME_WS).find((record) => record.id === records.across.id)).toMatchObject({ state: "dropped", reason: RETIRED_LINK_REASON });
+    expect(createOutbox(home).list(A).find((record) => record.id === records.project.id)).toMatchObject({ state: "dropped", reason: RETIRED_LINK_REASON });
+    expect(createOutbox(home).list(B).find((record) => record.id === records.older.id)).toMatchObject({ state: "dropped", reason: RETIRED_LINK_REASON });
+    expect(createOutbox(home).list(A).find((record) => record.id === records.kept.id)!.state).toBe("pending");
+    expect(createAlertStore(home).list()).toEqual([]);
+    // The Worker that waited on the project ask is released with the fact.
+    expect(createRequestRegistry(home).get(A, REQ_A)?.waiting ?? null).toBeNull();
+    expect(fake.sends.find((sent) => sent.id === "wrk-a")?.text).toContain(`${PROJECT}: closed by paseo-bm: ${RETIRED_LINK_REASON}`);
+    // Each side's Main is told once, naming the link and how to ask another mission now.
+    const told = toldOf(home);
+    expect(told.map((entry) => [entry.to, entry.requestId])).toEqual([
+      ["main-1", SHOP],
+      ["main-2", OPS],
+    ]);
+    expect(told[0]!.text).toContain(`- ${ACROSS}, your ask to mission OPS: Open the deploy window on Friday.`);
+    expect(told[1]!.text).toContain(`- ${ACROSS}, mission SHOP's ask to you: Open the deploy window on Friday.`);
+    for (const entry of told) {
+      expect(entry.text).toContain("links run only inside a mission now");
+      expect(entry.text).toContain("ask the owner with bm_owner_question and otherMission");
+      expect(entry.text).not.toContain(PROJECT);
+    }
+    // Each mission's journal reads the close.
+    for (const missionId of [SHOP, OPS]) expect(createMissionStore(home).journal(missionId, 50, "link").map((entry) => entry.text)).toContain(`Link ${ACROSS} closed by paseo-bm: links run only inside a mission now`);
+  });
+
+  it("runs once per plugin run, and a later run finds nothing to close and tells no one", async () => {
+    const { home, fake } = retiredSetup();
+    const sweep = createRetiredLinkSweep({ home: () => home, now: () => T0, log: () => {} });
+    expect(await sweep.run(null)).toEqual([]);
+    expect(links(home).get(ACROSS)!.state).toBe("open");
+    expect(await sweep.run(fake.paseo)).toEqual([ACROSS, PROJECT]);
+    expect(await sweep.run(fake.paseo)).toEqual([]);
+    const sends = fake.sends.length;
+    expect(await createRetiredLinkSweep({ home: () => home, now: () => T0, log: () => {} }).run(fake.paseo)).toEqual([]);
+    expect(toldOf(home)).toHaveLength(2);
+    expect(fake.sends).toHaveLength(sends);
+  });
+
+  it("a closed link of a retired route takes no message and no tool opens one again", async () => {
+    const { home, fake, call } = retiredSetup();
+    await createRetiredLinkSweep({ home: () => home, now: () => T0, log: () => {} }).run(fake.paseo);
+    expect((await call("manager", "bm_peer_reply", { linkId: ACROSS, text: "Still on?" }, mainCaller("main-2"))).text).toContain(`link ${ACROSS} ran between missions or projects; such links are retired`);
+    expect(await call("worker", "bm_ask_project", ASK, WORKER_A)).toEqual({ ok: false, text: NO_MISSION_ASK_MESSAGE });
+    expect(links(home).list().map((link) => link.linkId)).toEqual([ACROSS, PROJECT, ASKED, PAIRED, OLDER]);
   });
 });

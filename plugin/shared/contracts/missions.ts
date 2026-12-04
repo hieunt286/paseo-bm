@@ -1,8 +1,8 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { MISSION_CLASSES } from "../autonomy";
+import { ANSWER_SWITCHES, MISSION_CLASSES } from "../autonomy";
 import { INTEGRATION_CI_MODES } from "../coordination";
-import { agentIdSchema, workspaceIdSchema } from "./persisted";
+import { agentIdSchema, tierSchema, workspaceIdSchema } from "./persisted";
 
 /**
  * Missions and their Mains (missions design §3.3, §3.4; ADR-029):
@@ -15,6 +15,9 @@ import { agentIdSchema, workspaceIdSchema } from "./persisted";
  * (`createdBy: owner`) and creates its Main in the Missions home; without
  * either (the Command Center's "New mission"), creates an unassigned Main,
  * whose brief asks the owner for them (§3.3). `missionId` is null then.
+ * `answers` is where the new mission's switch starts (ADR-053 decision 3);
+ * absent, where new missions start (`missions.list`'s `newMissionAnswers`).
+ * `effects` other than that start needs `confirmed: true`.
  * Refused input → `E_MISSION_INVALID`; the Main cannot be created →
  * `E_PROVIDER_UNAVAILABLE`.
  */
@@ -25,6 +28,8 @@ export const missionsCreateRpc = defineRpc({
     code: z.string().max(8).optional(),
     repos: z.array(workspaceIdSchema).max(50).optional(),
     goal: z.string().max(4_000).optional(),
+    answers: z.enum(ANSWER_SWITCHES).optional(),
+    confirmed: z.boolean().optional(),
   }),
   output: z.object({
     missionId: z.string().nullable(),
@@ -66,32 +71,10 @@ export type MissionEnsureOutput = z.infer<typeof missionEnsureRpc.output>;
 // The Missions screen (missions design §10.4): read RPCs and the owner's change.
 // ---------------------------------------------------------------------------
 
-/** The governor's families (`GOVERNOR_FAMILIES`, `server/governor-figures.ts`), as the screen shows them. */
-export const missionFamilySchema = z.enum(["mess", "overengineering", "drift", "stuck", "budget"]);
 /** What a Main is doing now, from its Paseo status (§10.2). */
 export const mainStateSchema = z.enum(["idle", "working", "stopped", "none"]);
 /** A mission class (`shared/autonomy.ts`). */
 const missionClassNameSchema = z.enum(MISSION_CLASSES);
-
-/** One figure the governor computed (`GovernorFigure`), as read now. */
-export const missionFigureSchema = z.object({
-  id: z.string(),
-  value: z.number(),
-  threshold: z.number(),
-  op: z.enum([">=", ">"]),
-  crossed: z.boolean(),
-  detail: z.string().nullable(),
-});
-
-/** One family of the governor's ladder for a mission (§9.3): its step, its crossed figures, its last action. */
-export const missionSignalSchema = z.object({
-  family: missionFamilySchema,
-  step: z.number().int().min(0).max(4),
-  crossed: z.array(missionFigureSchema),
-  lastAction: z.object({ kind: z.string(), at: z.string() }).nullable(),
-  /** When a re-plan comes due (step 2: the nudge's time plus `governor.windowMinutes`); else null. */
-  replanDueAt: z.string().nullable(),
-});
 
 /** A mission's line in one repo (delivery line design §4.9, `shared/mission-state.ts` `MissionStatePlacement`). */
 const missionLineFields = {
@@ -222,9 +205,12 @@ export const missionSummarySchema = z.object({
   createdAt: z.string(),
   closedAt: z.string().nullable(),
   main: z.object({ agentId: agentIdSchema.nullable(), state: mainStateSchema }),
+  /** The stored mission level, as 0.9.0 reads it; the page shows `answers`. */
   level: z.number().int().min(0).max(4),
-  /** The classes delegated to the Main, in `MISSION_CLASSES` order. */
+  /** The stored cells delegated, in `MISSION_CLASSES` order, as 0.9.0 reads them. */
   delegated: z.array(missionClassNameSchema),
+  /** ADR-053 decision 3: who answers the Workers' questions — the owner, the Main for technical ones, or the Main for technical and effect ones. */
+  answers: z.enum(ANSWER_SWITCHES),
   repos: z.array(missionRepoSchema),
   liveWorkers: z.number().int().min(0),
   requests: z.number().int().min(0),
@@ -232,8 +218,6 @@ export const missionSummarySchema = z.object({
   criteria: z.object({ met: z.number().int().min(0), total: z.number().int().min(0) }),
   /** Open decisions the owner answers for the mission: `q:` of its requests in the owner's Inbox and its `m:` cards. */
   questions: z.number().int().min(0),
-  /** The families at step 1 or more, in `GOVERNOR_FAMILIES` order. */
-  signals: z.array(missionSignalSchema),
   /** ADR-036 (delivery line design §17.1): the owner's `integration.ci`, only in `mission.get`'s summary; off: the repo rows show no CI. Absent (`missions.list`, an older server): CI as the placements give it. */
   ci: z.enum(INTEGRATION_CI_MODES).optional(),
 });
@@ -245,7 +229,11 @@ export const missionSummarySchema = z.object({
 export const missionsListRpc = defineRpc({
   name: "missions.list",
   input: z.object({}),
-  output: z.object({ missions: z.array(missionSummarySchema) }),
+  output: z.object({
+    missions: z.array(missionSummarySchema),
+    /** ADR-053 decision 3: where a new mission's switch starts, which the New mission form shows. Optional: an older server sends none. */
+    newMissionAnswers: z.enum(ANSWER_SWITCHES).optional(),
+  }),
 });
 
 /** One row of "Workers by repository" (§10.2, artboard B): a roster request. */
@@ -257,6 +245,8 @@ export const missionRowSchema = z.object({
   /** Its newest live Worker, else its newest Worker; null when none. */
   workerId: agentIdSchema.nullable(),
   phase: z.enum(["working", "finished", "stopped", "blocked"]),
+  /** ADR-053 decision 8: its tier, as its newest report sized it (the request registry); null before one. Optional: an older server sends none. */
+  tier: tierSchema.nullable().optional(),
   /** The ids (`Qn`) of its open questions for the owner. */
   ownerQuestions: z.array(z.string()),
   /** Its live peer links, by partner repository, with their message counts. */
@@ -333,7 +323,6 @@ export const missionStateSchema = z.object({
     }),
   ),
   owner: z.array(z.object({ at: z.string(), from: z.enum(["owner", "main"]), text: z.string() })),
-  governor: z.array(z.object({ family: z.string(), step: z.number().int(), since: z.string().nullable(), crossed: z.array(z.string()) })),
   journal: z.array(z.object({ at: z.string(), kind: z.string(), by: z.string(), text: z.string() })),
   unknown: z.array(z.string()),
 });
@@ -351,8 +340,6 @@ export const missionGetRpc = defineRpc({
       criteria: z.array(z.object({ id: z.string(), text: z.string(), status: z.enum(["open", "met", "dropped"]), at: z.string().nullable() })),
       budget: z.object({ requests: z.number().nullable(), workers: z.number().nullable(), reviewCalls: z.number().nullable(), days: z.number().nullable() }).nullable(),
     }),
-    /** Every family, at any step (the page's "within the charter" line needs the quiet ones too). */
-    governor: z.array(missionSignalSchema),
     rows: z.array(missionRowSchema),
     contracts: z.array(
       z.object({ id: z.string(), title: z.string(), provider: missionRepoSchema, consumers: z.array(missionRepoSchema), version: z.number().int(), updatedAt: z.string() }),
@@ -386,6 +373,19 @@ export const missionChangeRpc = defineRpc({
     addRepos: z.array(workspaceIdSchema).min(1).max(20).optional(),
     close: z.literal(true).optional(),
   }),
+  output: z.object({ summary: missionSummarySchema }),
+});
+
+/**
+ * `mission.answer-switch` — the owner sets who answers the mission's Workers'
+ * questions (ADR-053 decision 3): `owner`, `technical` or `effects`; `effects`
+ * needs `confirmed: true`. Written only when it changes, with a journal line.
+ * Refused (an unknown or closed mission, `effects` unconfirmed) →
+ * `E_MISSION_INVALID` with the reasons.
+ */
+export const missionAnswerSwitchRpc = defineRpc({
+  name: "mission.answer-switch",
+  input: z.object({ missionId: z.string().min(1), answers: z.enum(ANSWER_SWITCHES), confirmed: z.boolean().optional() }),
   output: z.object({ summary: missionSummarySchema }),
 });
 
@@ -444,8 +444,6 @@ export const memoryListRpc = defineRpc({
 });
 
 export type MissionSummary = z.infer<typeof missionSummarySchema>;
-export type MissionSignal = z.infer<typeof missionSignalSchema>;
-export type MissionFigure = z.infer<typeof missionFigureSchema>;
 export type MissionRow = z.infer<typeof missionRowSchema>;
 export type MissionPlacement = z.infer<typeof missionPlacementSchema>;
 export type MissionLane = z.infer<typeof missionLaneSchema>;
@@ -456,4 +454,6 @@ export type MissionsListOutput = z.infer<typeof missionsListRpc.output>;
 export type MissionGetOutput = z.infer<typeof missionGetRpc.output>;
 export type MissionChangeInput = z.infer<typeof missionChangeRpc.input>;
 export type MissionChangeOutput = z.infer<typeof missionChangeRpc.output>;
+export type MissionAnswerSwitchInput = z.infer<typeof missionAnswerSwitchRpc.input>;
+export type MissionAnswerSwitchOutput = z.infer<typeof missionAnswerSwitchRpc.output>;
 export type MemoryListOutput = z.infer<typeof memoryListRpc.output>;

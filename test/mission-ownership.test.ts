@@ -6,20 +6,21 @@ import { clearJsonFileCache } from "../plugin/server/data-files";
 import { handleDecisionsAnswer } from "../plugin/server/decision-rpc";
 import { clearDecisionStoreCache } from "../plugin/server/decision-store";
 import { createMissionDecisionStore } from "../plugin/server/mission-decisions";
-import { isLegacyMission, offerMerges, offerTransfer } from "../plugin/server/mission-ownership";
+import { isOwnershipCard, offerTransfer } from "../plugin/server/mission-ownership";
 import { clearRequestIndexCache, createMissionRoster, requestIndexOf } from "../plugin/server/mission-roster";
 import { createMissionStore } from "../plugin/server/mission-store";
 import { clearRequestRegistryCache, createRequestRegistry } from "../plugin/server/request-registry";
 import { dataFolder, removeDataFolders } from "./helpers/data-folder";
+import { makeDecision } from "./helpers/decisions";
 import { fakeCli } from "./helpers/fake-cli";
 import { fakePaseo, type FakeAgent } from "./helpers/fake-paseo";
 
 /**
- * One owner per request (mission runtime design §5.2, §5.3): the owner's merge
- * card for a legacy one-repo mission and the transfer card a Main asks, both
- * applied through the one transfer function. The XAI case: an owner's
- * mission over the repos of the legacy missions AIAS and XSPA. A fake Paseo
- * and a temporary data folder only.
+ * One owner per request (mission runtime design §5.3): the transfer card a
+ * Main asks, applied through the one transfer function; the legacy merge card
+ * is retired (ADR-053 decision 1), and a stored one is never applied. The XAI
+ * case: an owner's mission over the repos of the legacy missions AIAS and
+ * XSPA. A fake Paseo and a temporary data folder only.
  */
 
 const XAI = "mis-00000000a1";
@@ -67,49 +68,40 @@ afterEach(() => {
 const log = () => {};
 const cardsOf = (missionId: string) => createMissionDecisionStore(home).list(missionId);
 
-describe("the merge card (design §5.2)", () => {
-  it("XAI over the repos of AIAS and XSPA is offered two cards, once; a mission holding no legacy repo and a legacy one are offered none", () => {
-    expect(isLegacyMission(createMissionStore(home).get(AIAS)!)).toBe(true);
-    expect(offerMerges(home, XAI, { now: NOW, log })).toEqual([`m:${XAI}:1`, `m:${XAI}:2`]);
-    expect(cardsOf(XAI).map((card) => [card.options[0]!.action, card.question.split("\n")[0]])).toEqual([
-      [{ kind: "mission-merge", missionId: XAI, from: AIAS }, "Merge mission AIAS (repo-a) into XAI"],
-      [{ kind: "mission-merge", missionId: XAI, from: XSPA }, "Merge mission XSPA (repo-b) into XAI"],
-    ]);
-    expect(offerMerges(home, XAI, { now: NOW, log })).toEqual([]);
-    expect(offerMerges(home, OTHER, { now: NOW, log })).toEqual([]);
-    expect(offerMerges(home, AIAS, { now: NOW, log })).toEqual([]);
-  });
-
-  it("applying it moves the legacy mission's requests, closes it merged, and marks its Main without archiving it", async () => {
-    offerMerges(home, XAI, { now: NOW, log });
-    const { paseo } = fakePaseo({ agents: [worker("w-1", "repo-a", "idle")] });
-    const { cli, calls } = fakeCli();
-    await handleDecisionsAnswer({ id: `m:${XAI}:1`, optionKey: "apply" }, paseo, { home, now: () => NOW, cli, log });
-    expect(createMissionRoster(home).list(AIAS)).toEqual([]);
-    expect(createMissionRoster(home).list(XAI).map((entry) => entry.requestId)).toEqual([R2, R1]);
-    expect(requestIndexOf(home, R1)).toMatchObject({ missionId: XAI });
-    expect(createRequestRegistry(home).get("repo-a", R1)).toMatchObject({ managerId: "main-x", missionId: XAI });
-    expect(createMissionStore(home).get(AIAS)).toMatchObject({ state: "closed", closedAt: NOW.toISOString(), mergedInto: XAI });
-    expect(calls).toContainEqual(["agent", "update", "main-a", "--label", "bm.replacedBy=main-x", "--json"]);
-    expect(calls.some((call) => call.includes("--name") && call.some((part) => part.endsWith("· merged into XAI")))).toBe(true);
-    expect(calls.some((call) => call.includes("archive"))).toBe(false);
-    expect(createMissionStore(home).journal(XAI).map((line) => line.text)).toContain(`Mission AIAS merged in (m:${XAI}:1): ${R1}.`);
-    // The other card still waits.
-    expect(createMissionDecisionStore(home).get(`m:${XAI}:2`)?.status).toBe("open");
-  });
-
-  it("is refused while a Worker of the legacy mission runs a turn; keep as is moves nothing and is not asked again", async () => {
-    offerMerges(home, XAI, { now: NOW, log });
-    const busy = fakePaseo({ agents: [worker("w-1", "repo-a", "running")] });
-    await expect(handleDecisionsAnswer({ id: `m:${XAI}:1`, optionKey: "apply" }, busy.paseo, { home, now: () => NOW, cli: fakeCli().cli, log })).rejects.toMatchObject({
-      code: "E_MISSION_INVALID",
-      message: expect.stringContaining(`a Worker of mission AIAS is running a turn (${R1})`),
+describe("the retired merge card (ADR-053 decision 1)", () => {
+  it("a stored one is no ownership card, and answering it is refused: nothing moves and the legacy mission stays open", async () => {
+    const id = `m:${XAI}:1`;
+    createMissionDecisionStore(home).open({
+      ...makeDecision({ requestId: null }),
+      id,
+      workspaceId: XAI,
+      askedBy: { role: "plugin", agentId: null },
+      question: "Merge mission AIAS (repo-a) into XAI",
+      subject: null,
+      class: "scope",
+      options: [
+        { key: "apply", label: "Merge it", recommended: true, effects: [], action: { kind: "mission-merge", missionId: XAI, from: AIAS } },
+        { key: "keep", label: "Keep as is", recommended: false, effects: [] },
+      ],
     });
-    expect(createMissionStore(home).get(AIAS)?.state).toBe("open");
-    await handleDecisionsAnswer({ id: `m:${XAI}:1`, optionKey: "keep" }, busy.paseo, { home, now: () => NOW, cli: fakeCli().cli, log });
+    const card = createMissionDecisionStore(home).get(id)!;
+    expect(isOwnershipCard(card)).toBe(false);
+    const { paseo } = fakePaseo({ agents: [worker("w-1", "repo-a", "idle")] });
+    for (const optionKey of ["apply", "keep"]) {
+      const { cli, calls } = fakeCli();
+      await expect(handleDecisionsAnswer({ id, optionKey }, paseo, { home, now: () => NOW, cli, log })).rejects.toMatchObject({
+        code: "E_MISSION_INVALID",
+        message: expect.stringContaining(`${id} is withdrawn`),
+      });
+      expect(calls).toEqual([]);
+    }
     expect(createMissionRoster(home).list(AIAS).map((entry) => entry.requestId)).toEqual([R1]);
-    expect(createMissionStore(home).journal(XAI).at(-1)?.text).toBe(`The owner kept things as they are (m:${XAI}:1).`);
-    expect(offerMerges(home, XAI, { now: NOW, log })).toEqual([]);
+    expect(createMissionRoster(home).list(XAI).map((entry) => entry.requestId)).toEqual([R2]);
+    expect(requestIndexOf(home, R1)).toMatchObject({ missionId: AIAS });
+    expect(createRequestRegistry(home).get("repo-a", R1)).toMatchObject({ managerId: "main-a" });
+    expect(createMissionStore(home).get(AIAS)).toMatchObject({ state: "open", closedAt: null });
+    expect(createMissionDecisionStore(home).get(id)).toEqual(card);
+    expect(cardsOf(XAI)).toHaveLength(1);
   });
 });
 
@@ -125,7 +117,7 @@ describe("the transfer card (design §5.3)", () => {
     expect(createMissionRoster(home).list(XAI).map((entry) => entry.requestId)).toEqual([R2, R1]);
     expect(createRequestRegistry(home).get("repo-a", R1)).toMatchObject({ managerId: "main-x", missionId: XAI });
     expect(createMissionStore(home).journal(AIAS).at(-1)?.text).toBe(`request ${R1} moved to mission XAI: XAI owns this work`);
-    // The legacy mission stays open: only a merge closes it.
+    // The legacy mission stays open.
     expect(createMissionStore(home).get(AIAS)?.state).toBe("open");
   });
 });

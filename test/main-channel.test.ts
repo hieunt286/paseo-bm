@@ -191,3 +191,27 @@ describe("the Main's channel (design §6.2)", () => {
     expect(updatesItemsOf(updatesNoticeOf([unrelated, "BM-SIGNAL danger\nw1 ran a command."]))).toHaveLength(2);
   });
 });
+
+describe("notes on the Main's channel (ADR-053 decision 7)", () => {
+  it("an item that replaces a queued one of its kind carries the notes the replaced item held; both are shown once it goes", async () => {
+    const w = world({ [MAIN]: { status: "running" } });
+    const outbox = createOutbox(home);
+    const note = (phase: string) => outbox.add(REPO, { kind: "report", requestId: REQ, from: "w-1", to: MAIN, text: `BM-REPORT\nrequestId: ${REQ}\nphase: ${phase}`, noTurn: true }).id;
+    const kind = `BM-SIGNAL:stalled:${REQ}`;
+    const stall = (text: string) => enqueueNotice({ home, targetId: MAIN, kind, text, paseo: w.paseo, queue: w.queue });
+    const received = note("received");
+    expect(await stall("BM-SIGNAL stalled\nonce")).toBe("queued");
+    const done = note("beads-done");
+    expect(await stall("BM-SIGNAL stalled\nagain")).toBe("queued");
+    // One item of the kind is left, and it carries both notes.
+    expect(w.queue.pending(MAIN).map((entry) => entry.kind)).toEqual([`BM-UPDATES:${kind}`]);
+    await w.turnEnded(MAIN);
+    expect(w.sends).toHaveLength(1);
+    expect(w.sends[0]!.text.split("\n")[0]).toBe("BM-SIGNAL stalled");
+    expect(w.sends[0]!.text).toContain(`noted: report ${received} `);
+    expect(w.sends[0]!.text).toContain(`noted: report ${done} `);
+    expect(w.sends[0]!.text).toContain("again");
+    expect(w.sends[0]!.text).not.toContain("once");
+    for (const id of [received, done]) expect(createOutbox(home).list(REPO).find((record) => record.id === id)?.shownAt).toBeDefined();
+  });
+});

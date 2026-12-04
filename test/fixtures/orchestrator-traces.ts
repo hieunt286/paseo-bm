@@ -3,7 +3,7 @@
  * PRD O-1): three slips of the 2026-09-26 run record
  * (`docs/archive/operations/paseo-bm-install-run-20260926.md`) and one clean
  * request. The rules that flagged the slips are retired (autonomy design
- * §B.9); the replay measures them now (`eval-metrics.ts`
+ * §B.9); the replay measures them now (`scripts/eval/eval-metrics.ts`
  * `supplementary.process`), and its tests read these fixtures.
  *
  * Each fixture is written as the trace store would hold it — turn records and
@@ -24,8 +24,7 @@ import { REVIEW_CALLS_PER_BATCH } from "../../plugin/shared/coordination";
 import { reconstructTraces, type AgentFacts } from "../../plugin/server/traces";
 import { ruleInputOf } from "../../plugin/server/request-trace";
 import { TRACE_STORE_SCHEMA_VERSION, type Evidence, type ParsedReport, type TraceRecord } from "../../plugin/shared/contracts";
-import type { RuleFacts } from "../../plugin/shared/orchestrator-rules";
-import type { RuleInput } from "../../plugin/shared/rule-input";
+import type { RuleFacts, RuleInput } from "../../plugin/shared/review-cap";
 
 export const WORKSPACE_ID = "wks_invoice";
 export const WORKSPACE_DIRECTORY = "/work/invoice-app";
@@ -132,7 +131,7 @@ export function agent(overrides: Partial<AgentFacts> & Pick<AgentFacts, "id" | "
 }
 
 export function factsWith(overrides: Partial<RuleFacts> = {}): RuleFacts {
-  return { review: { callsPerBatch: REVIEW_CALLS_PER_BATCH.default }, ...overrides };
+  return { review: { callsPerBatch: REVIEW_CALLS_PER_BATCH }, ...overrides };
 }
 
 /** The `RuleInput` of one request, rebuilt from records and agents as the server does. */

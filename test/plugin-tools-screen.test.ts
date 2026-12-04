@@ -7,7 +7,6 @@ import {
   SKILLS_USAGE_QUERY_KEY,
   SKILLS_USED_MEANING,
   agentToolsRows,
-  orchestratorToolsText,
   skillRowsView,
   skillsHeaderText,
   toolRowView,
@@ -16,21 +15,21 @@ import {
 import { allNodes, pressables, renderTree, texts } from "./helpers/element-tree";
 
 /**
- * Tools & skills (change-014 outcome 5): the skills with their install state
- * and use counts, the agent tools by role, and the section's one line. The
- * model is pure and tested here; the hook-free tables of `tools-screen.tsx`
- * are expanded with the element-tree helper, `react-native` and the SDK being
+ * Tools & skills (change-014 outcome 5), a section of Settings since its own
+ * screen went (ADR-053 decision 8): the skills with their install state and
+ * use counts, the agent tools by role, and the section's one line. The model
+ * is pure and tested here; the hook-free tables of `tools-screen.tsx` are
+ * expanded with the element-tree helper, `react-native` and the SDK being
  * named stand-ins.
  */
 
 // The root tsconfig has no `jsx`, so the .tsx module loads through a non-literal specifier.
 const screenPath = "../plugin/client/tools-screen.tsx";
 type Component = (props: Record<string, unknown>) => unknown;
-const { SkillsTable, AgentToolsTable, ToolsScreen } = (await import(screenPath)) as {
-  SkillsTable: Component;
-  AgentToolsTable: Component;
-  ToolsScreen: Component;
-};
+const screen = (await import(screenPath)) as Record<string, unknown>;
+const { SkillsTable, AgentToolsTable } = screen as { SkillsTable: Component; AgentToolsTable: Component };
+const settingsPath = "../plugin/client/settings-section.tsx";
+const settings = (await import(settingsPath)) as Record<string, unknown>;
 
 const styles = new Proxy({}, { get: (_target, key) => ({ name: String(key) }) });
 const theme = { colors: new Proxy({}, { get: (_target, key) => `#${String(key)}` }) };
@@ -60,7 +59,7 @@ function readyStatus(overrides: Partial<SetupStatus> = {}): SetupStatus {
     },
     extras: { manager: 0, worker: 0, reviewer: 0 },
     setup: {
-      roles: { present: ["manager", "worker", "reviewer", "orchestrator"], missing: [], created: null, cleanedUpAt: null },
+      roles: { present: ["manager", "worker", "reviewer"], missing: [], created: null, cleanedUpAt: null },
       agentTools: { injectIntoAgents: true, setBy: null },
       logins: [{ provider: "claude", roles: ["manager", "worker", "reviewer"], state: "logged-in", loginCommand: "claude auth login", guidance: null }],
       skillsRun: null,
@@ -166,19 +165,17 @@ describe("the command-line tools", () => {
 });
 
 describe("the agent tools by role", () => {
-  it("names what Paseo's tools let each role do and paseo-bm's own tools, the Orchestrator's counted", () => {
+  it("names what Paseo's tools let each role do and paseo-bm's own tools; no Orchestrator row (ADR-053 decision 1)", () => {
     const rows = agentToolsRows(readyStatus());
     expect(rows.map((row) => [row.role, row.paseo.text, row.paseo.tone])).toEqual([
       ["Manager", "create, message, cancel agents", "muted"],
       ["Worker", "create Reviewers, message, cancel", "muted"],
       ["Reviewer", "none", "muted"],
-      ["Orchestrator", "none", "muted"],
     ]);
     expect(rows.map((row) => row.bm)).toEqual([
       toolFacesFor("manager", true).map((face) => face.name).join(" · "),
       toolFacesFor("worker", true).map((face) => face.name).join(" · "),
       toolFacesFor("reviewer", true).map((face) => face.name).join(" · "),
-      orchestratorToolsText(),
     ]);
     // Owner, 2026-10-10: a Main asks no project; a Worker does.
     expect(rows[0]!.bm).not.toContain("bm_ask_project");
@@ -186,11 +183,10 @@ describe("the agent tools by role", () => {
     expect(rows[1]!.bm).toContain("bm_report");
     expect(rows[1]!.bm).toContain("bm_ask_project");
     expect(rows[2]!.bm).toBe("bm_review");
-    expect(orchestratorToolsText()).toBe(`${toolFacesFor("orchestrator").length} tools · read, command, decide, compact, handoff`);
   });
 
-  it("keeps the client's tool names equal to the tools a bound agent gets", () => {
-    for (const role of ["manager", "worker", "reviewer", "orchestrator"] as const) {
+  it("keeps the client's tool names equal to the tools a bound agent gets, for every role it lists", () => {
+    for (const role of ["manager", "worker", "reviewer"] as const) {
       expect(BM_TOOL_NAMES[role]).toEqual(toolFacesFor(role, true).map((face) => face.name));
     }
   });
@@ -216,13 +212,21 @@ describe("the agent tools by role", () => {
     const warned = allNodes(nodes).find((node) => node.type === "Text" && texts([node])[0] === rows[0]!.paseo.text)!;
     expect(JSON.stringify(warned.props.style)).toContain("#statusWarning");
     const blocks = allNodes(nodes).filter((node) => node.type === "View" && typeof node.props.accessibilityLabel === "string");
-    expect(blocks.map((block) => String(block.props.accessibilityLabel).split(":")[0])).toEqual(["Manager", "Worker", "Reviewer", "Orchestrator"]);
+    expect(blocks.map((block) => String(block.props.accessibilityLabel).split(":")[0])).toEqual(["Manager", "Worker", "Reviewer"]);
   });
 });
 
-describe("ToolsScreen", () => {
-  it("is exported to be wired into the surface", () => {
-    expect(typeof ToolsScreen).toBe("function");
+describe("Tools & skills as a section of Settings (ADR-053 decision 8)", () => {
+  it("gives Settings its pieces — Skills, the two tables and the reads — and no screen of its own", () => {
+    expect([screen["SkillsSection"], screen["SkillsTable"], screen["AgentToolsTable"], screen["useToolsQueries"]].map((piece) => typeof piece)).toEqual([
+      "function",
+      "function",
+      "function",
+      "function",
+    ]);
+    expect(screen["ToolsScreen"]).toBeUndefined();
+    expect(typeof settings["SettingsScreen"]).toBe("function");
+    expect(settings["TOOLS_MEANING"]).toBe("The agent skills, what Paseo's agent tools let each role do, and the command-line tools the roles use.");
   });
 });
 
@@ -252,8 +256,6 @@ describe("Tools & skills on a phone (MobileTools.dc.html)", () => {
       rows[1]!.bm,
       "Reviewer",
       rows[2]!.bm,
-      "Orchestrator",
-      rows[3]!.bm,
     ]);
     const warned = allNodes(nodes).find((node) => node.type === "Text" && texts([node])[0] === rows[0]!.paseo.text)!;
     expect(JSON.stringify(warned.props.style)).toContain("#statusWarning");

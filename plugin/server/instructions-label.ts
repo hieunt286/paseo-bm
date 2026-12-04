@@ -2,21 +2,19 @@
  * Which role instructions an agent was created with (autonomy PRD §11 rule 3,
  * REQ-117; design §A.11, §A.14): `bm.instructions=<first 12 hex digits of the
  * SHA-256 of the role text>`, the role text being `roles/<role>.md` as this
- * build embeds it — never the Runtime facts or the owner's precedents, so a
- * change to those does not make an agent outdated.
+ * build embeds it — never the Runtime facts, so a change to those does not
+ * make an agent outdated.
  *
  * Paseo fixes an agent's system prompt when it is created, so an agent whose
  * label is missing or holds another hash runs older instructions. There is no
  * compatibility layer for it: it is detected (`outdated-agents.ts`) and the
  * owner is offered to replace it (`manager.ensure { replaceOutdated }`).
  *
- * The Orchestrator has carried this label since its design §3.3
- * (`orchestrator-agent.ts`); this module is the one place the hash is made.
+ * This module is the one place the hash is made.
  */
 import { createHash } from "node:crypto";
 import type { BmRole } from "./agent-role";
 import { MANAGER_INSTRUCTIONS } from "./manager-instructions";
-import { ORCHESTRATOR_INSTRUCTIONS } from "./orchestrator-instructions";
 import { REVIEWER_INSTRUCTIONS } from "./reviewer-instructions";
 import { WORKER_INSTRUCTIONS } from "./worker-instructions";
 
@@ -36,14 +34,12 @@ const ROLE_TEXT: Readonly<Record<BmRole, string>> = {
   manager: MANAGER_INSTRUCTIONS,
   worker: WORKER_INSTRUCTIONS,
   reviewer: REVIEWER_INSTRUCTIONS,
-  orchestrator: ORCHESTRATOR_INSTRUCTIONS,
 };
 
 const CURRENT_HASH: Readonly<Record<BmRole, string>> = {
   manager: instructionsHashOf(MANAGER_INSTRUCTIONS),
   worker: instructionsHashOf(WORKER_INSTRUCTIONS),
   reviewer: instructionsHashOf(REVIEWER_INSTRUCTIONS),
-  orchestrator: instructionsHashOf(ORCHESTRATOR_INSTRUCTIONS),
 };
 
 /** This build's label value for `role`. */

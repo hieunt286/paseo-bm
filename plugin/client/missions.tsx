@@ -7,9 +7,13 @@
  * `docs/design/mockups/mission-lanes.html`, artboards Q and R), New mission
  * (E) and a project's memory (F). What each shows is `missions-model.ts`; this file
  * reads `missions.list`, `mission.get` and `memory.list` every
- * `WORK_POLL_MS` while the view shows, and sends the owner's changes:
- * `mission.change` (Rename, Close mission, "+ Add"), `autonomy.set-mission-level`
- * (the level cells; 3 and 4 confirmed in place), `mission.ensure` (Open Main),
+ * `WORK_POLL_MS` while the view shows — and, for a mission's page, each
+ * repository's beads (`beads.list`) every `MISSION_WORK_POLL_MS`; its
+ * requests, with their phase and tier, come with `mission.get` (ADR-053
+ * decision 8) —, and sends the owner's changes:
+ * `mission.change` (Rename, Close mission, "+ Add"), `mission.answer-switch`
+ * (who answers Workers' questions, ADR-053; `effects` confirmed in place),
+ * `mission.ensure` (Open Main),
  * `mission.integration.revoke` (a repo's Revoke, confirmed in place; delivery
  * line design §4.9, `delivery-line.html` artboards I and J),
  * `mission.integration.ask` (a repo's "Ask me again", §4.3) and
@@ -19,17 +23,24 @@
  * chips (Contracts, Journal, Plan, Project memory) open each part in place,
  * and "⋯" holds Rename and Close mission.
  *
+ * The Beads header button, the Beads composer pill and the Command Center's
+ * "Open Beads mission" open a workspace's mission here (`missionPageRequests`,
+ * resolved by the surface); the first two on the page's beads part — the
+ * Beads card and the Requests card in place. The workspace's Beads tab draws
+ * that part itself (`MissionBeadsPanel`), since a panel cannot open the surface.
+ *
  * Client rules: React Native primitives only, colours from the theme, no
  * modal (confirmations are `ConfirmBlock`s in place), accessibility roles and
  * labels on every pressable.
  */
-import { type PluginSurfaceProps, usePaseo, useRpc } from "@getpaseo/plugin/client";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { type PluginSurfaceProps, type PluginWorkspacePanelProps, usePaseo, useRpc } from "@getpaseo/plugin/client";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Linking, Pressable, ScrollView, Text, TextInput, View, type TextStyle, type ViewStyle } from "react-native";
 import {
-  autonomySetMissionLevelRpc,
+  beadsListRpc,
   memoryListRpc,
+  missionAnswerSwitchRpc,
   missionChangeRpc,
   missionEnsureRpc,
   missionGetRpc,
@@ -37,27 +48,36 @@ import {
   missionIntegrationRevokeRpc,
   missionsCreateRpc,
   missionsListRpc,
+  tracesWorkspacesRpc,
   type MissionChangeInput,
+  type MissionGetOutput,
 } from "../shared/contracts";
-import { MISSION_LEVELS, levelNeedsConfirmation, type MissionLevel } from "../shared/autonomy";
+import type { AnswerSwitch } from "../shared/autonomy";
 import { errorMessageOf } from "./errors";
 import {
   CRITERIA_SHOWN,
+  REQUESTS_SHOWN,
+  ANSWER_SWITCH_LABELS,
+  ANSWER_SWITCH_OPTIONS,
+  ANSWER_SWITCH_SENTENCES,
   EMPTY_MISSION_DRAFT,
   JOURNAL_DESKTOP,
   JOURNAL_PHONE,
   addableReposOf,
+  answersConfirmDialog,
+  answersNeedConfirmation,
+  beadsSourcesOf,
   closeMissionDialog,
   codeAsTyped,
   createInputOf,
-  levelConfirmDialog,
-  levelSentenceOf,
+  draftAnswersOf,
   memoryViewOf,
   missionDraftErrors,
   missionListOf,
   missionPageOf,
   nameAndCodeErrors,
   renameInputOf,
+  repoBeadsOf,
   revokeIntegrationDialog,
   revokeLocalMergeDialog,
   toggleRepo,
@@ -66,16 +86,16 @@ import {
   type MissionDraft,
   type LaneRowView,
   type MissionPageView,
-  type NameOf,
   type OverlapView,
+  type RepoBeadsView,
+  type RequestRowView,
   type WaitingRowView,
 } from "./missions-model";
 import { RADIUS, dashboardStyles } from "./styles";
 import { MONO } from "./text-tabs";
 import { toneColor, type Badge, type Tone } from "./tone";
 import { Button, ConfirmBlock, KindBar, RoleMark, ToneText, type Styles, type Theme } from "./ui";
-import { WORK_POLL_MS } from "./work-model";
-import { newMissionRequests } from "./surface-view";
+import { missionOfWorkspace, missionPageRequests, newMissionRequests } from "./surface-view";
 import { PROJECTS_FOOTNOTE, projectPickerOf, toggled, workspaceIdsOf, type MissionProject, type ProjectIndex, type ProjectPickerView } from "./mission-projects";
 
 export type { MissionProject } from "./mission-projects";
@@ -84,7 +104,17 @@ export const MISSIONS_QUERY_KEYS = {
   list: ["paseo-bm", "missions", "list"] as const,
   page: (missionId: string) => ["paseo-bm", "missions", "get", missionId] as const,
   memory: (workspaceId: string) => ["paseo-bm", "memory", workspaceId] as const,
+  /** `beads.list` of a workspace, under the key the bead detail's actions refresh. */
+  beads: (workspaceId: string) => ["paseo-bm", "beads-list", workspaceId] as const,
+  /** Each listed workspace's folder, which names a mission's own workspace (`missionOfWorkspace`). */
+  directories: ["paseo-bm", "missions", "directories"] as const,
 };
+
+/** How often a screen re-reads what it shows while it shows: the Missions list, a mission's page, a project's memory. */
+export const WORK_POLL_MS = 10_000;
+
+/** How often a mission's repositories' beads (and, in the Beads tab, the missions) are read again while they show: at most once a minute. */
+export const MISSION_WORK_POLL_MS = 60_000;
 
 function pollWhile(visible: boolean) {
   return { enabled: visible, refetchInterval: visible ? WORK_POLL_MS : (false as const) };
@@ -156,24 +186,24 @@ function Grid({ children, gap }: { children: ReactNode[]; gap: number }) {
   );
 }
 
-/** The mission level's five joined cells: the chosen one filled in the accent (the artboards' `.seg`). */
-function LevelCells({ level, onSelect, disabled = false, theme }: { level: MissionLevel; onSelect: (level: MissionLevel) => void; disabled?: boolean; theme: Theme }) {
+/** The switch's three joined cells (ADR-053 decision 3): the chosen one filled in the accent (the artboards' `.seg`). */
+function AnswerCells({ answers, onSelect, disabled = false, theme }: { answers: AnswerSwitch; onSelect: (answers: AnswerSwitch) => void; disabled?: boolean; theme: Theme }) {
   const { colors } = theme;
   return (
-    <View accessibilityRole="radiogroup" style={{ flexDirection: "row", alignSelf: "flex-start", borderWidth: 1, borderColor: colors.border, borderRadius: RADIUS, overflow: "hidden" }}>
-      {MISSION_LEVELS.map((value, index) => {
-        const on = value === level;
+    <View accessibilityRole="radiogroup" style={{ flexDirection: "row", flexWrap: "wrap", alignSelf: "flex-start", borderWidth: 1, borderColor: colors.border, borderRadius: RADIUS, overflow: "hidden" }}>
+      {ANSWER_SWITCH_OPTIONS.map((value, index) => {
+        const on = value === answers;
         return (
           <Pressable
             key={value}
             accessibilityRole="radio"
-            accessibilityLabel={`Mission level ${value}`}
+            accessibilityLabel={`Who answers: ${ANSWER_SWITCH_LABELS[value]}`}
             accessibilityState={{ checked: on, disabled }}
             disabled={disabled}
             onPress={() => onSelect(value)}
             style={{ paddingVertical: 6, paddingHorizontal: 10, backgroundColor: on ? colors.accent : colors.surface1, ...(index === 0 ? {} : { borderLeftWidth: 1, borderLeftColor: colors.border }) }}
           >
-            <Text style={{ fontSize: 12, color: on ? colors.accentForeground : colors.foregroundMuted }}>{String(value)}</Text>
+            <Text style={{ fontSize: 12, color: on ? colors.accentForeground : colors.foregroundMuted }}>{ANSWER_SWITCH_LABELS[value]}</Text>
           </Pressable>
         );
       })}
@@ -281,7 +311,7 @@ function TableRow({ cells, flex, header = false, theme }: { cells: ReactNode[]; 
   );
 }
 
-/** Text in pieces of their own tones on one line ("Done 5 of 11 · 2 questions · 1 signal"). */
+/** Text in pieces of their own tones on one line ("Done 5 of 11 · 2 questions"). */
 function Parts({ parts, theme }: { parts: readonly Badge[]; theme: Theme }) {
   return (
     <Text style={{ fontSize: 12, color: theme.colors.foreground }}>
@@ -290,16 +320,6 @@ function Parts({ parts, theme }: { parts: readonly Badge[]; theme: Theme }) {
           {`${index === 0 ? "" : " · "}${part.text}`}
         </Text>
       ))}
-    </Text>
-  );
-}
-
-/** A line led by a word in its tone: "The Main decides: …", "Mess: 4 Workers wrote …". */
-function ToneLine({ label, tone, text, theme }: { label: string; tone: Tone; text: string; theme: Theme }) {
-  return (
-    <Text style={{ fontSize: 12, color: theme.colors.foreground }}>
-      <Text style={{ color: toneColor(theme, tone) }}>{label}</Text>
-      {` ${text}`}
     </Text>
   );
 }
@@ -351,7 +371,7 @@ export function MissionCard({ card, compact, onOpen, styles, theme }: { card: Mi
             {name("600")}
             <MissionChip text={card.main.text} mark={card.main.tone} theme={theme} />
           </View>
-          <Small tone="muted" theme={theme}>{card.level}</Small>
+          <Small tone="muted" theme={theme}>{card.answers}</Small>
         </View>
         <View style={WRAP_ROW}>
           {card.repos.map((repo) => (
@@ -437,11 +457,14 @@ export function MissionList({ list, error, compact, closedShown, onToggleClosed,
 // A mission's page (artboards B, D). Hook-free.
 // ---------------------------------------------------------------------------
 
-export type PagePart = "contracts" | "journal" | "plan";
+/** A part of the page shown in place: a phone's chip, or the beads and requests a Beads button opens (ADR-053 decision 8). */
+export type PagePart = "contracts" | "journal" | "plan" | "beads";
 
 /** What the page is doing besides showing: the owner's open forms and the call that runs. */
 export interface PageUi {
   allCriteria: boolean;
+  /** Every request, not the newest `REQUESTS_SHOWN`. */
+  allRequests: boolean;
   /** The phone's "⋯" list. */
   menu: boolean;
   /** The phone's part shown in place. */
@@ -451,14 +474,14 @@ export interface PageUi {
   /** "+ Add"'s panel (artboard N): what is ticked and "Find a project…". */
   addChosen: readonly string[];
   addFilter: string;
-  confirm: { kind: "close" } | { kind: "level"; level: MissionLevel } | { kind: "revoke"; repo: string; what?: "local-merge" } | null;
+  confirm: { kind: "close" } | { kind: "answers"; answers: AnswerSwitch } | { kind: "revoke"; repo: string; what?: "local-merge" } | null;
   /** What runs now ("Opening…", "Saving…"); null when nothing. */
   busy: string | null;
   error: string | null;
   notice: string | null;
 }
 
-export const PAGE_UI_IDLE: PageUi = { allCriteria: false, menu: false, part: null, rename: null, adding: false, addChosen: [], addFilter: "", confirm: null, busy: null, error: null, notice: null };
+export const PAGE_UI_IDLE: PageUi = { allCriteria: false, allRequests: false, menu: false, part: null, rename: null, adding: false, addChosen: [], addFilter: "", confirm: null, busy: null, error: null, notice: null };
 
 export interface MissionPageActions {
   back: () => void;
@@ -468,8 +491,9 @@ export interface MissionPageActions {
   close: () => void;
   /** Adds the projects ticked in "+ Add"'s panel. */
   addRepos: (ids: readonly string[]) => void;
-  level: (level: MissionLevel) => void;
-  confirmLevel: () => void;
+  /** Sets who answers Workers' questions; `effects` waits for its confirmation. */
+  answers: (answers: AnswerSwitch) => void;
+  confirmAnswers: () => void;
   memory: (workspaceId: string) => void;
   openAgent?: (agentId: string) => void;
   /** Opens the Inbox, where an open question's card is answered (mission runtime design §7). */
@@ -482,6 +506,8 @@ export interface MissionPageActions {
 
 export interface MissionPageBodyProps {
   page: MissionPageView;
+  /** Each repository's beads; null until the screen read them. */
+  beads?: readonly RepoBeadsView[] | null;
   ui: PageUi;
   addable: readonly MissionProject[];
   compact: boolean;
@@ -519,19 +545,11 @@ function Criterion({ line, status, theme }: { line: string; status: "open" | "me
 
 /** The page's title row and its actions (Open Main, Rename, Close mission; on a phone Open Main and "⋯"). */
 function PageHeader({ page, ui, compact, on, styles, theme }: Pick<MissionPageBodyProps, "page" | "ui" | "compact" | "on" | "styles" | "theme">) {
-  const { colors } = theme;
   const busy = ui.busy !== null;
   const openMain = <Button label={ui.busy === "Opening…" ? "Opening…" : "Open Main"} kind="primary" accessibilityLabel={`Open the Main of ${page.code}`} accessibilityState={{ disabled: busy, busy }} disabled={busy} onPress={on.openMain} styles={styles} textStyle={BUTTON_TEXT} style={compact ? { flex: 1 } : undefined} />;
   const rename = <Button label="Rename" kind="secondary" accessibilityLabel={`Rename ${page.code}`} disabled={busy} onPress={() => on.ui({ rename: { name: page.name, code: page.code }, menu: false, confirm: null })} styles={styles} textStyle={BUTTON_TEXT} />;
   const close = <Button label="Close mission" kind="danger" accessibilityLabel={`Close mission ${page.code}`} disabled={busy} onPress={() => on.ui({ confirm: { kind: "close" }, menu: false, rename: null })} styles={styles} textStyle={BUTTON_TEXT} />;
-  const title = (
-    <View style={TITLE_ROW}>
-      <Text style={{ fontSize: compact ? 18 : 20, fontWeight: "700", letterSpacing: 0.5, color: colors.foreground }}>{page.code}</Text>
-      <Text accessibilityRole="header" style={{ fontSize: compact ? 18 : 20, fontWeight: "600", color: colors.foreground, flexShrink: 1 }} numberOfLines={compact ? 2 : 1}>
-        {page.name}
-      </Text>
-    </View>
-  );
+  const title = <MissionTitle code={page.code} name={page.name} compact={compact} theme={theme} />;
   if (compact) {
     return (
       <View style={{ gap: 8 }}>
@@ -677,41 +695,21 @@ function CharterCard({ page, ui, addable, compact, on, styles, theme }: Pick<Mis
   );
 }
 
-/** The mission level card: the cells, who decides what, the governor (wide) or the level's sentence (phone). */
-function LevelCard({ page, ui, compact, on, styles, theme }: Pick<MissionPageBodyProps, "page" | "ui" | "compact" | "on" | "styles" | "theme">) {
-  const pending = ui.confirm?.kind === "level" ? ui.confirm.level : null;
-  const cells = <LevelCells level={page.level.level} onSelect={on.level} disabled={!page.open || ui.busy !== null} theme={theme} />;
-  const confirm =
-    pending === null ? null : (
-      <ConfirmBlock dialog={levelConfirmDialog(pending, page.code)} busy={ui.busy !== null} busyLabel="Saving…" onConfirm={on.confirmLevel} onCancel={() => on.ui({ confirm: null })} styles={styles} theme={theme} />
-    );
-  if (compact) {
-    return (
-      <Card styles={styles} theme={theme}>
-        <Text style={styles.sectionLabel}>Mission level</Text>
-        {cells}
-        <Small tone="muted" theme={theme}>{page.level.sentence}</Small>
-        {confirm}
-      </Card>
-    );
-  }
-  return (
-    <Card styles={styles} theme={theme}>
-      <Text style={styles.sectionLabel}>Mission level</Text>
-      {cells}
-      {confirm}
-      <ToneLine label="The Main decides:" tone="success" text={page.level.decides} theme={theme} />
-      <ToneLine label="Yours:" tone="muted" text={page.level.yours} theme={theme} />
-      <Text style={[styles.sectionLabel, { marginTop: 6 }]}>Governor</Text>
-      {page.governor.lines.map((entry) => (
-        <ToneLine key={entry.label} {...entry} theme={theme} />
-      ))}
-      {page.governor.quiet === null ? null : <ToneLine {...page.governor.quiet} theme={theme} />}
-    </Card>
+/** Who answers Workers' questions (ADR-053 decision 3): the switch and its sentence. */
+function AnswersCard({ page, ui, on, styles, theme }: Pick<MissionPageBodyProps, "page" | "ui" | "on" | "styles" | "theme">) {
+  const pending = ui.confirm?.kind === "answers" ? ui.confirm.answers : null;
+  const head = (
+    <>
+      <Text style={styles.sectionLabel}>Who answers Workers' questions</Text>
+      <AnswerCells answers={page.answers.value} onSelect={on.answers} disabled={!page.open || ui.busy !== null} theme={theme} />
+      <Small tone="muted" theme={theme}>{page.answers.sentence}</Small>
+      {pending === null ? null : (
+        <ConfirmBlock dialog={answersConfirmDialog(page.code)} busy={ui.busy !== null} busyLabel="Saving…" onConfirm={on.confirmAnswers} onCancel={() => on.ui({ confirm: null })} styles={styles} theme={theme} />
+      )}
+    </>
   );
+  return <Card styles={styles} theme={theme}>{head}</Card>;
 }
-
-const WORKER_COLUMNS = [1.3, 2.2, 1, 1.4, 1.6] as const;
 
 /** A Worker's mark and id, which opens it; `more` other Workers of its lane as "+1" (delivery line design §19.8, mockup Q). */
 function WorkerCell({ worker, workerId, more = 0, openAgent, theme }: { worker: string | null; workerId: string | null; more?: number; openAgent?: (agentId: string) => void; theme: Theme }) {
@@ -726,54 +724,122 @@ function WorkerCell({ worker, workerId, more = 0, openAgent, theme }: { worker: 
   return openAgent === undefined ? body : <Pressable accessibilityRole="button" accessibilityLabel={`Open Worker ${worker}`} onPress={() => openAgent(workerId)}>{body}</Pressable>;
 }
 
-/** "Workers by repository": one row per roster request (wide), the active ones and "+ N finished" (phone). */
-function WorkersCard({ page, compact, on, styles, theme }: Pick<MissionPageBodyProps, "page" | "compact" | "on" | "styles" | "theme">) {
+const REQUEST_COLUMNS = [2.6, 1.1, 1.5, 0.8, 1.4] as const;
+
+/** The Requests card (ADR-053 decision 8): the mission's requests, newest first — topic, Worker (which opens it), phase, tier, time. Hook-free. */
+export function RequestsCard({ requests, all, onToggleAll, compact, openAgent, styles, theme }: { requests: readonly RequestRowView[]; all: boolean; onToggleAll: () => void; compact: boolean; openAgent?: (agentId: string) => void; styles: Styles; theme: Theme }) {
   const { colors } = theme;
+  const shown = all ? requests : requests.slice(0, REQUESTS_SHOWN);
+  const more = requests.length - REQUESTS_SHOWN;
+  const title = (
+    <View style={SPREAD_ROW}>
+      <Text style={styles.sectionLabel}>Requests</Text>
+      {requests.length === 0 ? null : <Small tone="muted" theme={theme}>{`${requests.length} · newest first`}</Small>}
+    </View>
+  );
+  const toggle =
+    more <= 0 ? null : (
+      <Pressable accessibilityRole="button" accessibilityLabel={all ? "Show fewer requests" : `Show ${more} more requests`} onPress={onToggleAll} style={{ alignSelf: "flex-start" }}>
+        <Small tone="info" theme={theme}>{all ? "Show fewer" : `+ ${more} more`}</Small>
+      </Pressable>
+    );
+  const where = (row: RequestRowView) => <Small tone="muted" theme={theme}>{`${row.repo} · ${row.request}`}</Small>;
   if (compact) {
-    const active = page.rows.filter((row) => row.active);
     return (
       <Card styles={styles} theme={theme}>
-        <Text style={styles.sectionLabel}>Workers</Text>
-        {page.rows.length === 0 ? <Small tone="muted" theme={theme}>No Workers yet.</Small> : null}
-        {active.map((row) => (
-          <Text key={row.requestId} style={{ fontSize: 12, color: colors.foreground }}>
-            <Text style={{ fontWeight: "700" }}>{row.repo}</Text>
-            {` · ${row.topic ?? row.request} · `}
-            <Text style={{ color: toneColor(theme, row.phase.tone) }}>{row.phase.text}</Text>
-          </Text>
+        {title}
+        {requests.length === 0 ? <Small tone="muted" theme={theme}>No requests yet.</Small> : null}
+        {shown.map((row) => (
+          <View key={row.requestId} style={{ gap: 2, paddingVertical: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
+            <Text style={{ fontSize: 13, color: colors.foreground }} numberOfLines={2}>{row.topic ?? row.request}</Text>
+            <View style={{ ...WRAP_ROW, gap: 6 }}>
+              <Text style={{ fontSize: 12, color: toneColor(theme, row.phase.tone) }}>{row.phase.text}</Text>
+              <Small tone="muted" theme={theme}>{`${row.tier} · ${row.time}`}</Small>
+              <WorkerCell worker={row.worker} workerId={row.workerId} openAgent={openAgent} theme={theme} />
+            </View>
+            {where(row)}
+          </View>
         ))}
-        {page.restLine === null ? null : <Small tone="muted" theme={theme}>{page.restLine}</Small>}
+        {toggle}
       </Card>
     );
   }
   return (
     <Card styles={styles} theme={theme}>
-      <Text style={styles.sectionLabel}>Workers by repository</Text>
-      {page.rows.length === 0 ? (
-        <Small tone="muted" theme={theme}>No Workers yet.</Small>
+      {title}
+      {requests.length === 0 ? (
+        <Small tone="muted" theme={theme}>No requests yet.</Small>
       ) : (
         <View>
-          <TableRow header cells={["Repository", "Request · topic", "Worker", "Phase", "Links"]} flex={WORKER_COLUMNS} theme={theme} />
-          {page.rows.map((row) => (
+          <TableRow header cells={["Request", "Worker", "Phase", "Tier", "Time"]} flex={REQUEST_COLUMNS} theme={theme} />
+          {shown.map((row) => (
             <TableRow
               key={row.requestId}
-              flex={WORKER_COLUMNS}
+              flex={REQUEST_COLUMNS}
               theme={theme}
               cells={[
-                row.repo,
-                <Text key="request" style={{ fontSize: 13, color: colors.foreground }}>
-                  <Text style={{ fontFamily: MONO, fontSize: 12 }}>{row.request}</Text>
-                  {row.topic === null ? "" : ` ${row.topic}`}
-                </Text>,
-                <WorkerCell key="worker" worker={row.worker} workerId={row.workerId} openAgent={on.openAgent} theme={theme} />,
+                <View key="request">
+                  <Text style={{ fontSize: 13, color: colors.foreground }}>{row.topic ?? row.request}</Text>
+                  {where(row)}
+                </View>,
+                <WorkerCell key="worker" worker={row.worker} workerId={row.workerId} openAgent={openAgent} theme={theme} />,
                 <Text key="phase" style={{ fontSize: 13, color: toneColor(theme, row.phase.tone) }}>{row.phase.text}</Text>,
-                row.links,
+                row.tier,
+                row.time,
               ]}
             />
           ))}
         </View>
       )}
+      {toggle}
     </Card>
+  );
+}
+
+/** The Beads card (ADR-053 decision 8): per repository, open · in progress · closed, and the ready beads, most urgent first. Hook-free. */
+export function BeadsCard({ beads, compact, styles, theme }: { beads: readonly RepoBeadsView[] | null; compact: boolean; styles: Styles; theme: Theme }) {
+  const { colors } = theme;
+  return (
+    <Card styles={styles} theme={theme}>
+      <Text style={styles.sectionLabel}>Beads</Text>
+      {beads === null ? <Small tone="muted" theme={theme}>Reading…</Small> : null}
+      {beads !== null && beads.length === 0 ? <Small tone="muted" theme={theme}>No repository in this mission yet.</Small> : null}
+      {(beads ?? []).map((repo, index) => (
+        <View key={repo.repo} style={{ gap: 3, ...(index === 0 ? {} : { paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border }) }}>
+          <View style={compact ? { gap: 2 } : { ...SPREAD_ROW, flexWrap: "wrap" }}>
+            <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>{repo.name}</Text>
+            {repo.counts === null ? null : <Small tone="muted" theme={theme}>{repo.counts}</Small>}
+          </View>
+          {repo.note === null ? null : <Small tone={repo.note.tone} theme={theme}>{repo.note.text}</Small>}
+          {repo.readyLabel === null ? null : <Small tone={repo.ready.length === 0 ? "muted" : "info"} theme={theme}>{repo.readyLabel}</Small>}
+          {repo.ready.map((bead) => (
+            <Text key={bead.id} style={{ fontSize: 12, color: colors.foreground }} numberOfLines={compact ? 2 : 1}>
+              <Text style={{ fontFamily: MONO, color: colors.foregroundMuted }}>{bead.id}</Text>
+              {bead.title === "" ? "" : `  ${bead.title}`}
+            </Text>
+          ))}
+          {repo.more === null ? null : <Small tone="muted" theme={theme}>{repo.more}</Small>}
+        </View>
+      ))}
+    </Card>
+  );
+}
+
+/** The page's Requests card, its "+ N more" kept in the page's state. */
+function PageRequests({ page, ui, compact, on, styles, theme }: Pick<MissionPageBodyProps, "page" | "ui" | "compact" | "on" | "styles" | "theme">) {
+  return <RequestsCard requests={page.requests} all={ui.allRequests} onToggleAll={() => on.ui({ allRequests: !ui.allRequests })} compact={compact} {...(on.openAgent === undefined ? {} : { openAgent: on.openAgent })} styles={styles} theme={theme} />;
+}
+
+/** A mission's code and name, as the page's header writes them. */
+function MissionTitle({ code, name, compact, theme }: { code: string; name: string; compact: boolean; theme: Theme }) {
+  const { colors } = theme;
+  return (
+    <View style={TITLE_ROW}>
+      <Text style={{ fontSize: compact ? 18 : 20, fontWeight: "700", letterSpacing: 0.5, color: colors.foreground }}>{code}</Text>
+      <Text accessibilityRole="header" style={{ fontSize: compact ? 18 : 20, fontWeight: "600", color: colors.foreground, flexShrink: 1 }} numberOfLines={compact ? 2 : 1}>
+        {name}
+      </Text>
+    </View>
   );
 }
 
@@ -1465,6 +1531,19 @@ function PlanCard({ page, styles, theme }: Pick<MissionPageBodyProps, "page" | "
 export function MissionPageBody(props: MissionPageBodyProps) {
   const { page, ui, compact, on, styles, theme, status } = props;
   const gap = compact ? 8 : 12;
+  const beads = <BeadsCard beads={props.beads ?? null} compact={compact} styles={styles} theme={theme} />;
+  if (ui.part === "beads") {
+    // ADR-053 decision 8: what a Beads button opens — the beads and the requests, in place.
+    return (
+      <View style={{ gap }}>
+        <BackLink text={`‹ ${page.code}`} a11y={`Back to ${page.code}`} onPress={() => on.ui({ part: null })} theme={theme} size={compact ? 12 : 14} />
+        <MissionTitle code={page.code} name={page.name} compact={compact} theme={theme} />
+        {status}
+        {beads}
+        <PageRequests {...props} />
+      </View>
+    );
+  }
   if (compact && ui.part !== null) {
     return (
       <View style={{ gap }}>
@@ -1488,14 +1567,9 @@ export function MissionPageBody(props: MissionPageBodyProps) {
         <RepositoriesCard {...props} />
         <InFlightCard {...props} />
         <CharterCard {...props} />
-        <Card styles={styles} theme={theme}>
-          <Text style={styles.sectionLabel}>Governor</Text>
-          {page.phoneGovernor.map((entry) => (
-            <ToneLine key={entry.label} {...entry} theme={theme} />
-          ))}
-        </Card>
-        <WorkersCard {...props} />
-        <LevelCard {...props} />
+        <PageRequests {...props} />
+        {beads}
+        <AnswersCard {...props} />
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
           <MissionChip text={`Contracts · ${page.contracts.length}`} onPress={() => on.ui({ part: "contracts" })} a11y="Contracts between repositories" theme={theme} />
           <MissionChip text="Journal" onPress={() => on.ui({ part: "journal" })} theme={theme} />
@@ -1513,9 +1587,10 @@ export function MissionPageBody(props: MissionPageBodyProps) {
       <MainsCard {...props} />
       <Grid gap={10}>{stats}</Grid>
       <Grid gap={12}>
-        {[<CharterCard key="charter" {...props} />, <LevelCard key="level" {...props} />]}
+        {[<CharterCard key="charter" {...props} />, <AnswersCard key="answers" {...props} />]}
       </Grid>
-      <WorkersCard {...props} />
+      <PageRequests {...props} />
+      {beads}
       <RepositoriesCard {...props} />
       <InFlightCard {...props} />
       <Grid gap={12}>
@@ -1538,14 +1613,16 @@ export interface NewMissionFormProps {
   /** "Find a project…" as typed. */
   filter: string;
   onFilter: (filter: string) => void;
-  /** Level 3 or 4 chosen and waiting for its confirmation: Create waits for it too. */
-  confirming: MissionLevel | null;
+  /** `effects` chosen and waiting for its confirmation: Create waits for it too. */
+  confirming: AnswerSwitch | null;
+  /** Where new missions start (`missions.list`'s `newMissionAnswers`), shown until the owner chooses. */
+  start: AnswerSwitch | null;
   busy: boolean;
   error: string | null;
   onDraft: (draft: MissionDraft) => void;
-  onLevel: (level: MissionLevel) => void;
-  onConfirmLevel: () => void;
-  onCancelLevel: () => void;
+  onAnswers: (answers: AnswerSwitch) => void;
+  onConfirmAnswers: () => void;
+  onCancelAnswers: () => void;
   onCancel: () => void;
   onCreate: () => void;
   compact: boolean;
@@ -1553,8 +1630,9 @@ export interface NewMissionFormProps {
   theme: Theme;
 }
 
-export function NewMissionForm({ draft, errors, projects, filter, onFilter, confirming, busy, error, onDraft, onLevel, onConfirmLevel, onCancelLevel, onCancel, onCreate, compact, styles, theme }: NewMissionFormProps) {
+export function NewMissionForm({ draft, errors, projects, filter, onFilter, confirming, start, busy, error, onDraft, onAnswers, onConfirmAnswers, onCancelAnswers, onCancel, onCreate, compact, styles, theme }: NewMissionFormProps) {
   const { colors } = theme;
+  const answers = draftAnswersOf(draft, start);
   const picker = projectPickerOf({ projects, chosen: draft.repos, filter, compact, empty: "No project is listed yet." });
   return (
     <View style={{ gap: compact ? 8 : 12 }}>
@@ -1578,10 +1656,10 @@ export function NewMissionForm({ draft, errors, projects, filter, onFilter, conf
         <Small tone="muted" theme={theme} style={{ marginTop: compact ? 4 : 6 }}>{PROJECTS_FOOTNOTE}</Small>
       </View>
       <View style={{ gap: 4 }}>
-        <Small tone="muted" theme={theme}>Mission level</Small>
-        <LevelCells level={draft.level} onSelect={onLevel} disabled={busy} theme={theme} />
-        <Small tone="muted" theme={theme}>{levelSentenceOf(draft.level)}</Small>
-        {confirming === null ? null : <ConfirmBlock dialog={levelConfirmDialog(confirming, null)} busy={false} busyLabel="" onConfirm={onConfirmLevel} onCancel={onCancelLevel} styles={styles} theme={theme} />}
+        <Small tone="muted" theme={theme}>Who answers Workers' questions</Small>
+        <AnswerCells answers={answers} onSelect={onAnswers} disabled={busy} theme={theme} />
+        <Small tone="muted" theme={theme}>{ANSWER_SWITCH_SENTENCES[answers]}</Small>
+        {confirming === null ? null : <ConfirmBlock dialog={answersConfirmDialog(null)} busy={false} busyLabel="" onConfirm={onConfirmAnswers} onCancel={onCancelAnswers} styles={styles} theme={theme} />}
       </View>
       {errors.map((line) => (
         <ToneText key={line} tone="danger" styles={styles} theme={theme}>{line}</ToneText>
@@ -1639,7 +1717,7 @@ export function MemoryTable({ view, compact, theme }: { view: MemoryView; compac
 
 /**
  * A project's memory, read from `memory.list` (artboard F): from a mission's
- * page (its repositories as chips to switch between) or a project's page.
+ * page, its repositories as chips to switch between.
  */
 export function ProjectMemory({ workspaceId, repos = [], onRepo, onBack, backLabel, compact, theme }: { workspaceId: string; repos?: ReadonlyArray<{ workspaceId: string; name: string }>; onRepo?: (workspaceId: string) => void; onBack: () => void; backLabel: string; compact: boolean; theme: Theme }) {
   const read = useRpc(memoryListRpc);
@@ -1666,6 +1744,101 @@ export function ProjectMemory({ workspaceId, repos = [], onRepo, onBack, backLab
 }
 
 // ---------------------------------------------------------------------------
+// A mission's requests and beads (ADR-053 decision 8).
+// ---------------------------------------------------------------------------
+
+/**
+ * The read behind a mission's Beads card, while `visible`: `beads.list` of
+ * each repository where the mission's beads are (`beadsSourcesOf`), every
+ * `MISSION_WORK_POLL_MS`. The Requests card needs no read of its own: its
+ * rows, phase and tier come with `mission.get`.
+ */
+export function useMissionBeads(page: MissionGetOutput | undefined, visible: boolean): RepoBeadsView[] | null {
+  const listBeads = useRpc(beadsListRpc);
+  const poll = { enabled: visible, refetchInterval: visible ? MISSION_WORK_POLL_MS : (false as const), staleTime: MISSION_WORK_POLL_MS };
+  const sources = page === undefined ? [] : beadsSourcesOf(page.summary.repos);
+  const reads = useQueries({
+    queries: sources.map((source) => ({ queryKey: MISSIONS_QUERY_KEYS.beads(source.workspaceId), queryFn: () => listBeads({ workspaceId: source.workspaceId }), ...poll })),
+  });
+  return page === undefined
+    ? null
+    : sources.map((source, index) => {
+        const read = reads[index];
+        return repoBeadsOf(source, { data: read?.data, error: read?.isError ? errorMessageOf(read.error) : null });
+      });
+}
+
+/**
+ * The Beads tab of a workspace (ADR-053 decision 8): the beads and requests
+ * of the mission that owns the workspace (`missionOfWorkspace`), or, when
+ * none does, the open missions to choose one from. The tab lives in its
+ * workspace, so it opens no surface: a chosen mission shows here, with ‹ back.
+ */
+export function MissionBeadsPanel({ theme, layout, navigation, workspaceId, status }: PluginWorkspacePanelProps & { status?: ReactNode }) {
+  const compact = layout.compact;
+  const styles = useMemo(() => dashboardStyles(theme, compact), [theme, compact]);
+  const paseo = usePaseo();
+  const listMissions = useRpc(missionsListRpc);
+  const listStored = useRpc(tracesWorkspacesRpc);
+  const getMission = useRpc(missionGetRpc);
+  const openAgent = navigation?.openAgent;
+  const [chosen, setChosen] = useState<string | null>(null);
+  const [all, setAll] = useState(false);
+  const list = useQuery({ queryKey: MISSIONS_QUERY_KEYS.list, queryFn: () => listMissions({}), refetchInterval: MISSION_WORK_POLL_MS });
+  // The same entry the surface reads (`launcher.tsx`): placements nest under their repo.
+  const stored = useQuery({ queryKey: ["paseo-bm", "launcher", "stored-workspaces"], queryFn: () => listStored({}) });
+  const directories = useQuery({
+    queryKey: MISSIONS_QUERY_KEYS.directories,
+    queryFn: async () => new Map((await paseo.workspaces.list({})).entries.map((entry) => [entry.id, entry.workspaceDirectory ?? null] as const)),
+  });
+  const settled = list.data !== undefined && (stored.data !== undefined || stored.isError) && (directories.data !== undefined || directories.isError);
+  const owner = !settled
+    ? null
+    : missionOfWorkspace(workspaceId, { missions: list.data!.missions, ...(stored.data?.placements === undefined ? {} : { placements: stored.data.placements }), directory: directories.data?.get(workspaceId) ?? null });
+  const missionId = chosen ?? owner;
+  const page = useQuery({ queryKey: MISSIONS_QUERY_KEYS.page(missionId ?? ""), queryFn: () => getMission({ missionId: missionId! }), ...pollWhile(missionId !== null) });
+  const beads = useMissionBeads(missionId === null ? undefined : page.data, missionId !== null);
+  const now = new Date();
+  let body: ReactNode;
+  if (missionId !== null) {
+    const view = page.data === undefined ? null : missionPageOf(page.data, now);
+    body = (
+      <View style={{ gap: compact ? 8 : 12 }}>
+        {chosen === null ? null : <BackLink text="‹ Missions" a11y="Back to the missions" onPress={() => setChosen(null)} theme={theme} size={compact ? 12 : 14} />}
+        {view === null ? (
+          page.isError ? <ToneText tone="danger" styles={styles} theme={theme}>{`Could not read the mission: ${errorMessageOf(page.error)}`}</ToneText> : <Text style={styles.body}>Loading…</Text>
+        ) : (
+          <>
+            <MissionTitle code={view.code} name={view.name} compact={compact} theme={theme} />
+            <BeadsCard beads={beads} compact={compact} styles={styles} theme={theme} />
+            <RequestsCard requests={view.requests} all={all} onToggleAll={() => setAll(!all)} compact={compact} {...(openAgent === undefined ? {} : { openAgent: (agentId: string) => openAgent({ agentId }) })} styles={styles} theme={theme} />
+          </>
+        )}
+      </View>
+    );
+  } else if (!settled) {
+    body = list.isError ? <ToneText tone="danger" styles={styles} theme={theme}>{`Could not read the missions: ${errorMessageOf(list.error)}`}</ToneText> : <Text style={styles.body}>Loading…</Text>;
+  } else {
+    const open = missionListOf(list.data!.missions).open;
+    body = (
+      <View style={{ gap: compact ? 8 : 12 }}>
+        <Text style={styles.body}>No mission works in this workspace. Choose one to see its beads and requests.</Text>
+        {open.length === 0 ? <Text style={styles.body}>No open mission.</Text> : null}
+        {open.map((card) => (
+          <MissionCard key={card.missionId} card={card} compact={compact} onOpen={(id) => { setAll(false); setChosen(id); }} styles={styles} theme={theme} />
+        ))}
+      </View>
+    );
+  }
+  return (
+    <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: compact ? 12 : 24, gap: compact ? 8 : 12 }}>
+      {status}
+      <View style={{ width: "100%", maxWidth: 992 }}>{body}</View>
+    </ScrollView>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // The screen.
 // ---------------------------------------------------------------------------
 
@@ -1675,11 +1848,11 @@ type Place =
   | { view: "new" }
   | { view: "memory"; workspaceId: string; repos: ReadonlyArray<{ workspaceId: string; name: string }>; back: { view: "page"; missionId: string; code: string } };
 
-/** The New mission form: the draft, whether Create was pressed, a level 3 or 4 waiting for its confirmation, the call. */
+/** The New mission form: the draft, whether Create was pressed, `effects` waiting for its confirmation, the call. */
 interface NewForm {
   draft: MissionDraft;
   tried: boolean;
-  confirming: MissionLevel | null;
+  confirming: AnswerSwitch | null;
   creating: boolean;
   error: string | null;
   /** "Find a project…" as typed. */
@@ -1710,7 +1883,7 @@ export function MissionsScreen({ theme, layout, navigation, projects, repoIndex,
   const changeMission = useRpc(missionChangeRpc);
   const ensureMission = useRpc(missionEnsureRpc);
   const createMission = useRpc(missionsCreateRpc);
-  const setMissionLevel = useRpc(autonomySetMissionLevelRpc);
+  const setAnswers = useRpc(missionAnswerSwitchRpc);
   const revokeIntegration = useRpc(missionIntegrationRevokeRpc);
   const askIntegration = useRpc(missionIntegrationAskRpc);
   const openAgent = navigation?.openAgent;
@@ -1730,13 +1903,27 @@ export function MissionsScreen({ theme, layout, navigation, projects, repoIndex,
     run();
     return newMissionRequests.subscribe(run);
   }, []);
+  // ADR-053 decision 8: a workspace's mission, resolved by the surface — its page (on its beads for a Beads button), or the list when none owns it.
+  useEffect(() => {
+    const run = () => {
+      const request = missionPageRequests.take();
+      if (request === null) return;
+      if (request.missionId === null) {
+        setPlace({ view: "list" });
+        return;
+      }
+      setUi({ ...PAGE_UI_IDLE, part: request.part });
+      setPlace({ view: "page", missionId: request.missionId });
+    };
+    run();
+    return missionPageRequests.subscribe(run);
+  }, []);
 
   const list = useQuery({ queryKey: MISSIONS_QUERY_KEYS.list, queryFn: () => listMissions({}), ...pollWhile(place.view === "list") });
   const missionId = place.view === "page" ? place.missionId : "";
   const page = useQuery({ queryKey: MISSIONS_QUERY_KEYS.page(missionId), queryFn: () => getMission({ missionId }), ...pollWhile(place.view === "page") });
+  const beads = useMissionBeads(place.view === "page" ? page.data : undefined, place.view === "page");
 
-  // A repository by its project's name, as Paseo's sidebar names it (`mission-projects.html`).
-  const nameOf: NameOf = (id) => repoIndex?.get(id)?.name ?? projects.find((project) => project.id === id)?.name ?? null;
   /** The chosen projects' workspace ids: a project with no workspace at its folder gets one opened there. */
   const workspacesOf = async (ids: readonly string[]): Promise<string[]> => {
     const opened = await workspaceIdsOf(ids, projects, (cwd) => paseo.workspaces.open({ cwd }));
@@ -1784,22 +1971,15 @@ export function MissionsScreen({ theme, layout, navigation, projects, repoIndex,
       setForm({ ...form, tried: true, creating: true, error: null });
       void (async () => {
         try {
+          // ADR-053 decision 3: the mission starts where the form shows: the owner's choice, else where new missions start.
           const created = await createMission({ ...createInputOf(draft), repos: await workspacesOf(draft.repos) });
           const id = created.missionId;
           if (id === null) throw new Error("the server made no mission of this name and code");
           const notices: string[] = [created.toolsNotice, created.setupNotice].filter((line): line is string => typeof line === "string" && line !== "");
-          let error: string | null = null;
-          if (draft.level !== EMPTY_MISSION_DRAFT.level) {
-            try {
-              await setMissionLevel({ missionId: id, level: draft.level, ...(levelNeedsConfirmation(draft.level) ? { confirmed: true } : {}) });
-            } catch (failure) {
-              error = `The mission was created, but its level could not be set: ${errorMessageOf(failure)}`;
-            }
-          }
           void queryClient.invalidateQueries({ queryKey: MISSIONS_QUERY_KEYS.list });
           const notice = opened(created.agentId, draft.code);
           setForm(NEW_FORM_IDLE);
-          openPage(id, { error, notice: [notice, ...notices].filter((line) => line !== null).join(" ") || null });
+          openPage(id, { notice: [notice, ...notices].filter((line) => line !== null).join(" ") || null });
         } catch (failure) {
           setForm((current) => ({ ...current, creating: false, error: `Could not create the mission: ${errorMessageOf(failure)}` }));
         }
@@ -1813,14 +1993,15 @@ export function MissionsScreen({ theme, layout, navigation, projects, repoIndex,
         filter={form.filter}
         onFilter={(filter) => setForm({ ...form, filter })}
         confirming={form.confirming}
+        start={list.data?.newMissionAnswers ?? null}
         busy={form.creating}
         error={form.error}
         onDraft={(next) => setForm({ ...form, draft: next })}
-        onLevel={(level) =>
-          setForm(levelNeedsConfirmation(level) && level !== draft.level ? { ...form, confirming: level } : { ...form, confirming: null, draft: { ...draft, level } })
+        onAnswers={(answers) =>
+          setForm(answersNeedConfirmation(answers) && answers !== draftAnswersOf(draft, list.data?.newMissionAnswers) ? { ...form, confirming: answers } : { ...form, confirming: null, draft: { ...draft, answers } })
         }
-        onConfirmLevel={() => setForm({ ...form, confirming: null, draft: form.confirming === null ? draft : { ...draft, level: form.confirming } })}
-        onCancelLevel={() => setForm({ ...form, confirming: null })}
+        onConfirmAnswers={() => setForm({ ...form, confirming: null, draft: form.confirming === null ? draft : { ...draft, answers: form.confirming } })}
+        onCancelAnswers={() => setForm({ ...form, confirming: null })}
         onCancel={() => {
           setForm(NEW_FORM_IDLE);
           setPlace({ view: "list" });
@@ -1853,12 +2034,13 @@ export function MissionsScreen({ theme, layout, navigation, projects, repoIndex,
         </View>
       );
     } else {
-      const view = missionPageOf(page.data, now, nameOf);
+      const view = missionPageOf(page.data, now);
       const current = { name: view.name, code: view.code };
       const change = (input: MissionChangeInput) => () => changeMission(input);
       body = (
         <MissionPageBody
           page={view}
+          beads={beads}
           ui={ui}
           addable={addableReposOf(projects, view.charter.repos, (id) => repoIndex?.get(id)?.projectId ?? null)}
           compact={compact}
@@ -1878,14 +2060,14 @@ export function MissionsScreen({ theme, layout, navigation, projects, repoIndex,
             close: () => run("Closing…", "Could not close the mission", change({ missionId: view.missionId, close: true }), { confirm: null }),
             addRepos: (ids) =>
               run("Adding…", "Could not add the repository", async () => changeMission({ missionId: view.missionId, addRepos: await workspacesOf(ids) }), { adding: false, addChosen: [], addFilter: "" }),
-            level: (level) => {
-              if (level === view.level.level) return;
-              if (levelNeedsConfirmation(level)) patch({ confirm: { kind: "level", level }, rename: null });
-              else run("Saving…", "Could not set the mission level", () => setMissionLevel({ missionId: view.missionId, level }), { confirm: null });
+            answers: (answers) => {
+              if (answers === view.answers.value) return;
+              if (answersNeedConfirmation(answers)) patch({ confirm: { kind: "answers", answers }, rename: null });
+              else run("Saving…", "Could not set who answers", () => setAnswers({ missionId: view.missionId, answers }), { confirm: null });
             },
-            confirmLevel: () => {
-              const pending = ui.confirm?.kind === "level" ? ui.confirm.level : null;
-              if (pending !== null) run("Saving…", "Could not set the mission level", () => setMissionLevel({ missionId: view.missionId, level: pending, confirmed: true }), { confirm: null });
+            confirmAnswers: () => {
+              const pending = ui.confirm?.kind === "answers" ? ui.confirm.answers : null;
+              if (pending !== null) run("Saving…", "Could not set who answers", () => setAnswers({ missionId: view.missionId, answers: pending, confirmed: true }), { confirm: null });
             },
             memory: (workspaceId) => setPlace({ view: "memory", workspaceId, repos: view.charter.repos, back: { view: "page", missionId: view.missionId, code: view.code } }),
             revoke: (repo, what) => run("Revoking…", what === undefined ? "Could not revoke push and merge request" : "Could not revoke the local merge", () => revokeIntegration({ missionId: view.missionId, repo, ...(what === undefined ? {} : { what }) }), { confirm: null }),
@@ -1899,7 +2081,7 @@ export function MissionsScreen({ theme, layout, navigation, projects, repoIndex,
   } else {
     body = (
       <MissionList
-        list={list.data === undefined ? null : missionListOf(list.data.missions, now, nameOf)}
+        list={list.data === undefined ? null : missionListOf(list.data.missions)}
         error={list.isError ? errorMessageOf(list.error) : null}
         compact={compact}
         closedShown={closedShown}

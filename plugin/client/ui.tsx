@@ -11,7 +11,7 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Children, isValidElement, type ReactNode } from "react";
 import type { BeadRow } from "../shared/contracts";
-import { beadEmphasis, emphasisTone, type BeadEmphasis, type KanbanColumn } from "./beads-model";
+import { beadEmphasis, emphasisTone, type BeadEmphasis } from "./bead-row-model";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { Pressable, Text, View, type AccessibilityRole, type AccessibilityState, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 import { barShare, type Bar } from "./format";
@@ -28,7 +28,7 @@ export type Theme = PluginSurfaceProps["theme"];
 /**
  * The looks of a button: filled (the one to take), outlined, outlined in the
  * danger colour, and a text button — no border, muted (the mockup's
- * "Details", "Why?").
+ * "Details").
  */
 export type ButtonKind = "primary" | "secondary" | "danger" | "text";
 
@@ -118,61 +118,6 @@ export function ToneText({
     <Text {...text} style={[base ?? styles.body, { ...style, color: toneColor(theme, tone) }]}>
       {children}
     </Text>
-  );
-}
-
-/** Props of the two per-workspace screens, Beads and Metric. */
-export interface WorkspaceScreenProps extends PluginSurfaceProps {
-  workspaceId: string;
-  /** Omitted inside the workspace's own "Beads" tab: the tab already says where it is. */
-  workspaceLabel?: string;
-  /** Omitted inside the "Beads" tab, which has no screen to go back to. */
-  onBack?: () => void;
-  /** What the ← says to a screen reader; the surface names where it leads. */
-  backLabel?: string;
-  /** The Beads Manager surface's status strip; the "Beads" tab has none. */
-  status?: ReactNode;
-}
-
-/**
- * The first row of a project's page and of the Beads board: an optional ←, the
- * title (or a spacer when the page sits in its own workspace tab), then the screen's
- * own buttons. The surface's status strip, when given, sits right under it, so
- * a slash command's notice is seen on these screens too. Hook-free, so tests
- * can expand it.
- */
-export function WorkspaceScreenHeader({
-  title,
-  onBack,
-  backLabel,
-  right,
-  status,
-  styles,
-}: {
-  title: string | null;
-  onBack?: () => void;
-  backLabel: string;
-  right: ReactNode;
-  status?: ReactNode;
-  styles: Styles;
-}) {
-  return (
-    <>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-        {onBack === undefined ? null : (
-          <Button label="←" kind="secondary" accessibilityLabel={backLabel} onPress={onBack} styles={styles} />
-        )}
-        {title === null ? (
-          <View style={{ flex: 1 }} />
-        ) : (
-          <Text style={[styles.title, { flex: 1 }]} numberOfLines={1}>
-            {title}
-          </Text>
-        )}
-        {right}
-      </View>
-      {status}
-    </>
   );
 }
 
@@ -305,10 +250,10 @@ export function beadTitleStyle(styles: Styles, theme: Theme, emphasis: BeadEmpha
 }
 
 /**
- * One bead row, shared by the Beads screen and the "Beads in this chat" panel:
- * the title coloured by status (not bold) with ▸ / ▾, then what the list shows
- * about the bead (`meta`), and the detail once the row is open. The detail is
- * passed in, so this file never imports the Beads screen. Hook-free.
+ * One bead row, as the "Beads in this chat" panel draws it: the title
+ * coloured by status (not bold) with ▸ / ▾, then what the list shows about the
+ * bead (`meta`), and the detail once the row is open. The detail is passed in,
+ * so this file never imports the panel. Hook-free.
  */
 export function BeadRowCard({
   bead,
@@ -379,46 +324,6 @@ export function StatusTabs({
   );
 }
 
-/**
- * The Beads board: one column per status, `perRow` of them on a row
- * (delta 20260925 §3.1). Each column sits in a cell of exactly `100 / perRow`
- * percent with its own padding, so the cells of a row add up to 100% and none
- * of them wraps early — `gap` on the row would push the last cell out.
- *
- * An empty column is still drawn and says so, so the board does not jump when a
- * filter changes. Hook-free: the rows come in through `renderBead`.
- */
-export function KanbanBoard({
-  columns,
-  perRow,
-  gap,
-  renderBead,
-  styles,
-}: {
-  columns: readonly KanbanColumn[];
-  perRow: number;
-  gap: number;
-  renderBead: (bead: BeadRow) => ReactNode;
-  styles: Styles;
-}) {
-  return (
-    <View style={{ flexDirection: "row", flexWrap: "wrap", marginHorizontal: -gap / 2 }}>
-      {columns.map((column) => (
-        <View key={column.bucket} style={{ flexBasis: `${100 / Math.max(1, perRow)}%`, padding: gap / 2 }}>
-          <View style={{ gap }}>
-            <Text style={styles.sectionTitle}>{`${column.label} · ${column.total}`}</Text>
-            {column.beads.length === 0 ? <Text style={styles.body}>{column.empty}</Text> : null}
-            {column.beads.map((bead) => renderBead(bead))}
-            {column.hidden > 0 ? (
-              <Text style={styles.body}>{`+${column.hidden} more · narrow the filters to see them`}</Text>
-            ) : null}
-          </View>
-        </View>
-      ))}
-    </View>
-  );
-}
-
 /** A small role icon on a soft, square tint of the role's colour. */
 export function RoleMark({ kind, theme, size = 22 }: { kind: RoleMarkKind; theme: Theme; size?: number }) {
   const mark = ROLE_MARK[kind];
@@ -448,7 +353,7 @@ export function RoleMark({ kind, theme, size = 22 }: { kind: RoleMarkKind; theme
 /**
  * A confirmation shown in place, with Cancel as the default. Shared by the
  * Settings blocks (a tool's Install, agent tools, skills, the cleanup warning),
- * the Orchestrator line of the Inbox, a chat's decision card and Insights.
+ * a chat's decision card and the mission page.
  *
  * The confirm button is deliberately not the first control and never
  * pre-focused: every dialog that uses this grants something that is awkward to

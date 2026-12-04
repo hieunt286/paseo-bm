@@ -21,7 +21,6 @@ export const ROLE_TITLE_MARKERS: Readonly<Record<BmRole, string>> = {
   manager: "\u{1F7E3} M",
   worker: "\u{1F535} W",
   reviewer: "\u{1F7E0} R",
-  orchestrator: "\u{1F7E2} O",
 };
 
 /** Between the marker and the title. */
@@ -54,15 +53,6 @@ export const REPLACED_MAIN_SUFFIX = " · replaced";
  */
 export function replacedMainTitleOf(code: string, name: string): string {
   return `${titleWithin(code, name, MAX_AGENT_TITLE_CHARS - REPLACED_MAIN_SUFFIX.length)}${REPLACED_MAIN_SUFFIX}`;
-}
-
-/**
- * A merged legacy Main's title (mission runtime design §5.2): `mainTitleOf` +
- * ` · merged into <code>`, the name cut so the whole fits. Pure.
- */
-export function mergedMainTitleOf(code: string, name: string, intoCode: string): string {
-  const suffix = ` · merged into ${intoCode}`;
-  return `${titleWithin(code, name, MAX_AGENT_TITLE_CHARS - suffix.length)}${suffix}`;
 }
 
 /** `🟣 M · <code> <name>` in at most `limit` characters, the name on one line and cut at a word end. */

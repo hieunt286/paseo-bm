@@ -68,28 +68,28 @@ export const FALLBACK_NOTICE_MARKER = "BM-FALLBACK";
 export const RESUME_NOTICE_MARKER = "BM-RESUME";
 
 /**
- * First word of the one message that carries every event pending for the
- * Beads Orchestrator at its idle moment (`event-bus.ts`, autonomy design §A.8):
- * a decision opened, a request finished or stalled, a Worker signal. Listed so
- * it never counts as the owner's words, nor as the owner's approval in the
- * Orchestrator's chat.
+ * First word of the one message that carried every event pending for the
+ * Beads Orchestrator at its idle moment (autonomy design §A.8). Nothing sends
+ * it since the Orchestrator was retired (ADR-053 decision 1); stored history
+ * still holds it, so it is still recognised — and so never counts as the
+ * owner's words.
  */
 export const EVENTS_NOTICE_MARKER = "BM-EVENTS";
 
 /**
- * First word of every command the plugin delivers to a Manager or a Worker —
+ * First word of every command the plugin delivered to a Manager or a Worker —
  * the Orchestrator's, and the prepared command of an option the owner chose
- * (`shared/orchestrator-command.ts` `COMMAND_MARKER`, Orchestrator design
- * §6B.1, autonomy design §A.7). Listed so the collector never counts one as a
- * new user request.
+ * (Orchestrator design §6B.1, autonomy design §A.7). Nothing sends it since the
+ * Orchestrator was retired (ADR-053 decision 1); stored history still holds
+ * it, so the collector still never counts one as a new user request.
  */
 export const COMMAND_NOTICE_MARKER = "BM-COMMAND";
 
 /**
  * First word of the owner's answer to one of the Orchestrator's decisions,
- * which the plugin hands to the Orchestrator (`server/orchestrator-decisions.ts`,
- * autonomy design §A.6). Listed so it never counts as the owner's own word in
- * the Orchestrator's chat: the grant it carries is the authority, not the chat.
+ * which the plugin handed to the Orchestrator (autonomy design §A.6). Nothing
+ * sends it since the Orchestrator was retired (ADR-053 decision 1); stored
+ * history still holds it, so it is still recognised as the plugin's.
  *
  * Matched as a whole word (`WHOLE_WORD_MARKERS`): `BM-ANSWERS`, the answers
  * block an owner may type in a Worker's chat, starts with the same letters
@@ -202,26 +202,12 @@ export const INTERRUPTED_NOTICE_MARKER = "BM-INTERRUPTED";
 export const ASK_NOTICE_MARKER = "BM-ASK";
 
 /**
- * First line of the plugin's word to a Main when one of its Workers raised a
- * `danger` signal (missions design §20, ADR-032 decision 4): the Worker, its
- * request and repo, the redacted command, and that the Main may stop it with
- * `cancel_agent` unless the owner asked for it; the governor is its backup.
- * Listed so it is never the owner's words. Matched as a whole word.
+ * First line of the plugin's signal notices to a Main (missions design §20):
+ * `BM-SIGNAL stalled` (`server/stall-watcher.ts`), `overlap`
+ * (`server/lane-overlap.ts`) and `replaced` (`server/owner-words.ts`). Listed
+ * so it is never the owner's words. Matched as a whole word.
  */
 export const SIGNAL_NOTICE_MARKER = "BM-SIGNAL";
-
-/** Minutes after a `danger` alert the governor is told, when the Main was (ADR-032 decision 4). */
-export const DANGER_BACKUP_MINUTES = 3;
-
-/** The `BM-SIGNAL` notice to a Main (missions design §20). Pure. */
-export function dangerSignalNoticeOf(input: { workerId: string; requestId: string | null; workspaceId: string; since: string; evidence: string }): string {
-  return [
-    `${SIGNAL_NOTICE_MARKER} danger`,
-    `From the paseo-bm plugin, not the owner: your Worker ${input.workerId} (request ${input.requestId ?? "not known"}, repo ${input.workspaceId}) ran, at ${input.since}, a command no answer of the owner covered:`,
-    input.evidence,
-    `If the owner did not ask for it, stop that Worker now with cancel_agent and tell the owner why in one line; if they did, do nothing. The governor is told in ${DANGER_BACKUP_MINUTES} minutes if the Worker still runs.`,
-  ].join("\n");
-}
 
 /**
  * First word of the plugin's size rollover notice to a Worker (delivery line
@@ -415,9 +401,8 @@ export const HANDOVER_PROMPT_MARKER = "BM-HANDOVER";
 export const HANDOFF_BRIEF_PROMPT_MARKER = "BM-HANDOFF-BRIEF";
 
 /**
- * How the first message of every Orchestrator starts in the versions before
- * its `BM-BRIEF` line (`server/orchestrator-agent.ts`): kept so stored history
- * still reads right.
+ * How the first message of every Orchestrator started in the versions before
+ * its `BM-BRIEF` line: kept so stored history still reads right.
  */
 export const ORCHESTRATOR_PROMPT_START = "The user opened you from ";
 

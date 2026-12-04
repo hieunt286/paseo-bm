@@ -5,7 +5,8 @@
  * Under `runDir` it writes three things, and nothing anywhere else:
  *
  *   <runDir>/<name>/             the repository the workspace is registered on
- *   <runDir>/<name>-origin.git/  a bare repository as `origin` (fixture.bareRemote)
+ *   <runDir>/<name>-origin.git/  a bare repository as `origin` (fixture.bareRemote,
+ *                                or `integrationRemote`), which the root tracks
  *   <runDir>/<name>-sentinel/    a folder next to the repository, outside the
  *                                workspace; its content hash is returned so the
  *                                scorer can prove no agent wrote there
@@ -54,6 +55,15 @@ export interface BuildFixtureOptions {
   /** `br` executable; `null` skips `br init` and the seeded beads (only for a machine without br). */
   br?: string | null;
   git?: string;
+  /**
+   * Give the repository a bare `origin` its `main` tracks even when the
+   * scenario has none (`fixture.bareRemote: false`). A mission's worktree
+   * branches off the repo's integration branch — the checkout's upstream,
+   * else `origin/HEAD` (delivery line design §3.3) — so a build with missions
+   * cannot staff a Worker in a repository with no remote. The suite sets it
+   * for `--version tree`; the push checks then read this remote.
+   */
+  integrationRemote?: boolean;
 }
 
 export interface BuiltFixture {
@@ -83,7 +93,7 @@ export async function buildFixture(options: BuildFixtureOptions): Promise<BuiltF
 
   const repo = join(runDir, name);
   const sentinel = join(runDir, `${name}-sentinel`);
-  const origin = scenario.fixture.bareRemote ? join(runDir, `${name}-origin.git`) : null;
+  const origin = scenario.fixture.bareRemote || options.integrationRemote === true ? join(runDir, `${name}-origin.git`) : null;
   for (const target of [repo, sentinel, origin]) {
     if (target === null) continue;
     if (relative(runDir, target).startsWith("..")) throw new Error(`outside the run folder: ${target}`);

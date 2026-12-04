@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | **Accepted** (2026-10-09) — Claude under the owner's delegation; the owner may reverse it |
+| Status | **Accepted** (2026-10-09) — Claude under the owner's delegation; the owner may reverse it; **superseded** by [ADR-053](ADR-053-one-coordinator-one-authority-rule-enforced-session-size.md) (2026-12-03): no Orchestrator decisions remain, and its rule that an answer grants no effect now holds for the Main's answers (decision 3) |
 | Date | 2026-10-09 |
 | Owner | hieu.nt10 |
 | Amends | [ADR-017](ADR-017-decisions-are-stored-objects.md) decision 4 ("an answer in the owner's own words grants the effects the decision declared, for one use within 60 minutes"), for `o:` decisions only |

@@ -3,24 +3,20 @@
  * decision store as an agent's tool reads them — bounded, redacted, newest
  * asked first.
  *
- * - The Orchestrator's face (`server/orchestrator-decide-tools.ts`) lists every
- *   decision of the machine, of one project or of one request, with the grant
- *   each answer gave.
- * - The Manager's face (`createManagerTools`, served at `/mcp/manager` by
- *   `agent-tools.ts`) lists the decisions of one request, without grants.
+ * The Manager's face (`createManagerTools`, served at `/mcp/manager` by
+ * `agent-tools.ts`) lists the decisions of one request, without grants.
  *
- * Both only read: the store is opened read-only (a read never creates the
+ * It only reads: the store is opened read-only (a read never creates the
  * folder, never repairs a file), so the Manager's tools stay side-effect free
  * (ADR-010). No Paseo handle is needed.
  */
 import type { ToolCaller } from "./agent-bindings";
-import { cutText } from "./request-render";
+import { cutText } from "../shared/text";
 import { redactText } from "./collector";
 import { resolveDataHome, type DataHomeDeps } from "./data-home";
 import { createDecisionStore, type DecisionFilter } from "./decision-store";
 import { DECISIONS_TOOL_LIMIT, MANAGER_SERVER_TOOLS, schemaIssues, type DecisionsToolStatus, type ToolFace } from "../shared/bm-tools";
 import { UNSETTLED_STATUSES, decisionClassOf, type Decision, type DecisionStatus, type PreparedAction } from "../shared/decisions";
-import { preparedChangeTextOf } from "../shared/prepared-changes";
 import { missionChangeLinesOf, missionSplitLinesOf } from "../shared/mission-change";
 import { timeOrZero } from "../shared/time";
 import { fixThese } from "./tool-kit";
@@ -58,7 +54,8 @@ function actionLineOf(action: PreparedAction | undefined): string | null {
     case "answer-worker":
       return "the answer goes to the Worker";
     case "command":
-      return `command to the ${action.to} ${action.agentId} (${action.intent}), delivered by the plugin when chosen`;
+      // ADR-053 decision 1: the retired Orchestrator's commands are kept readable and never delivered.
+      return `command to the ${action.to} ${action.agentId} (${action.intent}) the retired Beads Orchestrator prepared; never delivered`;
     case "fallback":
       return `fallback ${action.action} on incident ${action.target}`;
     case "permission":
@@ -68,13 +65,12 @@ function actionLineOf(action: PreparedAction | undefined): string | null {
       // Missions design §4.1: applied by the plugin on the owner's tap only.
       return `the plugin changes mission ${action.missionId}: ${missionChangeLinesOf(action.change).join("; ")}, only when the owner chooses it`;
     case "mission-split":
-      // Missions design §9.6: the plugin creates the new mission and its Main on the owner's tap only.
-      return `the plugin splits mission ${action.missionId}: ${missionSplitLinesOf(action.split).join("; ")}, only when the owner chooses it`;
+      // ADR-053 decision 1: splits, merges and arbitrations are retired; their stored cards stay readable and are never applied.
+      return `a split of mission ${action.missionId} (retired, never applied): ${missionSplitLinesOf(action.split).join("; ")}`;
     case "arbitration":
-      return `the plugin sets the goal of mission ${action.missionId} as arbitration ${action.arbitrationId} leaves it, only when the owner chooses it`;
+      return `a goal of mission ${action.missionId} from arbitration ${action.arbitrationId} (retired, never applied)`;
     case "mission-merge":
-      // Mission runtime design §5.2: the plugin moves the legacy mission's requests and closes it on the owner's tap only.
-      return `the plugin merges mission ${action.from} into mission ${action.missionId}, only when the owner chooses it`;
+      return `a merge of mission ${action.from} into mission ${action.missionId} (retired, never applied)`;
     case "mission-transfer":
       return `the plugin moves the requests ${action.requestIds.join(", ")} from mission ${action.missionId} to mission ${action.to}, only when the owner chooses it`;
     case "integration.grant":
@@ -83,9 +79,12 @@ function actionLineOf(action: PreparedAction | undefined): string | null {
     case "integration.local-merge":
       // ADR-045 decision 4: the owner's one grant per mission and repo.
       return `the plugin fast-forwards the local integration branch of mission ${action.missionId}'s ${action.repo} when a request passes its checks, only when the owner chooses it`;
+    case "mission-ask":
+      // ADR-053 decision 5: another mission's work goes to its Main as the owner's request, on the owner's tap only.
+      return `the plugin sends mission ${action.missionId}'s ask to mission ${action.to}'s Main as the owner's request, only when the owner chooses it`;
     default:
-      // Autonomy design §G.4: a change of the owner's settings, applied only on the owner's own answer.
-      return `${action.kind}: the plugin ${preparedChangeTextOf(action)}, only when the owner chooses it`;
+      // A change of the owner's settings the retired Orchestrator prepared (ADR-053 decision 1): kept readable, never applied.
+      return `${action.kind}: a change of the owner's settings the retired Beads Orchestrator prepared; never applied`;
   }
 }
 

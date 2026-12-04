@@ -25,6 +25,17 @@ export { withoutNulls } from "../shared/bm-tools";
 /** A refusal: `{ ok: false }` (the endpoint's `isError`) with the reason. */
 export const refused = (text: string): { ok: false; text: string } => ({ ok: false, text });
 
+/** A tool's answer: text for the agent, or the reason it was refused. */
+export type ServerToolResult = { ok: true; text: string } | { ok: false; text: string };
+
+/** Why a tool refused, thrown by a check (`refuse`); the tool that catches it answers with its message. */
+export class Refusal extends Error {}
+
+/** Throws the `Refusal` that carries `message`. */
+export function refuse(message: string): never {
+  throw new Refusal(message);
+}
+
 /** A tool's answer: `value` as JSON. */
 export const answered = (value: unknown): ServerToolAnswer => ({ ok: true, text: JSON.stringify(value) });
 

@@ -2,13 +2,12 @@
  * The "Beads" button on every open workspace's header (delta 20260918e §4.6,
  * REQ-060 o; owner decision Q14 a).
  *
- * Paseo 0.8's mobile app has no "+" new-tab button, and its "…" Workspace
- * actions sheet has a fixed list that plugins cannot extend, so the Beads tab
- * (`bm-beads`) had no way in on a phone. The workspace header does draw plugin
- * header buttons on mobile (the first one inline), and a button can open a
- * panel. On desktop the same button is a shortcut next to "+". Paseo 0.12's
- * mobile header (`CompactWorkspaceHeader`) no longer draws plugin header
- * buttons, so the phone's way in is now the composer pill
+ * It opens the Beads Manager surface on the beads of the mission that owns
+ * the workspace — the mission page's Beads and Requests cards —, or on the
+ * Missions list when none does (ADR-053 decision 8): the button queues the
+ * workspace (`openMissionOfWorkspace`) and the surface resolves its mission.
+ * Paseo 0.12's mobile header (`CompactWorkspaceHeader`) no longer draws plugin
+ * header buttons, so the phone's way in is the composer pill
  * (`beads-composer-pill.ts`, dashboard design §14).
  *
  * A header button belongs to ONE workspace, so one is added per open workspace
@@ -20,7 +19,8 @@
  * fake client.
  */
 import type { PluginButton, PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
-import { BEADS_TAB_PANEL_ID } from "./surface-view";
+import { LAUNCHER_SURFACE_ID } from "./launch-manager";
+import { openMissionOfWorkspace } from "./surface-view";
 
 /** One id for every workspace's button: Paseo keys a header button by id AND workspace. */
 export const BEADS_HEADER_BUTTON_ID = "bm-beads-open";
@@ -28,12 +28,15 @@ export const BEADS_HEADER_BUTTON_ID = "bm-beads-open";
 /** How often the list of open workspaces is read again. */
 export const BEADS_HEADER_POLL_MS = 15_000;
 
+/** What the button says on hover and to a screen reader. */
+export const BEADS_BUTTON_TITLE = "Open the beads and requests of this workspace's mission";
+
 /** The button itself: an icon only, so it fits a phone's header. */
-export function beadsHeaderButton(openTab: () => void): PluginButton {
+export function beadsHeaderButton(open: () => void): PluginButton {
   return {
-    title: "Open the Beads tab: this workspace's requests, beads and agents",
+    title: BEADS_BUTTON_TITLE,
     icon: "ListChecks",
-    behavior: { kind: "action", onPress: openTab },
+    behavior: { kind: "action", onPress: open },
   };
 }
 
@@ -52,8 +55,15 @@ export function planHeaderButtons(
   };
 }
 
-/** Starts the buttons; returns the cleanup that stops following and removes them all. */
-export function registerBeadsHeaderButtons(client: PluginClientContext): () => void {
+/**
+ * Starts the buttons; returns the cleanup that stops following and removes
+ * them all. `open` is what a button does with its workspace: by default, the
+ * surface on that workspace's mission's beads.
+ */
+export function registerBeadsHeaderButtons(
+  client: PluginClientContext,
+  open: (workspaceId: string) => void = (workspaceId) => openMissionOfWorkspace(client, LAUNCHER_SURFACE_ID, workspaceId, "beads"),
+): () => void {
   const shown = new Map<string, PluginButtonRegistration>();
   let pending = false;
   let stopped = false;
@@ -66,7 +76,7 @@ export function registerBeadsHeaderButtons(client: PluginClientContext): () => v
     client.addHeaderButton({
       id: BEADS_HEADER_BUTTON_ID,
       workspaceId,
-      button: beadsHeaderButton(() => client.openPanel(BEADS_TAB_PANEL_ID, { workspaceId })),
+      button: beadsHeaderButton(() => open(workspaceId)),
     });
 
   const refresh = async () => {

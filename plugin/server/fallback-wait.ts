@@ -147,7 +147,7 @@ export function createFallbackWaiter(deps: WaiterDeps = {}): FallbackWaiter {
 
   const wait: FallbackAction = async (incident, paseo, rpcDeps: FallbackRpcDeps) => {
     const home = homeOf(rpcDeps.home);
-    if (home === null) throw new DashboardError("E_FALLBACK_NOT_FOUND", `${unusableDataHomeMessage()}; see Settings → Data`);
+    if (home === null) throw new DashboardError("E_FALLBACK_NOT_FOUND", `${unusableDataHomeMessage()}; see Settings → More → Data`);
     const resetsAt = incident.resetsAt === null ? Number.NaN : Date.parse(incident.resetsAt);
     const at = (rpcDeps.now ?? now)();
     if (Number.isNaN(resetsAt)) throw new DashboardError("E_FALLBACK_NO_RESET", "the reset time of this limit is not known");

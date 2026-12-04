@@ -12,7 +12,6 @@ import {
   WORKER_DISABLED_PASEO_TOOLS,
   paseoToolsPolicyOfAlias,
   roleAliasEntry,
-  roleGrantsPaseoTools,
   rolePaseoToolsPolicy,
   roleId,
   roleProfileEntry,
@@ -22,8 +21,8 @@ import { modelFamily } from "../plugin/shared/model-family";
 import { fakePaseo } from "./helpers/fake-paseo";
 
 /**
- * WP-402: the values the plugin creates the four roles with (design §6.1; the
- * fourth, `bm-orchestrator`, from orchestrator design §3.1).
+ * WP-402: the values the plugin creates the three roles with (design §6.1). The
+ * retired Orchestrator's `bm-orchestrator` is never created (ADR-053 decision 1).
  *
  * These used to be checked against a second copy in the installer, so a machine
  * set up by the plugin matched one set up by `npx paseo-bm`. WP-406 deleted the
@@ -32,14 +31,13 @@ import { fakePaseo } from "./helpers/fake-paseo";
  */
 
 describe("the plugin's role texts", () => {
-  it("covers exactly the four roles, with the documented names", () => {
-    expect(ROLE_NAMES).toEqual(["manager", "worker", "reviewer", "orchestrator"]);
+  it("covers exactly the three roles, with the documented names", () => {
+    expect(ROLE_NAMES).toEqual(["manager", "worker", "reviewer"]);
     expect(Object.keys(ROLE_PROFILE_NOTES)).toEqual([...ROLE_NAMES]);
     expect(ROLE_DISPLAY_NAMES).toEqual({
       manager: "Beads Manager",
       worker: "Beads Worker",
       reviewer: "Beads Reviewer",
-      orchestrator: "Beads Orchestrator",
     });
     for (const role of ROLE_NAMES) {
       expect(ROLE_PROFILE_NOTES[role], role).toContain("paseo-bm ");
@@ -48,7 +46,7 @@ describe("the plugin's role texts", () => {
 });
 
 describe("what a created role looks like", () => {
-  it("gives the Manager and the Worker Paseo tools minus their disabled list, and the Reviewer and the Orchestrator none", () => {
+  it("gives the Manager and the Worker Paseo tools minus their disabled list, and the Reviewer none", () => {
     expect(roleAliasEntry("manager", "claude")).toEqual({
       extends: "claude",
       label: "Beads Manager",
@@ -62,8 +60,6 @@ describe("what a created role looks like", () => {
     // Written as false, never omitted: Paseo 0.9.2 reads a missing policy as
     // enabled while its agent-tools switch is on (autonomy design §A.10).
     expect(roleAliasEntry("reviewer", "codex")).toEqual({ extends: "codex", label: "Beads Reviewer", paseoTools: { enabled: false } });
-    expect(roleAliasEntry("orchestrator", "claude")).toEqual({ extends: "claude", label: "Beads Orchestrator", paseoTools: { enabled: false } });
-    expect(ROLE_NAMES.map(roleGrantsPaseoTools)).toEqual([true, true, false, false]);
   });
 
   it("disables exactly the documented Paseo tools (REQ-116), and none the role instructions use", () => {
@@ -96,7 +92,8 @@ describe("what a created role looks like", () => {
 
   it("maps every main and fallback alias to its role's policy, and nothing else", () => {
     expect(paseoToolsPolicyOfAlias("bm-manager")).toEqual(rolePaseoToolsPolicy("manager"));
-    expect(paseoToolsPolicyOfAlias("bm-orchestrator")).toEqual({ enabled: false });
+    // The retired Orchestrator's alias is no role alias any more (ADR-053 decision 1).
+    expect(paseoToolsPolicyOfAlias("bm-orchestrator")).toBeNull();
     expect(paseoToolsPolicyOfAlias("bm-worker-fallback-2")).toEqual(rolePaseoToolsPolicy("worker"));
     expect(paseoToolsPolicyOfAlias("bm-manager-fallback-1")).toEqual(rolePaseoToolsPolicy("manager"));
     expect(paseoToolsPolicyOfAlias("bm-reviewer-fallback-3")).toEqual({ enabled: false });
@@ -113,14 +110,7 @@ describe("what a created role looks like", () => {
       model: "claude-opus-5",
       notes: ROLE_PROFILE_NOTES.worker,
     });
-    expect(roleProfileEntry("orchestrator", "claude-opus-5")).toEqual({
-      id: "bm-orchestrator",
-      name: "Beads Orchestrator",
-      provider: "bm-orchestrator",
-      model: "claude-opus-5",
-      notes: ROLE_PROFILE_NOTES.orchestrator,
-    });
-    expect(ROLE_NAMES.map(roleId)).toEqual(["bm-manager", "bm-worker", "bm-reviewer", "bm-orchestrator"]);
+    expect(ROLE_NAMES.map(roleId)).toEqual(["bm-manager", "bm-worker", "bm-reviewer"]);
   });
 });
 
@@ -161,13 +151,13 @@ afterEach(() => {
 });
 
 describe("ensureRoles", () => {
-  it("creates all four on a machine the installer never touched, in one patch", async () => {
+  it("creates all three on a machine the installer never touched, in one patch", async () => {
     const daemon = daemonWith({});
 
     const result = await ensureRoles(daemon.paseo, deps());
 
     expect(result).toEqual({
-      created: ["manager", "worker", "reviewer", "orchestrator"],
+      created: ["manager", "worker", "reviewer"],
       baseProvider: "claude",
       model: "claude-opus-5",
       // Codex is signed in too, so the Reviewer went to another family (§C.5).
@@ -175,10 +165,10 @@ describe("ensureRoles", () => {
       skipped: null,
     });
     expect(daemon.patches).toHaveLength(1);
-    expect(Object.keys(daemon.state().providers)).toEqual(["bm-manager", "bm-worker", "bm-reviewer", "bm-orchestrator"]);
+    expect(Object.keys(daemon.state().providers)).toEqual(["bm-manager", "bm-worker", "bm-reviewer"]);
   });
 
-  it("records what it created in the setup state, the Orchestrator in its own field", async () => {
+  it("records what it created in the setup state, and no orchestratorCreatedAt (ADR-053 decision 1)", async () => {
     const daemon = daemonWith({});
 
     await ensureRoles(daemon.paseo, deps());
@@ -187,11 +177,10 @@ describe("ensureRoles", () => {
     expect(state).toMatchObject({
       rolesCreated: { roles: ["manager", "worker", "reviewer"], baseProvider: "claude", model: "claude-opus-5" },
     });
-    // Never a fourth value in `rolesCreated.roles`: 0.4.1 would read the whole file as empty.
-    expect(state.orchestratorCreatedAt).toBe(state.rolesCreated?.at);
+    expect(state.orchestratorCreatedAt).toBeNull();
   });
 
-  it("gives a 0.4.x machine bm-orchestrator and changes nothing but paseoTools on what it has (REQ-077e, §A.10)", async () => {
+  it("changes nothing but paseoTools on a 0.4.x machine, and no longer gives it bm-orchestrator (§A.10; ADR-053 decision 1)", async () => {
     const providers = {
       claude: { enabled: true },
       "bm-manager": { extends: "codex", label: "Beads Manager", paseoTools: { enabled: true } },
@@ -211,9 +200,9 @@ describe("ensureRoles", () => {
 
     const result = await ensureRoles(daemon.paseo, deps());
 
-    expect(result).toEqual({ created: ["orchestrator"], baseProvider: "claude", model: "claude-opus-5", skipped: null });
-    expect(daemon.patches).toHaveLength(2);
-    // First the policy of every bm-* alias already there — the key and nothing else.
+    expect(result).toEqual({ created: [], baseProvider: null, model: null, skipped: null });
+    expect(daemon.patches).toHaveLength(1);
+    // Only the policy of every bm-* alias already there — the key and nothing else.
     expect(daemon.patches[0]).toEqual({
       providers: {
         "bm-manager": { paseoTools: rolePaseoToolsPolicy("manager") },
@@ -222,26 +211,22 @@ describe("ensureRoles", () => {
         "bm-worker-fallback-1": { paseoTools: rolePaseoToolsPolicy("worker") },
       },
     });
-    expect(daemon.patches[1]).toEqual({
-      providers: { "bm-orchestrator": { extends: "claude", label: "Beads Orchestrator", paseoTools: { enabled: false } } },
-      agentProfiles: [...agentProfiles, roleProfileEntry("orchestrator", "claude-opus-5")],
-    });
     const after = daemon.state();
     for (const [id, entry] of Object.entries(providers)) {
       const policy = paseoToolsPolicyOfAlias(id);
       expect(JSON.stringify(after.providers[id]), id).toBe(JSON.stringify(policy === null ? entry : { ...entry, paseoTools: policy }));
     }
-    expect(JSON.stringify(after.agentProfiles.slice(0, 4))).toBe(JSON.stringify(agentProfiles));
-    expect(after.providers["bm-orchestrator"]).toHaveProperty("paseoTools", { enabled: false });
+    expect(JSON.stringify(after.agentProfiles)).toBe(JSON.stringify(agentProfiles));
+    expect(after.providers).not.toHaveProperty("bm-orchestrator");
 
-    // The note about the three roles is the one written before; the Orchestrator has its own.
+    // The note about the three roles is the one written before, and nothing names an Orchestrator.
     const state = readSetupState(deps());
     expect(state.rolesCreated).toEqual({ ...earlier, roles: [...earlier.roles] });
-    expect(state.orchestratorCreatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(state.orchestratorCreatedAt).toBeNull();
 
-    // And it is there for good: the next call has nothing to do.
+    // And the policy is there for good: the next call has nothing to do.
     expect(await ensureRoles(daemon.paseo, deps())).toEqual({ created: [], baseProvider: null, model: null, skipped: null });
-    expect(daemon.patches).toHaveLength(2);
+    expect(daemon.patches).toHaveLength(1);
   });
 
   it("creates only the ones that are missing", async () => {
@@ -252,7 +237,7 @@ describe("ensureRoles", () => {
 
     const result = await ensureRoles(daemon.paseo, deps());
 
-    expect(result.created).toEqual(["reviewer", "orchestrator"]);
+    expect(result.created).toEqual(["reviewer"]);
     expect(daemon.state().providers["bm-manager"]).toEqual({ extends: "codex", paseoTools: rolePaseoToolsPolicy("manager") });
   });
 
@@ -287,10 +272,10 @@ describe("ensureRoles", () => {
     expect(daemon.state().agentProfiles[2]).toEqual({ id: "bm-reviewer", name: "Mine", model: "mine" });
   });
 
-  it("patches nothing when all four are there with their policy", async () => {
+  it("patches nothing when all three are there with their policy", async () => {
     const daemon = daemonWith({
       providers: Object.fromEntries(ROLE_NAMES.map((role) => [roleId(role), { paseoTools: rolePaseoToolsPolicy(role) }])),
-      agentProfiles: [{ id: "bm-manager" }, { id: "bm-worker" }, { id: "bm-reviewer" }, { id: "bm-orchestrator" }],
+      agentProfiles: [{ id: "bm-manager" }, { id: "bm-worker" }, { id: "bm-reviewer" }],
     });
 
     const result = await ensureRoles(daemon.paseo, deps());
@@ -323,7 +308,6 @@ describe("ensureRoles", () => {
           "bm-manager": { paseoTools: rolePaseoToolsPolicy("manager") },
           "bm-worker": { paseoTools: rolePaseoToolsPolicy("worker") },
           "bm-reviewer": { paseoTools: { enabled: false } },
-          "bm-orchestrator": { paseoTools: { enabled: false } },
           "bm-reviewer-fallback-1": { paseoTools: { enabled: false } },
         },
       },
@@ -331,6 +315,8 @@ describe("ensureRoles", () => {
     const after = daemon.state().providers;
     expect(after["bm-worker"]).toEqual({ extends: "claude", label: "Beads Worker", paseoTools: rolePaseoToolsPolicy("worker"), env: { MINE: "1" } });
     expect(after["bm-mine"]).toEqual({ extends: "claude" });
+    // The retired Orchestrator's alias has no policy any more (ADR-053 decision 1): left as it was.
+    expect(after["bm-orchestrator"]).toEqual({ extends: "claude", label: "Beads Orchestrator" });
     expect(after["claude"]).toEqual({ enabled: true });
     expect(lines.some((line) => line.includes("Paseo-tools policy") && line.includes("bm-reviewer-fallback-1"))).toBe(true);
 
@@ -404,7 +390,7 @@ describe("the mark left by \"Remove paseo-bm's settings\"", () => {
     expect(daemon.patches).toHaveLength(0);
   });
 
-  it("stops bm-orchestrator being created on a machine that still has the three roles", async () => {
+  it("skips a machine that still has the three roles too, writing nothing", async () => {
     const daemon = daemonWith({
       providers: { "bm-manager": {}, "bm-worker": {}, "bm-reviewer": {} },
       agentProfiles: [{ id: "bm-manager" }, { id: "bm-worker" }, { id: "bm-reviewer" }],
@@ -431,7 +417,7 @@ describe("the mark left by \"Remove paseo-bm's settings\"", () => {
 
     const result = await ensureRoles(daemon.paseo, { ...deps(), resume: true });
 
-    expect(result.created).toEqual(["manager", "worker", "reviewer", "orchestrator"]);
+    expect(result.created).toEqual(["manager", "worker", "reviewer"]);
     expect(readSetupState(deps()).cleanedUpAt).toBeNull();
     // And it stays cleared for the next call.
     expect(await ensureRoles(daemon.paseo, deps())).toMatchObject({ skipped: null });
@@ -442,7 +428,7 @@ describe("the mark left by \"Remove paseo-bm's settings\"", () => {
 
     const result = await ensureRoles(daemon.paseo, { env: { PASEO_BM_HOME: "relative/bm" }, homedir: () => home, log: () => {} });
 
-    expect(result.created).toEqual(["manager", "worker", "reviewer", "orchestrator"]);
+    expect(result.created).toEqual(["manager", "worker", "reviewer"]);
   });
 });
 
@@ -453,7 +439,7 @@ describe("two callers at once", () => {
     const [first, second] = await Promise.all([ensureRoles(daemon.paseo, deps()), ensureRoles(daemon.paseo, deps())]);
 
     expect(daemon.patches).toHaveLength(1);
-    expect([first.created.length, second.created.length].sort()).toEqual([0, 4]);
+    expect([first.created.length, second.created.length].sort()).toEqual([0, 3]);
   });
 });
 
@@ -492,7 +478,7 @@ describe("ensureRoles and the Reviewer's family", () => {
   const profileOf = (daemon: ReturnType<typeof daemonWith>, role: (typeof ROLE_NAMES)[number]) =>
     daemon.state().agentProfiles.find((entry) => entry.id === roleId(role));
 
-  it("puts all four roles on the one provider signed in, as before", async () => {
+  it("puts all three roles on the one provider signed in, as before", async () => {
     const daemon = daemonWith({ available: [{ provider: "claude", available: true }, { provider: "codex", available: false }] });
 
     const result = await ensureRoles(daemon.paseo, deps());
@@ -518,7 +504,7 @@ describe("ensureRoles and the Reviewer's family", () => {
     const reviewer = { baseProvider: "codex", model: "gpt-5.6-sol" };
     expect(result).toEqual({ created: [...ROLE_NAMES], baseProvider: "claude", model: "claude-opus-5", reviewer, skipped: null });
     expect(daemon.patches).toHaveLength(1);
-    for (const role of ["manager", "worker", "orchestrator"] as const) {
+    for (const role of ["manager", "worker"] as const) {
       expect(aliasOf(daemon, role), role).toEqual(roleAliasEntry(role, "claude"));
       expect(profileOf(daemon, role), role).toEqual(roleProfileEntry(role, "claude-opus-5"));
     }
@@ -531,7 +517,7 @@ describe("ensureRoles and the Reviewer's family", () => {
       model: "claude-opus-5",
       reviewer,
     });
-    expect(lines).toContain("[paseo-bm] created roles bm-manager, bm-worker, bm-orchestrator on claude · claude-opus-5; bm-reviewer on codex · gpt-5.6-sol");
+    expect(lines).toContain("[paseo-bm] created roles bm-manager, bm-worker on claude · claude-opus-5; bm-reviewer on codex · gpt-5.6-sol");
   });
 
   it("creates the Reviewer on claude when the Worker's alias is already on codex", async () => {
@@ -544,7 +530,7 @@ describe("ensureRoles and the Reviewer's family", () => {
     const result = await ensureRoles(daemon.paseo, deps());
 
     expect(result).toMatchObject({
-      created: ["manager", "reviewer", "orchestrator"],
+      created: ["manager", "reviewer"],
       baseProvider: "codex",
       model: "gpt-5.6-sol",
       reviewer: { baseProvider: "claude", model: "claude-opus-5" },
@@ -565,7 +551,7 @@ describe("ensureRoles and the Reviewer's family", () => {
     const result = await ensureRoles(daemon.paseo, deps());
 
     expect(aliasOf(daemon, "reviewer")).toEqual(roleAliasEntry("reviewer", "claude"));
-    expect(result).toEqual({ created: ["manager", "reviewer", "orchestrator"], baseProvider: "claude", model: "claude-opus-5", skipped: null });
+    expect(result).toEqual({ created: ["manager", "reviewer"], baseProvider: "claude", model: "claude-opus-5", skipped: null });
     expect(readSetupState(deps()).rolesCreated).not.toHaveProperty("reviewer");
   });
 
@@ -629,7 +615,7 @@ describe("ensureRoles and the Reviewer's family", () => {
       agentProfiles: [{ id: "bm-reviewer", name: "Mine", provider: "bm-reviewer", model: "claude-sonnet-5" }],
     });
     const result = await ensureRoles(whole.paseo, deps());
-    expect(result.created).toEqual(["manager", "worker", "orchestrator"]);
+    expect(result.created).toEqual(["manager", "worker"]);
     expect(aliasOf(whole, "reviewer")).toEqual(reviewer);
     expect(profileOf(whole, "reviewer")).toEqual({ id: "bm-reviewer", name: "Mine", provider: "bm-reviewer", model: "claude-sonnet-5" });
 

@@ -57,7 +57,6 @@ describe("rolePairingMismatch", () => {
   it.each([
     ["a Worker created by a Worker", "bm-worker", "bm-worker", "worker", "manager"],
     ["a Worker created by a Reviewer", "bm-worker", "bm-reviewer", "reviewer", "manager"],
-    ["a Worker created by the Orchestrator", "bm-worker", "bm-orchestrator", "orchestrator", "manager"],
     ["a Reviewer created by a Manager", "bm-reviewer/gpt-5.6", "bm-manager", "manager", "worker"],
     ["a Reviewer created by a Reviewer", "bm-reviewer", "bm-reviewer-fallback-1", "reviewer", "worker"],
   ] as const)("flags %s", (_name, provider, creator, creatorRole, requiredRole) => {
@@ -75,6 +74,8 @@ describe("rolePairingMismatch", () => {
 
   it("flags a Worker or Reviewer created by an agent that is not paseo-bm's, or whose provider is unknown", () => {
     expect(rolePairingMismatch({ id: "w1", provider: "bm-worker", parentAgentId: "p1" }, "claude")?.creatorRole).toBeNull();
+    // The retired Orchestrator's alias runs no paseo-bm role any more (ADR-053 decision 1): a Worker it created is still flagged.
+    expect(rolePairingMismatch({ id: "w2", provider: "bm-worker", parentAgentId: "p1" }, "bm-orchestrator")).toMatchObject({ creatorRole: null, requiredRole: "manager" });
     expect(rolePairingMismatch({ id: "r1", provider: "bm-reviewer", parentAgentId: "p1" }, null)?.requiredRole).toBe("worker");
   });
 

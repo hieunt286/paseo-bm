@@ -1,33 +1,28 @@
 /**
  * What the Settings section of the management surface says (experience
- * concept §4.4, autonomy design §A.12, §G.7; change-014 outcome 5): Autonomy
- * and Coordination open on the screen, then **More** — Agents, Precedents and
- * Data — each folded to one line with its state.
+ * concept §4.4, autonomy design §A.12, §G.7; change-014 outcome 5):
+ * Coordination open on the screen, then **More** — Agents and Data — each
+ * folded to one line with its state. Who answers a mission's questions is
+ * set on its mission page (ADR-053 decision 3), not here.
  *
  * The groups reuse the Setup screen's pieces and wording
  * (`settings-roles-model.ts`, `settings-machine-model.ts`); this file only decides the one-line state of each folded group, the Data group's
- * storage rows, the Coordination group's line, and which groups are
- * open; the Autonomy level is `settings-autonomy-model.ts`,
- * the Coordination group's compaction and handoff cards
- * `settings-coordination-model.ts`. Tools & skills is a section of its own
- * (`tools-screen-model.ts`).
- * The rest of the old Setup screen is retired (autonomy design §A.14): the
- * Orchestrator is opened from the Inbox, and no screen edits a role's
- * additional instructions.
+ * storage rows, and which groups are open; the Coordination group's cards
+ * are `settings-coordination-model.ts`, and the Tools & skills section's
+ * words are `tools-screen-model.ts`.
+ * The rest of the old Setup screen is retired (autonomy design §A.14): no
+ * screen edits a role's additional instructions.
  *
  * Pure: no React, no React Native, no `server/` import.
  */
 import type { SetupStatus, StoreSize, WorkspaceState } from "../shared/contracts";
-import type { CoordinationSettings } from "../shared/coordination";
-import type { Precedent } from "../shared/precedents";
 import { formatBytes } from "./format";
 import { storageView } from "./history-model";
-import { mechanismsText, switchedOffMechanisms, switchedOffText } from "./settings-coordination-model";
 import type { Badge, Tone } from "./tone";
 import { SETUP_ROLES, providerLabel } from "./settings-roles-model";
 
 /** The folded groups under More. */
-export type SettingsGroupKey = "agents" | "precedents" | "data";
+export type SettingsGroupKey = "agents" | "data";
 
 /**
  * The groups under More, in the mockup's order (change-014 outcome 5). A
@@ -35,8 +30,7 @@ export type SettingsGroupKey = "agents" | "precedents" | "data";
  * opens today.
  */
 export const SETTINGS_GROUPS: ReadonlyArray<{ key: SettingsGroupKey; title: string; hint: string; opens: boolean }> = [
-  { key: "agents", title: "Agents", hint: "Manager, Worker, Reviewer, Orchestrator — provider, model, mode", opens: true },
-  { key: "precedents", title: "Precedents", hint: "your standing answers", opens: true },
+  { key: "agents", title: "Agents", hint: "Manager, Worker, Reviewer — provider, model, mode", opens: true },
   { key: "data", title: "Data", hint: "data folder, trace storage, remove settings", opens: true },
 ];
 
@@ -68,6 +62,9 @@ function stateOf(problems: readonly Badge[], ok: GroupState): GroupState {
 
 const roleName = (role: string): string => SETUP_ROLES.find((entry) => entry.role === role)?.label ?? role;
 
+/** A role Settings shows: a retired one an older server still reports (the Orchestrator) is left out. */
+const isShownRole = (role: string): boolean => SETUP_ROLES.some((entry) => entry.role === role);
+
 /** What the header of a group says while `setup.status` has not answered. */
 export const GROUP_LOADING: GroupState = { text: "Checking…", tone: "muted" };
 
@@ -85,8 +82,9 @@ export function agentsGroupState(
   const problems: Badge[] = [];
   if (roles.cleanedUp) problems.push({ text: "paseo-bm's settings were removed", tone: "warning" });
   else if (roles.error !== null) problems.push({ text: "The roles could not be set up", tone: "danger" });
-  if (setup !== undefined && !roles.cleanedUp && setup.roles.missing.length > 0) {
-    problems.push({ text: `Not created: ${setup.roles.missing.map(roleName).join(", ")}`, tone: "danger" });
+  const missing = setup?.roles.missing.filter(isShownRole) ?? [];
+  if (setup !== undefined && !roles.cleanedUp && missing.length > 0) {
+    problems.push({ text: `Not created: ${missing.map(roleName).join(", ")}`, tone: "danger" });
   }
   if (setup?.agentTools.injectIntoAgents === false) problems.push({ text: "Agent tools off", tone: "warning" });
   if (setup?.agentTools.injectIntoAgents === null) problems.push({ text: "Agent tools unknown", tone: "warning" });
@@ -99,19 +97,12 @@ export function agentsGroupState(
     }
   }
   if (setup === undefined) return stateOf(problems, { text: "Roles, models and fallbacks", tone: "muted" });
-  const present = setup.roles.present.length;
+  const present = setup.roles.present.filter(isShownRole).length;
   const signedIn = setup.logins.length > 0 && setup.logins.every((login) => login.state === "logged-in");
   return stateOf(problems, {
     text: [`${present} role${present === 1 ? "" : "s"} ready`, "agent tools on", ...(signedIn ? ["signed in"] : [])].join(" · "),
     tone: "success",
   });
-}
-
-/** The Precedents group's line: how many are active, or none yet. */
-export function precedentsGroupState(precedents: readonly Precedent[] | undefined, failed = false): GroupState {
-  if (failed) return { text: "The precedents could not be read", tone: "danger" };
-  if (precedents === undefined) return GROUP_LOADING;
-  return { text: precedents.length === 0 ? "None yet" : `${precedents.length} active`, tone: "muted" };
 }
 
 /** One workspace with trace history, as `traces.workspaces` reports it. */
@@ -202,26 +193,6 @@ export function dataGroupState(
       ? { text: "Data folder, traces and cleanup", tone: "muted" as const }
       : { text: storage.rows.length === 0 ? "No traces yet" : `${formatBytes(storage.totalBytes)} of traces`, tone: "muted" as const };
   return stateOf(problems, ok);
-}
-
-// ---------------------------------------------------------------------------
-// Coordination (autonomy design §G.7): the group's line. Its compaction,
-// handoff and review budget cards are `settings-coordination-model.ts`; the
-// advice cadence is retired (ADR-029 decision 9: the governor's
-// `mission.review` is the periodic review).
-// ---------------------------------------------------------------------------
-
-/**
- * The Coordination group's line: the two switches in words; a mechanism
- * paseo-bm switched off below A-12's target first, as a warning; or that the
- * settings could not be read.
- */
-export function coordinationGroupState(settings: CoordinationSettings | undefined, failed = false): GroupState {
-  if (failed) return { text: "The coordination settings could not be read", tone: "danger" };
-  if (settings === undefined) return GROUP_LOADING;
-  const switchedOff = switchedOffMechanisms(settings);
-  if (switchedOff.length > 0) return { text: switchedOffText(switchedOff), tone: "warning" };
-  return { text: mechanismsText(settings), tone: "muted" };
 }
 
 /** The header of a group: what it shows and what a screen reader says. */

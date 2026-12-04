@@ -223,21 +223,19 @@ const bare = () => ({ providers: { "room-lead": { extends: "codex" } }, agentPro
 
 describe("createRoleEntries", () => {
 
-  it("creates all four in one patch, the Reviewer and the Orchestrator with Paseo tools off", async () => {
+  it("creates all three in one patch, the Reviewer with Paseo tools off", async () => {
     const daemon = daemonWith(bare());
 
     const result = await createRoleEntries(daemon.paseo, rolesToCreate());
 
-    expect(result.created).toEqual(["bm-manager", "bm-worker", "bm-reviewer", "bm-orchestrator"]);
+    expect(result.created).toEqual(["bm-manager", "bm-worker", "bm-reviewer"]);
     expect(daemon.patches).toHaveLength(1);
     expect(daemon.patches[0]!.providers).toEqual({
       "bm-manager": { extends: "claude", label: "Beads Manager", paseoTools: rolePaseoToolsPolicy("manager") },
       "bm-worker": { extends: "claude", label: "Beads Worker", paseoTools: rolePaseoToolsPolicy("worker") },
       "bm-reviewer": { extends: "claude", label: "Beads Reviewer", paseoTools: { enabled: false } },
-      "bm-orchestrator": { extends: "claude", label: "Beads Orchestrator", paseoTools: { enabled: false } },
     });
     expect(daemon.state().providers["bm-reviewer"]).toHaveProperty("paseoTools", { enabled: false });
-    expect(daemon.state().providers["bm-orchestrator"]).toHaveProperty("paseoTools", { enabled: false });
   });
 
   it("appends the profiles at the end and leaves every other entry byte-identical", async () => {
@@ -247,7 +245,7 @@ describe("createRoleEntries", () => {
 
     const profiles = daemon.state().agentProfiles;
     expect(profiles[0]).toEqual(ROOM);
-    expect(profiles.map((entry) => entry.id)).toEqual(["room-lead", "bm-manager", "bm-worker", "bm-reviewer", "bm-orchestrator"]);
+    expect(profiles.map((entry) => entry.id)).toEqual(["room-lead", "bm-manager", "bm-worker", "bm-reviewer"]);
     expect(profiles[1]).toEqual({
       id: "bm-manager",
       name: "Beads Manager",
@@ -273,8 +271,8 @@ describe("createRoleEntries", () => {
 
     const result = await createRoleEntries(daemon.paseo, rolesToCreate());
 
-    expect(result.created).toEqual(["bm-manager", "bm-orchestrator"]);
-    expect(Object.keys(daemon.patches[0]!.providers as object)).toEqual(["bm-manager", "bm-orchestrator"]);
+    expect(result.created).toEqual(["bm-manager"]);
+    expect(Object.keys(daemon.patches[0]!.providers as object)).toEqual(["bm-manager"]);
     expect(daemon.state().providers["bm-worker"]).toEqual(worker);
     expect(daemon.state().agentProfiles[1]).toEqual(workerProfile);
   });
@@ -289,13 +287,13 @@ describe("createRoleEntries", () => {
 
     // The alias it already had is kept as it was; only the missing halves are written.
     expect(daemon.state().providers["bm-manager"]).toEqual({ extends: "codex", label: "Mine" });
-    expect(daemon.state().agentProfiles.map((entry) => entry.id)).toEqual(["bm-worker", "bm-manager", "bm-reviewer", "bm-orchestrator"]);
-    expect(Object.keys(daemon.patches[0]!.providers as object)).toEqual(["bm-worker", "bm-reviewer", "bm-orchestrator"]);
+    expect(daemon.state().agentProfiles.map((entry) => entry.id)).toEqual(["bm-worker", "bm-manager", "bm-reviewer"]);
+    expect(Object.keys(daemon.patches[0]!.providers as object)).toEqual(["bm-worker", "bm-reviewer"]);
   });
 
-  it("patches nothing when all four are there", async () => {
+  it("patches nothing when all three are there", async () => {
     const daemon = daemonWith({
-      providers: { "bm-manager": {}, "bm-worker": {}, "bm-reviewer": {}, "bm-orchestrator": {} },
+      providers: { "bm-manager": {}, "bm-worker": {}, "bm-reviewer": {} },
       agentProfiles: ROLE_NAMES.map((role) => ({ id: roleId(role) })),
     });
 
@@ -324,12 +322,15 @@ describe("createRoleEntries", () => {
     expect(daemon.patches).toHaveLength(0);
   });
 
-  it("refuses an id that is not one of the four main roles", async () => {
+  it("refuses an id that is not one of the three main roles, the retired bm-orchestrator included (ADR-053 decision 1)", async () => {
     const daemon = daemonWith(bare());
 
     await expect(
       createRoleEntries(daemon.paseo, { "bm-worker-fallback-1": { alias: {}, profile: {} } }),
     ).rejects.toMatchObject({ code: "E_SETUP_ROLES_FAILED" });
+    await expect(
+      createRoleEntries(daemon.paseo, { "bm-orchestrator": { alias: {}, profile: {} } }),
+    ).rejects.toMatchObject({ code: "E_SETUP_ROLES_FAILED", message: 'E_SETUP_ROLES_FAILED: "bm-orchestrator" is not one of the three main roles' });
     expect(daemon.patches).toHaveLength(0);
   });
 });
@@ -354,29 +355,20 @@ describe("the texts that send a user to Setup", () => {
   });
 });
 
-describe("bm-orchestrator is a main role for the writer (orchestrator design §3.1)", () => {
-  it("edits its profile in place like the other three, and refuses to remove it outside the cleanup", async () => {
-    const withOrchestrator = () => {
-      const config = initial();
-      return {
-        providers: { ...config.providers, "bm-orchestrator": roleAliasEntry("orchestrator", "claude") },
-        agentProfiles: [...config.agentProfiles, roleProfileEntry("orchestrator", "claude-opus-5")],
-      };
-    };
-    const daemon = daemonWith(withOrchestrator());
+describe("the retired bm-orchestrator is no role profile for the writer (ADR-053 decision 1)", () => {
+  const REFUSED = 'the plugin only edits the bm-manager, bm-worker and bm-reviewer profiles, not "bm-orchestrator"';
 
-    await writeRoleConfig(daemon.paseo, {
-      expectedRevision: roleConfigRevision(daemon.state()),
-      providers: { "bm-orchestrator": { extends: "codex" } },
-      profiles: { "bm-orchestrator": { model: "gpt-5.6-sol" } },
+  it("never edits its profile on a machine that still has it, and writes nothing", async () => {
+    const config = initial();
+    const daemon = daemonWith({
+      providers: { ...config.providers, "bm-orchestrator": { extends: "claude", label: "Beads Orchestrator", paseoTools: { enabled: false } } },
+      agentProfiles: [...config.agentProfiles, { id: "bm-orchestrator", name: "Beads Orchestrator", provider: "bm-orchestrator", model: "claude-opus-5" }],
     });
 
-    expect(daemon.state().providers["bm-orchestrator"]).toEqual({ extends: "codex", label: "Beads Orchestrator", paseoTools: { enabled: false } });
-    expect(daemon.state().agentProfiles.at(-1)).toMatchObject({ id: "bm-orchestrator", model: "gpt-5.6-sol" });
-    expect(daemon.state().agentProfiles.slice(0, 3)).toEqual(withOrchestrator().agentProfiles.slice(0, 3));
     await expect(
-      writeRoleConfig(daemon.paseo, { expectedRevision: roleConfigRevision(daemon.state()), removeProviders: ["bm-orchestrator"] }),
-    ).rejects.toMatchObject({ code: "E_ROLE_SETTINGS_INVALID" });
+      writeRoleConfig(daemon.paseo, { expectedRevision: roleConfigRevision(daemon.state()), profiles: { "bm-orchestrator": { model: "gpt-5.6-sol" } } }),
+    ).rejects.toMatchObject({ code: "E_ROLE_SETTINGS_INVALID", message: `E_ROLE_SETTINGS_INVALID: ${REFUSED}` });
+    expect(daemon.patches).toHaveLength(0);
   });
 
   it("never creates it from a settings save", async () => {
@@ -384,8 +376,24 @@ describe("bm-orchestrator is a main role for the writer (orchestrator design §3
 
     await expect(
       writeRoleConfig(daemon.paseo, { expectedRevision: roleConfigRevision(daemon.state()), profiles: { "bm-orchestrator": { model: "m" } } }),
-    ).rejects.toThrow('profile "bm-orchestrator" is not registered; open Beads Manager → Settings, which creates it');
+    ).rejects.toThrow(REFUSED);
     expect(daemon.patches).toHaveLength(0);
+  });
+
+  it("never writes its provider alias or a fallback of it, and still removes one (simplification plan P6)", async () => {
+    const config = initial();
+    const daemon = daemonWith({
+      providers: { ...config.providers, "bm-orchestrator": { extends: "claude", label: "Beads Orchestrator" }, "bm-orchestrator-fallback-1": { extends: "codex", label: "Orchestrator (fallback 1)" } },
+      agentProfiles: config.agentProfiles,
+    });
+    for (const id of ["bm-orchestrator", "bm-orchestrator-fallback-1", "bm-orchestrator-fallback-2"]) {
+      await expect(
+        writeRoleConfig(daemon.paseo, { expectedRevision: roleConfigRevision(daemon.state()), providers: { [id]: { extends: "claude" } } }),
+      ).rejects.toMatchObject({ code: "E_ROLE_SETTINGS_INVALID", message: `E_ROLE_SETTINGS_INVALID: provider "${id}" belongs to the retired Orchestrator; the plugin only removes it` });
+    }
+    expect(daemon.patches).toHaveLength(0);
+    await writeRoleConfig(daemon.paseo, { expectedRevision: roleConfigRevision(daemon.state()), removeProviders: ["bm-orchestrator-fallback-1"] });
+    expect(daemon.patches).toEqual([{ removeProviders: ["bm-orchestrator-fallback-1"] }]);
   });
 });
 
@@ -411,7 +419,6 @@ describe("applyRoleToolPolicies and the policy through a role's life", () => {
     "bm-manager": rolePaseoToolsPolicy("manager"),
     "bm-worker": rolePaseoToolsPolicy("worker"),
     "bm-reviewer": { enabled: false },
-    "bm-orchestrator": { enabled: false },
     "bm-manager-fallback-1": rolePaseoToolsPolicy("manager"),
     "bm-worker-fallback-2": rolePaseoToolsPolicy("worker"),
     "bm-reviewer-fallback-1": { enabled: false },
@@ -434,6 +441,8 @@ describe("applyRoleToolPolicies and the policy through a role's life", () => {
     expect(after["bm-worker"]!.paseoTools).toEqual(rolePaseoToolsPolicy("worker"));
     expect(after["bm-worker"]!.env).toEqual({ MINE: "1" });
     expect(after["bm-mine"]).toEqual({ extends: "claude", note: "the user's own" });
+    // The retired Orchestrator's alias has no policy any more (ADR-053 decision 1): left as it was.
+    expect(after["bm-orchestrator"]).toEqual({ extends: "claude", label: "Beads Orchestrator" });
     expect(after["claude"]).toEqual({ enabled: true });
     expect(daemon.state().agentProfiles).toEqual(beforePolicy().agentProfiles);
   });
@@ -487,7 +496,7 @@ describe("applyRoleToolPolicies and the policy through a role's life", () => {
 
     const removed = await removeAllBmEntries(daemon.paseo, null);
 
-    expect(removed.removedProviders.sort()).toEqual([...Object.keys(expected), "bm-mine"].sort());
+    expect(removed.removedProviders.sort()).toEqual([...Object.keys(expected), "bm-mine", "bm-orchestrator"].sort());
     expect(daemon.state().providers).toEqual({ claude: { enabled: true } });
     expect(JSON.stringify(daemon.state())).not.toContain("paseoTools");
     expect(daemon.state().agentProfiles).toEqual([ROOM]);

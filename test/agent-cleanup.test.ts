@@ -6,6 +6,7 @@ import { BINDINGS_FILE, createBindingStore } from "../plugin/server/agent-bindin
 import { resetRoleDisagreementLog } from "../plugin/server/agent-role";
 import { COORDINATION_DIR_NAME, COORDINATION_SETTINGS_FILE, createCoordinationStore } from "../plugin/server/coordination-store";
 import { UI_DIR_NAME } from "../plugin/server/data-home";
+import { CLEANUP_IDLE_DAYS } from "../plugin/shared/coordination";
 import { clearJsonFileCache } from "../plugin/server/data-files";
 import { clearDecisionStoreCache, createDecisionStore } from "../plugin/server/decision-store";
 import { clearRequestIndexCache, createMissionRoster } from "../plugin/server/mission-roster";
@@ -281,6 +282,87 @@ describe("never archived (ADR-049 Keeps)", () => {
   });
 });
 
+describe("a retired Orchestrator is archived once it is idle past the window (ADR-053 decision 1)", () => {
+  /** An agent of the retired Orchestrator, as the retirement pass leaves it: `bm.orchestrator=retired`, no request. */
+  const orchestrator = (w: World, id: string, over: Partial<FakeAgent> = {}, value = "retired"): FakeAgent =>
+    w.agent(id, null, { labels: { "bm.role": "orchestrator", "bm.orchestrator": value }, ...over }, "orchestrator");
+
+  it("archives one relabelled retired and left alone, with a log line and no journal note; one not yet retired, running, waiting on a permission, touched within the window or archived is kept", async () => {
+    const w = world();
+    const disagreements: string[] = [];
+    resetRoleDisagreementLog((line) => disagreements.push(line));
+    const agents = [
+      orchestrator(w, "orch-retired"),
+      orchestrator(w, "orch-main", {}, "main"),
+      orchestrator(w, "orch-running", { status: "running" }),
+      orchestrator(w, "orch-permission", { pendingPermissions: [{ id: "perm-1", name: "Bash" }] }),
+      orchestrator(w, "orch-recent", { updatedAt: ago(1), lastUserMessageAt: ago(1) }),
+      orchestrator(w, "orch-archived", { archivedAt: ago(4) }),
+    ];
+    // A daemon that lists everything, archived agents too, so the pass's own checks are what is proved.
+    const fake = fakePaseo({ agents, ignoresListFilter: true });
+    const { pass, logs } = run(w.home, agents, { fake });
+    const result = await pass();
+    expect(result).toEqual({ status: "done", archived: [{ agentId: "orch-retired", role: "orchestrator", requestId: null, missionId: null, lastTouchAt: ago(6) }], failed: [] });
+    expect(fake.archives).toEqual(["orch-retired"]);
+    expect(logs).toContain("[paseo-bm] archived the retired Beads Orchestrator orch-retired, left alone for 3 days.");
+    expect(notes(w.home, w.shop)).toEqual([]);
+    // Its own label is no disagreement.
+    expect(disagreements).toEqual([]);
+  });
+
+  it("archives one the retirement relabelled on another provider too, on the same terms: the switch on and the window passed", async () => {
+    const w = world();
+    const disagreements: string[] = [];
+    resetRoleDisagreementLog((line) => disagreements.push(line));
+    const agents = [
+      orchestrator(w, "orch-claude", { provider: "claude" }),
+      orchestrator(w, "orch-codex", { provider: "codex/gpt-5.5", updatedAt: ago(8), lastUserMessageAt: undefined }),
+      orchestrator(w, "orch-claude-recent", { provider: "claude", updatedAt: ago(1) }),
+      orchestrator(w, "orch-claude-main", { provider: "claude" }, "main"),
+    ];
+    const fake = fakePaseo({ agents, ignoresListFilter: true });
+    const { pass, logs } = run(w.home, agents, { fake });
+    const result = await pass();
+    expect(result.archived).toEqual([
+      { agentId: "orch-codex", role: "orchestrator", requestId: null, missionId: null, lastTouchAt: ago(8) },
+      { agentId: "orch-claude", role: "orchestrator", requestId: null, missionId: null, lastTouchAt: ago(6) },
+    ]);
+    expect(fake.archives).toEqual(["orch-codex", "orch-claude"]);
+    expect(logs).toContain("[paseo-bm] archived the retired Beads Orchestrator orch-claude, left alone for 3 days.");
+    // A retired one is recognised by its labels, so it raises no disagreement; one still labelled main is judged as before.
+    expect(disagreements).toEqual(["[paseo-bm] agent orch-claude-main is labelled bm.role=orchestrator but runs on claude; its role is none"]);
+
+    // With the switch off, none is archived.
+    const off = world();
+    const kept = [orchestrator(off, "orch-claude", { provider: "claude" })];
+    const offRun = run(off.home, kept);
+    createCoordinationStore(off.home).set({ key: "cleanup.archive", value: false });
+    expect(await offRun.pass()).toEqual({ status: "off", archived: [], failed: [] });
+    expect(offRun.fake.archives).toEqual([]);
+  });
+
+  it("is the owner's switch's too: off, a retired Orchestrator is kept", async () => {
+    const w = world();
+    const { fake, pass } = run(w.home, [orchestrator(w, "orch-retired")]);
+    createCoordinationStore(w.home).set({ key: "cleanup.archive", value: false });
+    expect(await pass()).toEqual({ status: "off", archived: [], failed: [] });
+    expect(fake.archives).toEqual([]);
+  });
+
+  it("a failed archive is logged by name and tried again at the next pass", async () => {
+    const w = world();
+    let now = NOW;
+    const { fake, logs, pass } = run(w.home, [orchestrator(w, "orch-retired")], { now: () => now });
+    fake.handle("orch-retired").archive.mockRejectedValueOnce(new Error("daemon said no"));
+    const first = await pass();
+    expect(first.failed.map((entry) => entry.agentId)).toEqual(["orch-retired"]);
+    expect(logs).toEqual(["[paseo-bm] could not archive the retired Beads Orchestrator orch-retired; the next pass tries again: daemon said no"]);
+    now = new Date(NOW.getTime() + AGENT_CLEANUP_INTERVAL_MS);
+    expect((await pass()).archived.map((entry) => entry.agentId)).toEqual(["orch-retired"]);
+  });
+});
+
 describe("the owner's switch and window (Settings → Coordination → Archive finished agents)", () => {
   it("off: nothing is listed or archived and no hour is stamped; on again, the pass runs at once", async () => {
     const w = world();
@@ -297,21 +379,25 @@ describe("the owner's switch and window (Settings → Coordination → Archive f
     expect(fake.archives).toEqual(["agent-1"]);
   });
 
-  it("reads the window from the settings: 6 days alone is kept at 7 and archived at 5", async () => {
+  it("the window is the constant CLEANUP_IDLE_DAYS, 3, whatever a file stores (ADR-053 decision 8): 2 days alone is kept, 6 archived", async () => {
     const w = world();
-    const agent = w.agent("agent-1", w.request(), { updatedAt: ago(6), lastUserMessageAt: ago(6.5) });
-    createCoordinationStore(w.home).set({ key: "cleanup.idleDays", value: 7 });
-    const kept = run(w.home, [agent]);
+    expect(CLEANUP_IDLE_DAYS).toBe(3);
+    expect(() => createCoordinationStore(w.home).set({ key: "cleanup.idleDays", value: 7 })).toThrow("cleanup.idleDays is no longer a setting: it is fixed at 3");
+    // A file 0.9.0 wrote with a window of 7 days: the constant applies.
+    mkdirSync(join(w.home, COORDINATION_DIR_NAME), { recursive: true });
+    writeFileSync(join(w.home, COORDINATION_DIR_NAME, COORDINATION_SETTINGS_FILE), JSON.stringify({ version: 1, cleanup: { archive: true, idleDays: 7 } }));
+    const recent = w.agent("agent-2", w.request(), { updatedAt: ago(2), lastUserMessageAt: ago(2.5) });
+    const kept = run(w.home, [recent]);
     expect((await kept.pass()).status).toBe("done");
     expect(kept.fake.archives).toEqual([]);
-    createCoordinationStore(w.home).set({ key: "cleanup.idleDays", value: 5 });
+    const agent = w.agent("agent-1", w.request(), { updatedAt: ago(6), lastUserMessageAt: ago(6.5) });
     const archived = run(w.home, [agent]);
     await archived.pass();
     expect(archived.fake.archives).toEqual(["agent-1"]);
-    expect(notes(w.home, w.shop).at(-1)!.text).toBe(`Archived 1 finished agent left alone for 5 days: worker agent-1 (${agent.labels!["bm.requestId"]}).`);
+    expect(notes(w.home, w.shop).at(-1)!.text).toBe(`Archived 1 finished agent left alone for 3 days: worker agent-1 (${agent.labels!["bm.requestId"]}).`);
   });
 
-  it("reads the switch from the file's own state: none uses the defaults; a corrupt file, one a newer build wrote, a switch that is not true or false and a window out of bounds archive nothing", async () => {
+  it("reads the switch from the file's own state: none uses the defaults; a corrupt file, one a newer build wrote and a switch that is not true or false archive nothing; a stored window is not read (ADR-053 decision 8)", async () => {
     const settingsFile = (home: string, text: string) => {
       mkdirSync(join(home, COORDINATION_DIR_NAME), { recursive: true });
       writeFileSync(join(home, COORDINATION_DIR_NAME, COORDINATION_SETTINGS_FILE), text);
@@ -321,8 +407,8 @@ describe("the owner's switch and window (Settings → Coordination → Archive f
       { text: "{ not json", status: "unreadable", archived: [] },
       { text: JSON.stringify({ version: 2, cleanup: { archive: true, idleDays: 3 } }), status: "unreadable", archived: [] },
       { text: JSON.stringify({ version: 1, cleanup: { archive: "false", idleDays: 3 } }), status: "off", archived: [] },
-      { text: JSON.stringify({ version: 1, cleanup: { archive: true, idleDays: 0 } }), status: "unreadable", archived: [] },
-      { text: JSON.stringify({ version: 1, cleanup: { archive: true, idleDays: 31 } }), status: "unreadable", archived: [] },
+      { text: JSON.stringify({ version: 1, cleanup: { archive: true, idleDays: 0 } }), status: "done", archived: ["agent-1"] },
+      { text: JSON.stringify({ version: 1, cleanup: { archive: true, idleDays: 31 } }), status: "done", archived: ["agent-1"] },
       { text: JSON.stringify({ version: 1, cleanup: "on" }), status: "unreadable", archived: [] },
       // A file an older build wrote has no cleanup group: the defaults.
       { text: JSON.stringify({ version: 1, line: { supervised: true } }), status: "done", archived: ["agent-1"] },

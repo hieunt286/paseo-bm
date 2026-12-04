@@ -1,8 +1,8 @@
 /**
  * The A-10 links audit (evaluation design §4 A-10; autonomy design §E.3,
  * §E.4; change-011 C4, C8): draws sampled outputs of the window's finished
- * requests, rebuilds each one's chain with `plugin/server/links.ts`'
- * `deriveChain`, and judges it complete or not, naming the missing links.
+ * requests, rebuilds each one's chain with `links-chain.ts`' `deriveChain`,
+ * and judges it complete or not, naming the missing links.
  *
  *   npm run eval:replay -- --links-sample 30 --seed <n> [--since …] [--until …] [--json]
  *
@@ -11,7 +11,7 @@
  *
  * Read-only: the store comes from `eval-store.ts` `readStore` (no lock, no
  * write), the bead store from `beads-store.ts` `readBeads`, precedents from
- * the precedent store's reader, and the commits from one bounded `git log`
+ * `links-chain.ts`' `readPrecedents`, and the commits from one bounded `git log`
  * per request under `repo-tool.ts`' read-only prefix and environment. The
  * chain is rebuilt from the store alone, as §E.1 says for the audit: Paseo's
  * agent list is never read, so the handoff link is not judged.
@@ -23,27 +23,27 @@ import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
 import type { TraceRecord } from "../../plugin/shared/contracts.js";
 import { decisionSchema, type Decision } from "../../plugin/shared/decisions.js";
-import { recordStart, type EvalWindow } from "../../plugin/shared/eval-metrics.js";
+import { recordStart, type EvalWindow } from "./eval-metrics.js";
 import { CHECKS_VERDICTS, type ChecksVerdict } from "../../plugin/shared/evidence.js";
-import type { Precedent } from "../../plugin/shared/precedents.js";
 import { readBeads } from "../../plugin/server/beads-store.js";
-import type { StoreRead } from "../../plugin/server/eval-store.js";
+import type { StoreRead } from "./eval-store.js";
+import { GIT_READ_ONLY_PREFIX, REPO_TIMEOUT_MS } from "../../plugin/server/repo-tool.js";
+import { traceOfRequest } from "../../plugin/server/request-trace.js";
+import { reconstructTraces, type ReconstructedTrace } from "../../plugin/server/traces.js";
 import {
   LINKS_GIT_MAX_BYTES,
   LINKS_GIT_MAX_COMMITS,
   commitSpanOf,
   deriveChain,
   parseGitLog,
+  readPrecedents,
   type ChainContext,
   type CommitsRead,
   type Link,
+  type Precedent,
   type RequestChain,
   type SourceRead,
-} from "../../plugin/server/links.js";
-import { createPrecedentStore } from "../../plugin/server/precedent-store.js";
-import { GIT_READ_ONLY_PREFIX, REPO_TIMEOUT_MS } from "../../plugin/server/repo-tool.js";
-import { traceOfRequest } from "../../plugin/server/request-trace.js";
-import { reconstructTraces, type ReconstructedTrace } from "../../plugin/server/traces.js";
+} from "./links-chain.js";
 
 /** Where the definition this audit implements is written. */
 export const A10_DEFINITION = "evaluation design §4 A-10 (fixed 2026-10-01, before any field sample)";
@@ -281,7 +281,7 @@ function beadsOf(directory: string | null): ChainContext["beads"] {
 
 function precedentsOf(home: string): SourceRead<readonly Precedent[]> {
   try {
-    return { ok: true, value: createPrecedentStore(home).read() };
+    return { ok: true, value: readPrecedents(home) };
   } catch {
     return { ok: false, reason: "precedents.json could not be read." };
   }

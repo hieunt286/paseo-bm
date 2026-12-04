@@ -33,7 +33,6 @@
  */
 import { join } from "node:path";
 import { outboxBlocksOf } from "./collector";
-import { integrationCiOf } from "./coordination-store";
 import { TRACES_DIR_NAME } from "./data-home";
 import { committedOf } from "./line-state";
 import type { Placement } from "./mission-store";
@@ -235,7 +234,8 @@ export async function readFinishGate(home: string, read: FinishGateRead, deps: {
       handoffSuccessors: await handoffSuccessorsAmong(read.paseo, new Set(known.flatMap(({ request }) => request.workerIds))),
       inPlacement: read.place !== null,
       committed,
-      ci: integrationCiOf(home),
+      // ADR-053 decision 8: CI is a constant, off.
+      ci: "off",
       unreadable,
     });
     return { ...verdict, commit };

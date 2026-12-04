@@ -47,7 +47,7 @@ import { providerId } from "./provider-id";
 import { readCoordinationSettings } from "./coordination-rpc";
 import { ruleReviewGrantOf } from "./review-tools";
 import { DEFAULT_COORDINATION_SETTINGS } from "../shared/coordination";
-import { reviewCapOf } from "../shared/orchestrator-rules";
+import { reviewCapOf } from "../shared/review-cap";
 import { asRecord, nonEmpty } from "./role-choices";
 import { TRUNCATION_MARKER, readRecords, type TraceStoreLocation } from "./trace-store";
 import { reconstructTraces } from "./traces";

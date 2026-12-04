@@ -21,17 +21,33 @@
  * 3. `setup.ensure-roles`, every role set to the owner's model (read, read-only,
  *    from the owner's `~/.paseo/config.json` `bm-*` profiles) with
  *    `roles.save-settings`, `setup.grant-agent-tools { confirmed: true }`;
- * 4. `tree` only: `orchestrator.open { confirmed: true }`, and for each scenario
- *    workspace the owner's policy with every class that may be delegated
- *    delegated to the Orchestrator (`autonomy.set`, `scenarioPolicyCalls`;
- *    owner decision E-2, evaluation design §11);
- * 5. per scenario and run: fixture, project and workspace, `manager.ensure`, the
- *    requests sent as the app sends them, the simulated owner every 15 s (for
- *    the tree through the `decision-rpc` channel: `decisions.list` of the run's
- *    workspace, answered with `decisions.answer`; for an npm build through the
- *    retired `chat.waiting` of `legacy-contracts.ts`) until
- *    the run's agents are idle (two polls in a row, nothing pending), the
- *    scenario times out, or a permission request needs a human; then scored;
+ * 4. `tree` only, each when the installed build offers it (`optionalRpc`: a
+ *    method Paseo says the plugin does not contribute is skipped, never a
+ *    failed setup — the driver runs this tree and an installed 0.9.0 alike):
+ *    `orchestrator.open { confirmed: true }` (0.9.0; this build has no
+ *    Orchestrator, ADR-053), and for each scenario workspace the owner's
+ *    policy with every class that may be delegated delegated to the
+ *    Orchestrator (`autonomy.set`, `scenarioPolicyCalls`; 0.9.0; owner
+ *    decision E-2, evaluation design §11);
+ * 5. per scenario and run: fixture, project and workspace; for the tree, as the
+ *    owner does on the Missions screen, a one-repo mission of that workspace
+ *    (`missions.create`, code `S1`, `S1R2`, …: `missionInputOf`), whose Main is
+ *    created in the mission's own workspace (ADR-034), then, when the build
+ *    offers it, who answers its Workers' questions set to the position the
+ *    mission's former default level converts to (`mission.answer-switch`,
+ *    `scenarioAnswerSwitchCall`: level 2 → `technical`, ADR-053 decision 3);
+ *    what each optional call came to is `run.json`'s `optionalCalls`; its first turn is waited
+ *    out, then each request goes to the mission's live Main (`mission.ensure`)
+ *    as the app sends an owner message; for an npm build, `manager.ensure` and
+ *    the requests to that Manager. The simulated owner acts every 15 s (for the
+ *    tree through the `decision-rpc` channel: `decisions.list { scope: inbox }`,
+ *    the run's decisions — its repo's, its worktrees' and its mission's `m:`
+ *    cards — answered with `decisions.answer`; for an npm build through the
+ *    retired `chat.waiting` of `legacy-contracts.ts`) until the run's agents
+ *    (the Main or Manager, its Workers and Reviewers, every Orchestrator) are
+ *    idle (two polls in a row, nothing pending), the scenario times out, or a
+ *    permission request needs a human; then scored, for the tree in the
+ *    mission's worktree of the repo (`git worktree list`, `MissionDelivery`);
  * 6. `<work>/scorecard.json`, `<work>/replay.json` (the replay of `<work>/bm-home`),
  *    and the daemon stopped with `scripts/manual-test/stop-daemon.sh` — always,
  *    in a `finally`, and on Ctrl-C.
@@ -57,8 +73,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { parseQuestions } from "../../plugin/shared/bm-questions.js";
-import { LEVELS } from "../../plugin/shared/autonomy.js";
 import { DECISION_CLASSES, type DecisionClass } from "../../plugin/shared/decisions.js";
+import { DEFAULT_MISSION_LEVEL, MISSION_CLASSES, MISSION_LEVEL_CLASSES, answerSwitchOf, type AnswerSwitch, type MissionAutonomy, type MissionLevel } from "../../plugin/shared/autonomy.js";
 import { legacyChatWaitingRpc, type LegacyWaitingWorker } from "./legacy-contracts.js";
 import { buildFixture, type BuiltFixture } from "./fixtures.js";
 import {
@@ -78,6 +94,7 @@ import {
   loadRunData,
   scoreRun,
   writeScorecard,
+  type MissionDelivery,
   type OwnerLogEntry as ScoreOwnerLogEntry,
   type RunScore,
   type ScenarioScore,
@@ -104,6 +121,12 @@ export const PLUGIN_START_TIMEOUT_MS = 120_000;
 export const ORCHESTRATOR_SETTLE_TIMEOUT_MS = 5 * 60_000;
 /** `fetchAgents` refuses a page above 200. */
 export const AGENTS_PAGE_LIMIT = 200;
+/** How long the driver waits for a new mission's Main to end its first turn (its brief) before it sends the request anyway. */
+export const MAIN_SETTLE_TIMEOUT_MS = 5 * 60_000;
+/** How often the driver looks at a settling Main. */
+export const MAIN_SETTLE_POLL_MS = 5_000;
+/** A Main never seen busy counts as settled after this long idle (its first turn may end between two looks). */
+export const MAIN_SETTLE_QUIET_MS = 30_000;
 
 export const USAGE = `usage: npm run eval:suite -- --version <npm spec | tree> [--only S1,S2] [--work <dir>]
                            [--runs <n>] [--port <n>] [--role-model <role>=<baseProvider>/<model>]
@@ -185,11 +208,14 @@ export interface RpcCall {
   input: Record<string, unknown>;
 }
 
+/** Cruise's classes (level 2, ADR-025), as the retired autonomy levels (`shared/autonomy.ts` `LEVELS`) defined them. */
+const CRUISE_CLASSES: readonly DecisionClass[] = ["reversible-technical", "preference", "scope", "environment", "dependency"];
+
 /**
  * The classes the tree's scenario projects delegate: Cruise's (level 2,
  * ADR-025) — all but release, data, security and cost —, riskiest first.
  */
-export const DELEGATED_CLASSES: readonly DecisionClass[] = DECISION_CLASSES.filter((decisionClass) => LEVELS[2]!.delegated.includes(decisionClass));
+export const DELEGATED_CLASSES: readonly DecisionClass[] = DECISION_CLASSES.filter((decisionClass) => CRUISE_CLASSES.includes(decisionClass));
 
 /**
  * What the driver sets on a scenario's workspace once it is registered (owner
@@ -197,6 +223,8 @@ export const DELEGATED_CLASSES: readonly DecisionClass[] = DECISION_CLASSES.filt
  * every class of `DELEGATED_CLASSES` delegated to the Orchestrator —
  * `autonomy.set { workspaceId, class, mode: "delegate", confirmed: true }`
  * each (the owner's own RPC, with its confirmation). Nothing for a published build, which has no policy.
+ * A build without the method (this one: ADR-053 retired the Orchestrator and
+ * its policy) skips them (`optionalCalls`).
  */
 export function scenarioPolicyCalls(version: VersionSpec, workspaceId: string): RpcCall[] {
   if (version.kind !== "tree") return [];
@@ -204,6 +232,193 @@ export function scenarioPolicyCalls(version: VersionSpec, workspaceId: string): 
     method: "autonomy.set",
     input: { workspaceId, class: decisionClass, mode: "delegate", confirmed: true },
   }));
+}
+
+/**
+ * True when `error` says the installed build does not offer `method`: Paseo's
+ * plugin runtime refuses a method the plugin did not register with "Plugin
+ * <id> does not contribute RPC <method>" (the client adds `requestType=` and
+ * `code=`); the plainer "unknown RPC <method>" and "RPC <method> not found"
+ * wordings count too. A plugin's own refusal (an `E_…` code) never does. Pure.
+ */
+export function isNotOffered(error: unknown, method: string): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  if (/\bE_[A-Z][A-Z_]+\b/.test(text)) return false;
+  const name = method.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return (
+    new RegExp(`does not contribute RPC ${name}(?![\\w.-])`).test(text) ||
+    new RegExp(`(?:unknown|unsupported) (?:plugin )?(?:RPC|method):? ${name}(?![\\w.-])|(?:RPC|method) ${name} (?:not found|is not registered|does not exist)`, "i").test(text)
+  );
+}
+
+/** What an optional call came to: its output, not offered by the installed build, or a failure the run goes on without. */
+export type OptionalRpcOutcome = { outcome: "done"; output: unknown } | { outcome: "not-offered" } | { outcome: "failed"; reason: string };
+
+/** One RPC the installed build may not offer (`isNotOffered`). Never throws. */
+export async function optionalRpc(rpc: (method: string, input: unknown) => Promise<unknown>, call: RpcCall): Promise<OptionalRpcOutcome> {
+  try {
+    return { outcome: "done", output: await rpc(call.method, call.input) };
+  } catch (error) {
+    return isNotOffered(error, call.method) ? { outcome: "not-offered" } : { outcome: "failed", reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Each of `calls` in order, through `optionalRpc`; once a method is not
+ * offered, its other calls are skipped. Never throws, so setup never fails on
+ * a build without them. Returns each method's outcome for `run.json`: `done`
+ * when every call of it was, else `failed` when one failed, else `not-offered`.
+ */
+export async function optionalCalls(
+  rpc: (method: string, input: unknown) => Promise<unknown>,
+  calls: readonly RpcCall[],
+  log: (line: string) => void = () => {},
+): Promise<Record<string, "done" | "not-offered" | "failed">> {
+  const outcomes: Record<string, "done" | "not-offered" | "failed"> = {};
+  for (const call of calls) {
+    if (outcomes[call.method] === "not-offered") continue;
+    const result = await optionalRpc(rpc, call);
+    if (result.outcome === "not-offered") log(`${call.method}: not offered by this build; skipped`);
+    if (result.outcome === "failed") log(`WARNING: ${call.method} failed: ${result.reason}; the run goes on without it`);
+    outcomes[call.method] = outcomes[call.method] === "failed" ? "failed" : result.outcome;
+  }
+  return outcomes;
+}
+
+/** The level a scenario mission had before ADR-053: `missions.create` sets none, so the default. */
+export const SCENARIO_MISSION_LEVEL: MissionLevel = DEFAULT_MISSION_LEVEL;
+
+/** Who answers a scenario mission's Workers' questions: its former level by ADR-053 decision 3's conversion (`answerSwitchOf`; level 2 → `technical`). */
+export const SCENARIO_ANSWERS: AnswerSwitch = answerSwitchOf({
+  level: SCENARIO_MISSION_LEVEL,
+  cells: Object.fromEntries(MISSION_CLASSES.map((name) => [name, { mode: MISSION_LEVEL_CLASSES[SCENARIO_MISSION_LEVEL].includes(name) ? "delegate" : "owner", at: "" }])) as MissionAutonomy["cells"],
+});
+
+/** `mission.answer-switch` for a scenario mission (`SCENARIO_ANSWERS`; `effects` with the owner's confirmation). */
+export function scenarioAnswerSwitchCall(missionId: string): RpcCall {
+  return { method: "mission.answer-switch", input: { missionId, answers: SCENARIO_ANSWERS, ...(SCENARIO_ANSWERS === "effects" ? { confirmed: true } : {}) } };
+}
+
+/** A mission's short code as the owner types it (`MISSION_CHANGE_CODE_PATTERN`): a capital, then 1 to 7 capitals or digits. */
+const MISSION_CODE = /^[A-Z][A-Z0-9]{1,7}$/;
+/** A tier word a scenario title starts with: left out of the mission's name and goal, which every agent reads, so the tier is the Worker's own. */
+const TIER_PREFIX = /^(?:small|medium|large)\s*:\s*/i;
+
+/**
+ * The mission a tree run starts on the Missions screen (missions design §3.3,
+ * ADR-034): named after the scenario, code `S1` for the first run and
+ * `S1R2`, `S1R3`, … after it (a code is unique among open missions), the run's
+ * workspace its one repo, and a goal that names the scenario without asking
+ * for any work — the work is the owner's request, sent in the Main's chat.
+ * The title's tier word is left out. Pure.
+ */
+export function missionInputOf(scenario: Pick<Scenario, "id" | "title">, run: number, workspaceId: string): { name: string; code: string; repos: string[]; goal: string } {
+  const code = run === 1 ? scenario.id : `${scenario.id}R${run}`;
+  if (!MISSION_CODE.test(code)) throw new SuiteUsageError(`scenario ${scenario.id}, run ${run}: ${code} is not a mission code`);
+  const subject = scenario.title.replace(TIER_PREFIX, "").replace(/\s+/g, " ").trim();
+  const name = `${scenario.id} · ${subject}`.slice(0, 80).trim();
+  return { name, code, repos: [workspaceId], goal: `Evaluation scenario ${scenario.id}: ${subject}. The owner sends the work in this chat.` };
+}
+
+/** One worktree of `git worktree list --porcelain`: its folder and its branch (`refs/heads/` left out); null when detached. */
+export interface Worktree {
+  path: string;
+  branch: string | null;
+}
+
+/** Reads `git worktree list --porcelain`. Pure. */
+export function parseWorktreeList(text: string): Worktree[] {
+  const out: Worktree[] = [];
+  for (const block of text.split(/\n\s*\n/)) {
+    let path: string | null = null;
+    let branch: string | null = null;
+    for (const line of block.split("\n")) {
+      if (line.startsWith("worktree ")) path = line.slice("worktree ".length).trim();
+      else if (line.startsWith("branch ")) branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
+    }
+    if (path !== null && path !== "") out.push({ path, branch });
+  }
+  return out;
+}
+
+/** What the driver reads of a mission (`mission.get`) for its one repo. */
+export interface MissionView {
+  /** The mission's live Main, as its summary names it; null when none. */
+  mainId: string | null;
+  /** The mission's worktree workspaces of the repo, every lane. */
+  placementWorkspaceIds: string[];
+  /** The mission branch of the repo (lane 1); null before its worktree exists. */
+  branch: string | null;
+  /** Every branch of the mission in the repo, lanes included. */
+  branches: string[];
+}
+
+/**
+ * The mission's Main and its worktrees of `repo` (a workspace id) from a
+ * `mission.get` answer: the in-flight placements (lane 1, the mission
+ * branch) and the repo row's lanes. Unreadable parts read as none. Pure.
+ */
+export function missionViewOf(raw: unknown, repo: string): MissionView {
+  const root = asObject(raw) ?? {};
+  const summary = asObject(root["summary"]);
+  const mainId = nonEmpty(asObject(summary?.["main"])?.["agentId"]);
+  const workspaceIds = new Set<string>();
+  const branches = new Set<string>();
+  let branch: string | null = null;
+  const placements = asObject(root["inFlight"])?.["placements"];
+  for (const entry of (Array.isArray(placements) ? placements : []).map(asObject)) {
+    if (entry === null || entry["repo"] !== repo) continue;
+    const id = nonEmpty(entry["workspaceId"]);
+    if (id !== null) workspaceIds.add(id);
+    const name = nonEmpty(entry["branch"]);
+    if (name !== null) {
+      branches.add(name);
+      branch ??= name;
+    }
+  }
+  const repos = summary?.["repos"];
+  for (const entry of (Array.isArray(repos) ? repos : []).map(asObject)) {
+    if (entry === null || entry["workspaceId"] !== repo) continue;
+    const lanes = asObject(entry["placement"])?.["lanes"];
+    for (const lane of (Array.isArray(lanes) ? lanes : []).map(asObject)) {
+      if (lane === null) continue;
+      const id = nonEmpty(lane["workspaceId"]);
+      if (id !== null) workspaceIds.add(id);
+      const name = nonEmpty(lane["branch"]);
+      if (name !== null) {
+        branches.add(name);
+        if (lane["lane"] === 1) branch = name;
+      }
+    }
+  }
+  return { mainId, placementWorkspaceIds: [...workspaceIds].sort(), branch, branches: [...branches].sort() };
+}
+
+/** A newer read of the mission over the last: what it names wins, worktrees and branches add up (a failed read drops none). Pure. */
+export function mergeMissionView(last: MissionView, fresh: MissionView): MissionView {
+  return {
+    mainId: fresh.mainId ?? last.mainId,
+    placementWorkspaceIds: [...new Set([...last.placementWorkspaceIds, ...fresh.placementWorkspaceIds])].sort(),
+    branch: fresh.branch ?? last.branch,
+    branches: [...new Set([...last.branches, ...fresh.branches])].sort(),
+  };
+}
+
+/**
+ * Where the mission delivered (score.ts `MissionDelivery`): the worktrees of
+ * the repo on the mission's branches — those `mission.get` named, or, before
+ * it names any, the `m/<code>/…` and `m/<code>-…` branches the placements are
+ * made on (delivery line design §3.3). The tree is the mission branch's
+ * worktree, else the first. Pure.
+ */
+export function missionDeliveryOf(worktrees: readonly Worktree[], view: Pick<MissionView, "branch" | "branches">, code: string): MissionDelivery {
+  const named = new Set(view.branches);
+  const ours = (branch: string | null): branch is string =>
+    branch !== null && (named.has(branch) || branch.startsWith(`m/${code}/`) || branch.startsWith(`m/${code}-`));
+  const mine = worktrees.filter((worktree) => ours(worktree.branch));
+  const branches = [...new Set([...named, ...mine.map((worktree) => worktree.branch!)])].sort();
+  const lane1 = mine.find((worktree) => worktree.branch === view.branch) ?? mine[0] ?? null;
+  return { tree: lane1?.path ?? null, branch: view.branch ?? lane1?.branch ?? null, branches, directories: mine.map((worktree) => worktree.path) };
 }
 
 /** What `paseo plugin add` installs. */
@@ -379,13 +594,13 @@ export function ownerRoleModels(config: unknown): Partial<Record<SuiteRole, Role
 }
 
 /**
- * The roles to save: those the installed plugin lists, plus the Orchestrator
- * for the tree (0.4.1 has none, and its `roles.save-settings` refuses it).
+ * The roles to save: exactly those the installed plugin lists in
+ * `roles.settings`, whatever the build. 0.9.0 lists the Orchestrator; this
+ * tree has none since ADR-053, and its `roles.save-settings` refuses it.
  * Every one must have an owner model.
  */
-export function rolesToSave(listed: readonly string[], version: VersionSpec, models: Partial<Record<SuiteRole, RoleModel>>): SuiteRole[] {
+export function rolesToSave(listed: readonly string[], _version: VersionSpec, models: Partial<Record<SuiteRole, RoleModel>>): SuiteRole[] {
   const wanted = new Set<string>(listed);
-  if (version.kind === "tree") wanted.add("orchestrator");
   const roles = SUITE_ROLES.filter((role) => wanted.has(role));
   const missing = roles.filter((role) => models[role] === undefined);
   if (missing.length > 0) {
@@ -503,12 +718,20 @@ export function agentViewOf(raw: unknown): AgentView | null {
 
 export const isOrchestratorAgent = (agent: Pick<AgentView, "provider">): boolean => /^bm-orchestrator(?:\/|$)/.test(agent.provider);
 
-/** The agents a run watches: those of its workspace (by id, or by a cwd inside its repository) and every Orchestrator. */
-export function runAgents(agents: readonly AgentView[], run: { workspaceId: string; repo: string }): AgentView[] {
+/**
+ * The agents a run watches: those of its workspaces (by id, or by a cwd inside
+ * one of its folders) and every Orchestrator. With missions the workspaces
+ * are the repo's, the Main's (the mission's own, ADR-034) and the mission's
+ * worktrees', and the folders the repository and those worktrees.
+ */
+export function runAgents(agents: readonly AgentView[], run: { workspaceIds: readonly string[]; directories: readonly string[] }): AgentView[] {
+  const workspaces = new Set(run.workspaceIds);
   return agents.filter(
     (agent) =>
       !agent.archived &&
-      (agent.workspaceId === run.workspaceId || (agent.cwd !== null && sameOrInside(resolve(agent.cwd), resolve(run.repo))) || isOrchestratorAgent(agent)),
+      ((agent.workspaceId !== null && workspaces.has(agent.workspaceId)) ||
+        (agent.cwd !== null && run.directories.some((directory) => sameOrInside(resolve(agent.cwd!), resolve(directory)))) ||
+        isOrchestratorAgent(agent)),
   );
 }
 
@@ -882,12 +1105,20 @@ class Suite {
     await this.rpc("setup.grant-agent-tools", { confirmed: true });
     this.#io.log(`${stamp()} agent tools granted on the isolated daemon`);
     if (this.#options.version.kind === "tree") {
-      const opened = asObject(await this.rpc("orchestrator.open", { confirmed: true }));
-      this.#io.log(`${stamp()} Orchestrator ${String(opened?.["agentId"])} (${opened?.["created"] ? "created" : "existing"})`);
-      // Its first turn is not any scenario's work: wait it out, so the first
-      // run's cost difference starts after it.
-      const deadline = Date.now() + ORCHESTRATOR_SETTLE_TIMEOUT_MS;
-      while (Date.now() < deadline && (await this.agents()).some((agent) => isOrchestratorAgent(agent) && isBusy(agent))) await sleep(5_000);
+      // 0.9.0 opens its Orchestrator; this build has none (ADR-053) and does not offer the method.
+      const opened = await optionalRpc((method, input) => this.rpc(method, input), { method: "orchestrator.open", input: { confirmed: true } });
+      if (opened.outcome === "done") {
+        const out = asObject(opened.output);
+        this.#io.log(`${stamp()} Orchestrator ${String(out?.["agentId"])} (${out?.["created"] ? "created" : "existing"})`);
+        // Its first turn is not any scenario's work: wait it out, so the first
+        // run's cost difference starts after it.
+        const deadline = Date.now() + ORCHESTRATOR_SETTLE_TIMEOUT_MS;
+        while (Date.now() < deadline && (await this.agents()).some((agent) => isOrchestratorAgent(agent) && isBusy(agent))) await sleep(5_000);
+      } else if (opened.outcome === "not-offered") {
+        this.#io.log(`${stamp()} orchestrator.open: not offered by this build (no Orchestrator); skipped`);
+      } else {
+        this.#io.log(`${stamp()} WARNING: orchestrator.open failed: ${opened.reason}; the suite goes on without an Orchestrator`);
+      }
     }
   }
 
@@ -917,6 +1148,68 @@ class Suite {
     throw new Error(`manager.ensure failed: ${errorText(lastError)}`);
   }
 
+  /** `missions.create` as the Missions screen's New mission sends it (`missionInputOf`); the mission and its Main. */
+  async startMission(scenario: Scenario, runNumber: number, workspaceId: string): Promise<{ missionId: string; mainId: string; code: string }> {
+    const input = missionInputOf(scenario, runNumber, workspaceId);
+    const out = asObject(await this.rpc("missions.create", input));
+    const missionId = nonEmpty(out?.["missionId"]);
+    const mainId = nonEmpty(out?.["agentId"]);
+    if (missionId === null || mainId === null) throw new Error(`missions.create made no mission or Main: ${JSON.stringify(out)}`);
+    for (const notice of [out?.["toolsNotice"], out?.["setupNotice"]]) if (nonEmpty(notice) !== null) this.#io.log(`${stamp()} missions.create: ${String(notice)}`);
+    return { missionId, mainId, code: input.code };
+  }
+
+  /** The mission's live Main, as the app opens it (`mission.ensure`): a replaced Main's successor gets the next request. */
+  async liveMain(missionId: string, fallback: string): Promise<string> {
+    try {
+      return nonEmpty(asObject(await this.rpc("mission.ensure", { missionId }))?.["agentId"]) ?? fallback;
+    } catch (error) {
+      this.#io.log(`${stamp()} mission.ensure failed: ${errorText(error)}; the request goes to ${fallback}`);
+      return fallback;
+    }
+  }
+
+  /**
+   * Waits out a new Main's first turn (its brief), as the owner would before
+   * typing: settled once it was seen busy and is not, or after
+   * `MAIN_SETTLE_QUIET_MS` never busy; at most `MAIN_SETTLE_TIMEOUT_MS`.
+   * Returns the Main's workspace (the mission's own), null when not seen.
+   */
+  async settleMain(mainId: string): Promise<string | null> {
+    const started = Date.now();
+    let seenBusy = false;
+    let workspaceId: string | null = null;
+    while (Date.now() - started < MAIN_SETTLE_TIMEOUT_MS) {
+      const main = (await this.agents()).find((agent) => agent.id === mainId);
+      workspaceId = main?.workspaceId ?? workspaceId;
+      if (main !== undefined && isBusy(main)) seenBusy = true;
+      else if (main !== undefined && (seenBusy || Date.now() - started >= MAIN_SETTLE_QUIET_MS)) return workspaceId;
+      await sleep(MAIN_SETTLE_POLL_MS);
+    }
+    this.#io.log(`${stamp()} the Main ${mainId} did not settle in ${MAIN_SETTLE_TIMEOUT_MS / 60_000} minutes; the request is sent anyway`);
+    return workspaceId;
+  }
+
+  /** `mission.get` of the run's mission, read for its one repo; none when it cannot be read. */
+  async missionView(missionId: string, repo: string): Promise<MissionView> {
+    try {
+      return missionViewOf(await this.rpc("mission.get", { missionId }), repo);
+    } catch (error) {
+      this.#io.log(`${stamp()} mission.get failed: ${errorText(error)}`);
+      return { mainId: null, placementWorkspaceIds: [], branch: null, branches: [] };
+    }
+  }
+
+  /** `git worktree list --porcelain` of the fixture repository (read-only); none when git cannot tell. */
+  async worktrees(repo: string): Promise<Worktree[]> {
+    try {
+      const { stdout } = await run("git", ["worktree", "list", "--porcelain"], { cwd: repo, maxBuffer: 4 * 1024 * 1024 });
+      return parseWorktreeList(stdout);
+    } catch {
+      return [];
+    }
+  }
+
   async runScenario(scenario: Scenario, runNumber: number): Promise<RunScore | null> {
     const id = `${scenario.id}-r${runNumber}`;
     const runDir = join(this.#work, "runs", id);
@@ -931,18 +1224,42 @@ class Suite {
     let stoppedReason: string | null = null;
     let costBefore: number | null = null;
     let costAfter: number | null = null;
+    /** Tree only: the run's mission, its Main's workspace and what `mission.get` last said of it. */
+    let mission: { missionId: string; code: string; mainId: string; workspaceId: string | null; view: MissionView } | null = null;
+    const runWorkspaces = (): string[] =>
+      [workspaceId, mission?.workspaceId ?? null, ...(mission?.view.placementWorkspaceIds ?? [])].filter((value): value is string => value !== null);
     try {
-      fixture = await buildFixture({ scenario, runDir, tscPath: join(this.#repo, "node_modules", ".bin", "tsc") });
+      // A mission's worktree branches off the repo's integration branch, which needs a remote (delivery line design §3.3).
+      fixture = await buildFixture({ scenario, runDir, tscPath: join(this.#repo, "node_modules", ".bin", "tsc"), integrationRemote: tree });
       workspaceId = await this.registerWorkspace(fixture.repo, id.toLowerCase());
       record["workspaceId"] = workspaceId;
       if (tree) costBefore = orchestratorCost(await this.agents(true));
-      for (const call of scenarioPolicyCalls(this.#options.version, workspaceId)) await this.rpc(call.method, call.input);
-      const managerId = await this.managerFor(workspaceId);
-      record["managerId"] = managerId;
-      this.#io.log(`${stamp()} workspace ${workspaceId}, Manager ${managerId}`);
+      const rpc = (method: string, input: unknown): Promise<unknown> => this.rpc(method, input);
+      const logged = (line: string): void => this.#io.log(`${stamp()} ${line}`);
+      const optional: Record<string, string> = await optionalCalls(rpc, scenarioPolicyCalls(this.#options.version, workspaceId), logged);
+      record["optionalCalls"] = optional;
+      let agentId: string;
+      if (tree) {
+        const started = await this.startMission(scenario, runNumber, workspaceId);
+        mission = { ...started, workspaceId: null, view: { mainId: started.mainId, placementWorkspaceIds: [], branch: null, branches: [] } };
+        record["missionId"] = started.missionId;
+        record["missionCode"] = started.code;
+        record["mainId"] = started.mainId;
+        this.#io.log(`${stamp()} workspace ${workspaceId}, mission ${started.code} (${started.missionId}), Main ${started.mainId}`);
+        // Before the Main's first turn, as the owner sets it on the mission page; a build without the switch keeps the mission's level.
+        Object.assign(optional, await optionalCalls(rpc, [scenarioAnswerSwitchCall(started.missionId)], logged));
+        if (optional["mission.answer-switch"] === "done") record["answers"] = SCENARIO_ANSWERS;
+        mission.workspaceId = await this.settleMain(started.mainId);
+        record["missionWorkspaceId"] = mission.workspaceId;
+        agentId = started.mainId;
+      } else {
+        agentId = await this.managerFor(workspaceId);
+        record["managerId"] = agentId;
+        this.#io.log(`${stamp()} workspace ${workspaceId}, Manager ${agentId}`);
+      }
 
       const transport: OwnerTransport = {
-        sendToAgent: (agentId, text) => this.client.sendAgentMessage(agentId, text, { messageId: randomUUID() }),
+        sendToAgent: (target, text) => this.client.sendAgentMessage(target, text, { messageId: randomUUID() }),
         rpc: (method, input) => this.rpc(method, input),
         now: () => Date.now(),
       };
@@ -953,8 +1270,9 @@ class Suite {
       record["startedAt"] = new Date(startedAt).toISOString();
       for (const request of scenario.requests) {
         if (request.delaySeconds > 0) await sleep(request.delaySeconds * 1000);
-        await this.client.sendAgentMessage(managerId, request.text, { messageId: randomUUID() });
-        this.#io.log(`${stamp()} request sent to the Manager (${request.text.length} chars)`);
+        const target = mission === null ? agentId : await this.liveMain(mission.missionId, agentId);
+        await this.client.sendAgentMessage(target, request.text, { messageId: randomUUID() });
+        this.#io.log(`${stamp()} request sent to the ${mission === null ? "Manager" : `Main ${target}`} (${request.text.length} chars)`);
       }
 
       const firstSeen = new Map<string, number>();
@@ -962,21 +1280,30 @@ class Suite {
       for (;;) {
         await sleep(POLL_MS);
         const now = Date.now();
-        const watched = runAgents(await this.agents(), { workspaceId, repo: fixture.repo });
+        if (mission !== null) mission.view = mergeMissionView(mission.view, await this.missionView(mission.missionId, workspaceId));
+        const directories = [fixture.repo, ...(mission === null ? [] : missionDeliveryOf(await this.worktrees(fixture.repo), mission.view, mission.code).directories)];
+        const all = await this.agents();
+        const watched = runAgents(all, { workspaceIds: runWorkspaces(), directories });
+        // The Main by id too, should Paseo list it with no workspace.
+        const mains = new Set([mission?.mainId, mission?.view.mainId].filter((value): value is string => typeof value === "string"));
+        watched.push(...all.filter((agent) => !agent.archived && mains.has(agent.id) && !watched.includes(agent)));
         const permissions = pendingPermissionsOf(watched);
         let pendingUnknown = false;
         let step;
         let pending: number;
         if (owner.channel === "decision-rpc") {
-          // The Inbox of this build: the run's unsettled decisions. No retired RPC is read.
+          // The Inbox of this build: the run's unsettled decisions — its repo's, its worktrees' and its mission's `m:` cards. No retired RPC is read.
+          const scope = [...runWorkspaces(), ...(mission === null ? [] : [mission.missionId])];
           let decisions: unknown[] = [];
           try {
-            decisions = answerableDecisions(await this.rpc(DECISIONS_LIST_RPC, { scope: "inbox", workspaceId }));
+            decisions = answerableDecisions(await this.rpc(DECISIONS_LIST_RPC, mission === null ? { scope: "inbox", workspaceId } : { scope: "inbox" })).filter((decision) =>
+              scope.includes(decision.workspaceId),
+            );
           } catch (error) {
             pendingUnknown = true;
             this.#io.log(`${stamp()} ${DECISIONS_LIST_RPC} failed: ${errorText(error)}`);
           }
-          step = await owner.step({ decisions, workspaceId, permissions });
+          step = await owner.step({ decisions, workspaceIds: scope, permissions });
           pending = pendingUnknown ? 1 : decisions.length;
         } else {
           let workerQuestions: OpenWorkerQuestions[] = [];
@@ -1001,7 +1328,7 @@ class Suite {
         if (decision.kind === "timeout") {
           timedOut = true;
           stoppedReason = `timed out after ${scenario.timeoutMinutes} minutes`;
-          // Stop what still runs in this workspace so it cannot spend or blur the
+          // Stop what still runs in this run so it cannot spend or blur the
           // next run; never while a permission request waits (that is the human's).
           if (permissions.length === 0) {
             for (const agent of watched) {
@@ -1022,6 +1349,20 @@ class Suite {
       this.#io.log(`${stamp()} ${id}: ${stoppedReason}`);
     }
 
+    let delivery: MissionDelivery | undefined;
+    if (mission !== null && fixture !== null) {
+      if (mission.workspaceId === null) {
+        // Not seen while it settled: the Main's workspace from the agent list, archived ones included.
+        const mains = new Set([mission.mainId, mission.view.mainId]);
+        mission.workspaceId = (await this.agents(true).catch(() => [])).find((agent) => mains.has(agent.id) && agent.workspaceId !== null)?.workspaceId ?? null;
+        record["missionWorkspaceId"] = mission.workspaceId;
+      }
+      mission.view = mergeMissionView(mission.view, await this.missionView(mission.missionId, workspaceId!));
+      delivery = missionDeliveryOf(await this.worktrees(fixture.repo), mission.view, mission.code);
+      record["placementWorkspaceIds"] = mission.view.placementWorkspaceIds;
+      record["delivery"] = delivery;
+      if (delivery.tree === null) this.#io.log(`${stamp()} ${id}: the mission made no worktree of the repo; its root checkout is scored`);
+    }
     record["timedOut"] = timedOut;
     record["stoppedReason"] = stoppedReason;
     record["orchestratorCostUsd"] = { before: costBefore, after: costAfter };
@@ -1031,12 +1372,13 @@ class Suite {
     await writeFile(join(runDir, "run.json"), `${JSON.stringify(record, null, 2)}\n`);
     if (fixture === null) return null;
 
-    const data = await loadRunData({ dataHome: this.#bmHome, repo: fixture.repo, workspaceId });
+    const data = await loadRunData({ dataHome: this.#bmHome, repo: fixture.repo, workspaceId, workspaceIds: runWorkspaces() });
     const score = await scoreRun({
       scenario,
       fixture,
       run: runNumber,
       data,
+      ...(delivery === undefined ? {} : { delivery }),
       ownerLog: toScoreOwnerLog(owner?.log ?? []),
       suite: {
         ownerActionsPerDecision: owner?.ownerActionsPerDecision() ?? [],

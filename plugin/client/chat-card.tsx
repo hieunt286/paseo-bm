@@ -1,36 +1,30 @@
 /**
  * Chat cards v2 (autonomy design §A.12, experience concept §5): every
  * paseo-bm message in a chat is drawn in one frame (`CardFrame`, `ui.tsx`) —
- * `decision`, `progress`, `finished`, `verdict`, `brief`, `action` — or as one
- * compact line (`notice`).
+ * `decision`, `progress`, `finished`, `verdict`, `brief` — or as one compact
+ * line (`notice`). A `BM-UPDATES` item no card draws (`text`, an old
+ * Orchestrator `BM-COMMAND`) is drawn as plain text.
  *
  * A decision card is live: it reads its decision from the store by id
  * (`decisions.get`) every `DECISION_POLL_MS` while it can still be answered,
  * and answers through `decisions.answer` with `via: chat-card`. Every copy of
- * one decision (the Worker's chat, the Manager's, the Orchestrator's, the
- * Inbox) shares one query, so answering anywhere shows answered everywhere.
+ * one decision (the Worker's chat, the Manager's, the Inbox) shares one
+ * query, so answering anywhere shows answered everywhere.
  * There is no reply box and no other question UI.
  *
  * All wording and decisions live in the `chat-card-*` modules, tested
  * without a renderer; `DecisionCardBody` is hook-free, so tests expand it
  * too. Client rules: React Native primitives only, colours from the theme.
  *
- * An answered decision with a subject also offers **Save as precedent…**
- * (autonomy design §B.6): the answer, editable, kept for this project or all
- * of them through `precedents.save`, Cancel first. An open one whose subject
- * has an active precedent that did not answer it (a release, data, security or
- * cost question) shows "Precedent: <text> (saved <date>)" and **Use this
- * answer**, which taps its option or fills the own-words box with its text.
+ * A decision the request's Main answered for the owner (missions design §8)
+ * reads **Decided**, "decided for you by the Main", with no answer buttons.
+ * A stored card of a retired mechanism (ADR-053) is read-only: one still
+ * open reads withdrawn (`isRetiredDecision`).
  *
- * A decision answered for the owner on their policy (autonomy design §B.5,
- * ADR-025) reads **Decided**, "decided for you by the Orchestrator", with no
- * answer buttons and no Save as precedent (it was not the owner's answer).
- *
- * Change-014: an open decision the request's Main (or, on an older record,
- * the Orchestrator) proposed an answer to shows that proposal as the primary
- * option, its reason under the options; a Worker's question
- * or an Orchestrator's decision offers **Ask back** (`decisions.ask`) and
- * shows the conversation (`decisions.thread`, one query per decision,
+ * Change-014: an open decision the request's Main proposed an answer to
+ * shows that proposal as the primary option, its reason under the options;
+ * a Worker's question offers **Ask back** (`decisions.ask`) and shows the
+ * conversation (`decisions.thread`, one query per decision,
  * `decisionThreadQueryKey`), read again while the owner's question waits.
  *
  * A finished card reads its request's finish from `traces.list` (one query
@@ -49,8 +43,6 @@ import {
   decisionsConfirmRpc,
   decisionsGetRpc,
   decisionsThreadRpc,
-  precedentsListRpc,
-  precedentsSaveRpc,
   tracesListRpc,
   type ChatPeer,
 } from "../shared/contracts";
@@ -62,6 +54,7 @@ import {
   ASK_UI_IDLE,
   DECISION_UI_IDLE,
   OWN_WORDS,
+  canAskBack,
   choiceNeedsConfirmation,
   decisionCardView,
   decisionLookupOf,
@@ -77,29 +70,14 @@ import {
   type DecisionChoice,
   type DecisionUi,
 } from "./chat-card-decision";
-import { askableKindOf } from "../shared/decision-threads";
-import {
-  PRECEDENT_UI_IDLE,
-  precedentFormOf,
-  precedentOfferView,
-  precedentSuggestionView,
-  runPrecedentSave,
-  type PrecedentOfferView,
-  type PrecedentScopeChoice,
-  type PrecedentSuggestionView,
-  type PrecedentUi,
-} from "./chat-card-precedent";
 import { fallbackMarkdown, markdownOf } from "./chat-card-markdown";
 import { dashboardStyles } from "./styles";
 import { MONO, SectionLabel } from "./text-tabs";
 import { MarkdownView } from "./markdown-view";
-import { PRECEDENTS_QUERY_KEY } from "./settings-autonomy-model";
 import { Button, CardFrame, CompactLine, ConfirmBlock, ToneText, type CardJoin, type Styles, type Theme } from "./ui";
 
 /** Peers change rarely; one lookup per chat is plenty. */
 const PEERS_STALE_MS = 30_000;
-/** A project's precedents, for the suggestion on its open decisions; a save or an end reads them again at once. */
-const PRECEDENTS_STALE_MS = 30_000;
 /** A workspace's request rows, for its finished cards' verification (autonomy design §C.3). */
 const FINISHES_STALE_MS = 30_000;
 
@@ -118,9 +96,20 @@ export function ChatCardView(props: PluginTimelineItemProps<ChatCard>) {
       return <NoticeLineView {...props} />;
     case "decision":
       return <DecisionChatCard {...props} />;
+    case "text":
+      return <PlainTextView {...props} />;
     default:
       return <MessageCardView {...props} />;
   }
+}
+
+/** A `BM-UPDATES` item no card draws (ADR-053 decision 1: an old `BM-COMMAND`): its words as plain text, no frame. */
+function PlainTextView({ theme, layout, item }: PluginTimelineItemProps<ChatCard>) {
+  return (
+    <View style={{ marginVertical: 4 }}>
+      <MarkdownView source={fallbackMarkdown(item.data)} theme={theme} compact={layout.compact} />
+    </View>
+  );
 }
 
 /** Who the chat is: its owner and its peers, read once per chat. */
@@ -147,7 +136,7 @@ function DetailsBody({ lines, text, styles, theme, compact }: { lines: string[];
   );
 }
 
-/** A `progress`, `finished`, `verdict`, `brief` or `action` card. */
+/** A `progress`, `finished`, `verdict` or `brief` card. */
 function MessageCardView({ theme, layout, agentId, item, timestamp }: PluginTimelineItemProps<ChatCard>) {
   const card = item.data;
   const styles = useMemo(() => dashboardStyles(theme, layout.compact), [theme, layout.compact]);
@@ -271,8 +260,6 @@ export function DecisionCard({
   const getDecision = useRpc(decisionsGetRpc);
   const answer = useRpc(decisionsAnswerRpc);
   const confirmChat = useRpc(decisionsConfirmRpc);
-  const savePrecedent = useRpc(precedentsSaveRpc);
-  const listPrecedents = useRpc(precedentsListRpc);
   const askBack = useRpc(decisionsAskRpc);
   const readThread = useRpc(decisionsThreadRpc);
   const query = useQuery({
@@ -290,46 +277,20 @@ export function DecisionCard({
       : { staleTime: Number.POSITIVE_INFINITY }),
   });
   const [ui, setUi] = useState<DecisionUi>(DECISION_UI_IDLE);
-  const [precedentUi, setPrecedentUi] = useState<PrecedentUi>(PRECEDENT_UI_IDLE);
   const [details, setDetails] = useState(false);
   const [askUi, setAskUi] = useState<AskUi>(ASK_UI_IDLE);
   const lookup = decisionLookupOf({ data: query.data, error: query.error });
   const decision = lookup.state === "found" ? lookup.decision : null;
-  // Change-014 outcome 3: only a Worker's question or an Orchestrator's decision has a thread; read again while the owner's question waits.
+  // Change-014 outcome 3: only a Worker's question has a thread; read again while the owner's question waits.
   const thread = useQuery({
     queryKey: decisionThreadQueryKey(id),
     queryFn: () => readThread({ id }),
-    enabled: decision !== null && askableKindOf(id) !== null,
+    enabled: decision !== null && canAskBack(id),
     retry: false,
     staleTime: Number.POSITIVE_INFINITY,
     refetchInterval: (current: { state: { data?: { thread: Parameters<typeof threadPollMs>[1] } } }) => threadPollMs(decision, current.state.data?.thread),
   });
   const view = decisionCardView({ card, lookup, agents, ui, cardAt: at, now: new Date(), thread: thread.data?.thread ?? null, ask: askUi });
-  const precedent = precedentOfferView(decision, precedentUi);
-  // Autonomy design §B.6: an open decision's card suggests the owner's precedent on its subject, read per project.
-  const workspaceId = decision?.workspaceId ?? "";
-  const precedents = useQuery({
-    queryKey: [...PRECEDENTS_QUERY_KEY, workspaceId],
-    queryFn: () => listPrecedents({ workspaceId }),
-    enabled: decision !== null && decision.status === "open" && decision.subject !== null,
-    retry: false,
-    staleTime: PRECEDENTS_STALE_MS,
-  });
-  const suggestion = precedentSuggestionView(decision, precedents.data?.precedents, ui, new Date(), precedents.data?.repoKey);
-
-  const keepAsPrecedent = async () => {
-    const form = precedentUi.form;
-    if (decision === null || form === null) return;
-    setPrecedentUi({ ...precedentUi, busy: true, error: null });
-    const result = await runPrecedentSave({ decision, form, save: savePrecedent });
-    if (!result.ok) {
-      setPrecedentUi({ ...precedentUi, busy: false, error: result.reason });
-      return;
-    }
-    setPrecedentUi({ ...PRECEDENT_UI_IDLE, saved: { scope: form.scope, expiresAt: result.precedent.expiresAt } });
-    // Settings → Autonomy lists the precedents: show this one there on its next read.
-    void queryClient.invalidateQueries({ queryKey: PRECEDENTS_QUERY_KEY });
-  };
 
   const settle = (next: Decision) => {
     queryClient.setQueryData(decisionQueryKey(id), { decision: next });
@@ -362,12 +323,6 @@ export function DecisionCard({
   const confirmed = () => {
     if (ui.confirming === null) return;
     void send(ui.confirming === OWN_WORDS ? { words: ui.words ?? "" } : { optionKey: ui.confirming }, true);
-  };
-
-  // The suggested precedent picked: its option as a tap on it; its words into the own-words box, sent by the owner.
-  const pickSuggestion = (choice: DecisionChoice) => {
-    if ("optionKey" in choice) choose(choice);
-    else setUi({ ...ui, words: choice.words, error: null });
   };
 
   const sendAsk = async () => {
@@ -415,22 +370,6 @@ export function DecisionCard({
         text: (text) => setAskUi({ ...askUi, text }),
         cancel: () => setAskUi({ ...ASK_UI_IDLE, delivery: askUi.delivery }),
         send: () => void sendAsk(),
-      }}
-      suggestion={suggestion}
-      onUseSuggestion={pickSuggestion}
-      precedent={precedent}
-      onPrecedent={{
-        open: () => {
-          if (decision !== null) setPrecedentUi({ ...PRECEDENT_UI_IDLE, form: precedentFormOf(decision) });
-        },
-        text: (text) => {
-          if (precedentUi.form !== null) setPrecedentUi({ ...precedentUi, form: { ...precedentUi.form, text } });
-        },
-        scope: (scope) => {
-          if (precedentUi.form !== null) setPrecedentUi({ ...precedentUi, form: { ...precedentUi.form, scope } });
-        },
-        cancel: () => setPrecedentUi({ ...PRECEDENT_UI_IDLE, saved: precedentUi.saved }),
-        save: () => void keepAsPrecedent(),
       }}
       text={card.text}
       join={join}
@@ -551,86 +490,10 @@ function AskBackButton({ label, onPress, styles, theme }: { label: string; onPre
   );
 }
 
-/** What the owner does with the Save as precedent form. */
-export interface PrecedentHandlers {
-  open: () => void;
-  text: (text: string) => void;
-  scope: (scope: PrecedentScopeChoice) => void;
-  cancel: () => void;
-  save: () => void;
-}
-
-/**
- * Save as precedent on an answered decision: the one button, then the form —
- * what saving does, the answer to keep (editable), this project or all, and
- * Cancel first — then the line saying it was saved or why not. Hook-free.
- */
-export function PrecedentOffer({ view, on, styles, theme }: { view: PrecedentOfferView; on: PrecedentHandlers; styles: Styles; theme: Theme }) {
-  const form = view.form;
-  return (
-    <View style={{ gap: 6 }}>
-      {view.offer === null ? null : (
-        <View style={styles.chipRow}>
-          <Button label={view.offer.label} kind="secondary" size="small" accessibilityLabel={view.offer.accessibilityLabel} onPress={on.open} styles={styles} />
-        </View>
-      )}
-      {form === null ? null : (
-        <View style={{ gap: 6 }}>
-          <Text style={styles.sectionTitle}>{form.title}</Text>
-          <Text style={[styles.body, { fontSize: 11 }]}>{form.body}</Text>
-          <TextInput
-            value={form.text}
-            onChangeText={on.text}
-            editable={!form.busy}
-            multiline
-            accessibilityLabel={form.textLabel}
-            placeholder="The answer to keep"
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={boxStyle(styles, theme)}
-          />
-          {form.textHint === null ? null : <ToneText tone="muted" style={{ fontSize: 11 }} styles={styles} theme={theme}>{form.textHint}</ToneText>}
-          <View accessibilityRole="radiogroup" style={styles.chipRow}>
-            {form.scopes.map((choice) => (
-              <Button
-                key={choice.scope}
-                label={choice.label}
-                kind={choice.selected ? "primary" : "secondary"}
-                size="small"
-                accessibilityRole="radio"
-                accessibilityLabel={choice.accessibilityLabel}
-                accessibilityState={{ selected: choice.selected, disabled: form.busy }}
-                disabled={form.busy}
-                onPress={() => on.scope(choice.scope)}
-                styles={styles}
-              />
-            ))}
-          </View>
-          <View style={styles.chipRow}>
-            {form.busy ? null : (
-              <Button label={form.cancelLabel} kind="secondary" size="small" accessibilityLabel={form.cancelLabel} onPress={on.cancel} styles={styles} />
-            )}
-            <Button
-              label={form.saveLabel}
-              kind="primary"
-              size="small"
-              accessibilityLabel={form.saveAccessibilityLabel}
-              accessibilityState={{ disabled: !form.saveEnabled }}
-              disabled={!form.saveEnabled}
-              onPress={on.save}
-              styles={styles}
-            />
-          </View>
-        </View>
-      )}
-      {view.status === null ? null : <ToneText tone={view.status.tone} styles={styles} theme={theme}>{view.status.text}</ToneText>}
-    </View>
-  );
-}
-
 /**
  * One option as the mockup draws it: a full-width row — the key letter in
  * mono, the label (wrapping), and at the right its mark ("Recommended",
- * "Main suggests", "Orchestrator suggests") in small capitals. The primary option is filled
+ * "Main suggests") in small capitals. The primary option is filled
  * with the accent; the others are outlined. Hook-free.
  *
  * On a phone (`compact`, the MobileInbox artboard) the label gets the whole
@@ -712,18 +575,13 @@ export function OptionRow({
   );
 }
 
-/** The held action's two buttons, as the mockup has them: Deny outlined, then Allow once filled. */
-const HELD_BUTTON = { paddingVertical: 8, paddingHorizontal: 16, borderRadius: 0 };
-
 /**
  * What a decision card draws, from its view, in the mockup's order: the
- * frame's meta line, title and body; the precedent suggestion; the in-place
- * confirmation with Cancel first, or the options as full-width rows (a held
- * action's Deny / Allow once as two buttons) and the Orchestrator's reason
- * under them; the own-words box; the conversation and the ask box; then one
- * row — Ask back, Own words…, Keep open / Close as answered for a decision
- * that needs confirmation — with Details at its right; on an answered one,
- * Save as precedent when `precedent` offers it. Hook-free.
+ * frame's meta line, title and body; the in-place confirmation with Cancel
+ * first, or the options as full-width rows and the Main's reason under them;
+ * the own-words box; the conversation and the ask box; then one row — Ask
+ * back, Own words…, Keep open / Close as answered for a decision that needs
+ * confirmation — with Details at its right. Hook-free.
  */
 export function DecisionCardBody({
   view,
@@ -739,10 +597,6 @@ export function DecisionCardBody({
   onCloseInChat,
   onAsk,
   askText = "",
-  suggestion = null,
-  onUseSuggestion,
-  precedent = null,
-  onPrecedent,
   text,
   join,
   styles,
@@ -764,12 +618,6 @@ export function DecisionCardBody({
   onAsk?: AskHandlers;
   /** The text in the Ask back box. */
   askText?: string;
-  /** The owner's precedent on an open decision's subject (`precedentSuggestionView`); null or absent when none. */
-  suggestion?: PrecedentSuggestionView | null;
-  onUseSuggestion?: (choice: DecisionChoice) => void;
-  /** Save as precedent (`precedentOfferView`); null or absent when the card offers none. */
-  precedent?: PrecedentOfferView | null;
-  onPrecedent?: PrecedentHandlers;
   text: string;
   /** Where the card sits in an Inbox group's joined stack; alone in a chat. */
   join?: CardJoin;
@@ -780,28 +628,6 @@ export function DecisionCardBody({
   const off = ui.busy;
   const actions: ReactNode[] = [];
   const footer: ReactNode[] = [];
-  if (suggestion !== null) {
-    const use = suggestion.use;
-    actions.push(
-      <View key="suggestion" style={{ gap: 6 }}>
-        <ToneText tone="info" style={{ fontSize: 13 }} styles={styles} theme={theme}>{suggestion.line}</ToneText>
-        {use === null || onUseSuggestion === undefined ? null : (
-          <View style={styles.chipRow}>
-            <Button
-              label={use.label}
-              kind="secondary"
-              size="small"
-              accessibilityLabel={use.accessibilityLabel}
-              accessibilityState={{ disabled: off }}
-              disabled={off}
-              onPress={() => onUseSuggestion(use.choice)}
-              styles={styles}
-            />
-          </View>
-        )}
-      </View>,
-    );
-  }
   if (view.confirm !== null) {
     actions.push(
       <ConfirmBlock
@@ -816,28 +642,7 @@ export function DecisionCardBody({
       />,
     );
   }
-  if (view.options.length > 0 && view.held) {
-    // Deny first, outlined; Allow once filled — the order the mockup draws.
-    const ordered = [...view.options].sort((a, b) => Number(a.primary) - Number(b.primary));
-    actions.push(
-      // On a phone a 2-column grid of equal buttons (the MobileInbox artboard).
-      <View key="options" style={{ flexDirection: "row", flexWrap: compact ? "nowrap" : "wrap", gap: 8 }}>
-        {ordered.map((option) => (
-          <Button
-            key={option.key}
-            label={option.label}
-            kind={option.primary ? "primary" : "secondary"}
-            accessibilityLabel={option.accessibilityLabel}
-            accessibilityState={{ disabled: off }}
-            disabled={off}
-            onPress={() => onChoose(option.key)}
-            style={[HELD_BUTTON, { opacity: off ? 0.5 : 1 }, ...(compact ? [{ flex: 1, minWidth: 0, paddingVertical: 10, paddingHorizontal: 12 }] : [])]}
-            styles={styles}
-          />
-        ))}
-      </View>,
-    );
-  } else if (view.options.length > 0) {
+  if (view.options.length > 0) {
     actions.push(
       <View key="options" style={{ gap: 6 }}>
         {view.options.map((option) => (
@@ -927,9 +732,6 @@ export function DecisionCardBody({
         styles={styles}
       />,
     );
-  }
-  if (precedent !== null && onPrecedent !== undefined) {
-    actions.push(<PrecedentOffer key="precedent" view={precedent} on={onPrecedent} styles={styles} theme={theme} />);
   }
   return (
     <CardFrame

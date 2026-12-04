@@ -25,7 +25,6 @@ import { appendRecord, clearTraceStoreCache } from "../plugin/server/trace-store
 import { collectTurn } from "../plugin/server/collector";
 import { bmAgentsOf } from "../plugin/server/paseo-directory";
 import { soleWorkerOfRequest } from "../plugin/server/decision-delivery";
-import { workingAgents } from "../plugin/server/orchestrator-tool-context";
 import { CLEANUP_DELETES } from "../plugin/server/setup-machine";
 import { createMissionRoster } from "../plugin/server/mission-roster";
 import { checkBlocks } from "../plugin/shared/bm-format";
@@ -436,18 +435,6 @@ describe("every label-trusting site reads knownRequestIdOf (design §16.4)", () 
     expect(await soleWorkerOfRequest({ workspaceId: WS, requestId: "req-20261003T090000Z", home }, paseoWith(agents) as never)).toBeNull();
   });
 
-  it("the Orchestrator's tool scope", async () => {
-    const home = dataFolder();
-    bind(home, "mgr-bound");
-    process.env["PASEO_BM_HOME"] = home;
-    try {
-      const working = await workingAgents(paseoWith(agents) as never);
-      expect(Object.fromEntries(working.map((agent) => [agent.id, agent.requestIdLabel]))).toEqual({ "wrk-hand": "req-20261003T080000Z", "wrk-bound": null });
-    } finally {
-      delete process.env["PASEO_BM_HOME"];
-    }
-  });
-
   it("no server module reads the label but through it, except where it only compares or writes", () => {
     const dir = fileURLToPath(new URL("../plugin/server", import.meta.url));
     const direct = /labels\??\.?\[\s*["']bm\.requestId["']\s*\]|labels\[REQUEST_ID_LABEL\]|labels\?\.\[REQUEST_ID_LABEL\]/;
@@ -456,10 +443,11 @@ describe("every label-trusting site reads knownRequestIdOf (design §16.4)", () 
       .filter((name) => direct.test(readFileSync(join(dir, name), "utf8")))
       .sort();
     // The registry itself; the collector's raw read, handed to knownRequestIdOf in the same function;
-    // a replacement Reviewer's and a handoff successor's match against what the plugin recorded;
-    // a late-settled creation's match against the pending binding the plugin issued (creation-settle.ts).
-    expect(readers).toEqual(["collector.ts", "creation-settle.ts", "fallback-reviewer.ts", "handoff.ts", "request-registry.ts"]);
-    for (const site of ["paseo-directory.ts", "orchestrator-tool-context.ts", "fallback-state.ts", "action-boundary.ts", "collector.ts"]) {
+    // a replacement Reviewer's match against what the plugin recorded (the handoff successor's went with the
+    // handoff, ADR-053 decision 6); a late-settled creation's match against the pending binding the plugin issued
+    // (creation-settle.ts). The in-turn rollover check reads it through knownRequestIdOf (rollover.ts).
+    expect(readers).toEqual(["collector.ts", "creation-settle.ts", "fallback-reviewer.ts", "request-registry.ts"]);
+    for (const site of ["paseo-directory.ts", "fallback-state.ts", "collector.ts"]) {
       expect(readFileSync(join(dir, site), "utf8"), site).toContain("knownRequestIdOf(");
     }
     for (const site of ["decision-delivery.ts", "decision-materialiser.ts", "format-check.ts", "traces.ts"]) {

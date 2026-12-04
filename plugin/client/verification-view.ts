@@ -1,7 +1,7 @@
 /**
  * How a request's finish reads to the owner (autonomy design §C.2, §C.3, §C.6;
- * REQ-130): Work's stage bar and evidence lines (`work-model.ts`) and the
- * finished card (`chat-card-frame.ts`) share these words.
+ * REQ-130): the words of the finished card (`chat-card-frame.ts`); the
+ * stage bar of the retired Projects screen used them too.
  *
  * - A request whose latest report is `finished`, whose code changed and whose
  *   named checks are not all detected or reused is **finished-unverified**: "Done —

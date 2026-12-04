@@ -9,7 +9,9 @@
  * - **lane n ≥ 2:** the files of `<base>...<branch>` (since it left the
  *   mission branch) and its uncommitted files.
  *
- * Read with read-only git, at the governor's pass. For each pair of lanes in
+ * Read with read-only git, at the minute pass over the mission lines
+ * (`line-pass.ts`, from the stall watcher's `beforePass`; the retired
+ * governor's pass ran it before, ADR-053 decision 1). For each pair of lanes in
  * use of one repo that share files, the Main gets one `BM-SIGNAL overlap` on
  * its channel. It is said again only when the shared files grow: the files
  * already told are kept on the higher lane (`overlapTold`). Never throws.

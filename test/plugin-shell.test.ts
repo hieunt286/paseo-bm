@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { andChainOf, brActions, commandSegments, normalisedCommand, shellFailureOf, shellSucceeded } from "../plugin/shared/shell";
+import { andChainOf, brActions, commandSegments, comparedWordsOf, normalisedCommand, shellSucceeded } from "../plugin/shared/shell";
 
 /**
  * The one reader of `br` commands, shared by the bead counts (traces.ts) and
- * the workflow table (workflow-steps.ts). Every case is a line seen in the
- * WP-214 acceptance run.
+ * every other reader of a `br` line. Every case is a line seen in the WP-214
+ * acceptance run.
  */
 describe("command segments", () => {
   it("does not split inside quotes", () => {
@@ -64,15 +64,6 @@ describe("comparing and judging a command (autonomy design §C.6)", () => {
     expect(normalisedCommand("  npm   test\n -- -t x ")).toBe("npm test -- -t x");
   });
 
-  it("keeps the Worker watch's failure reading (moved from worker-watch.ts)", () => {
-    expect(shellFailureOf("completed", 3)).toBe(3);
-    expect(shellFailureOf("failed", undefined)).toBe("failed");
-    expect(shellFailureOf("error", null)).toBe("failed");
-    expect(shellFailureOf("failed", 0)).toBe("failed");
-    expect(shellFailureOf("completed", 0)).toBeNull();
-    expect(shellFailureOf(null, undefined)).toBeNull();
-  });
-
   it("lets an exit code decide success, and the status only without one", () => {
     expect(shellSucceeded("completed", undefined)).toBe(true); // Claude
     expect(shellSucceeded("failed", undefined)).toBe(false); // Claude
@@ -95,10 +86,50 @@ describe("a line joined only by &&", () => {
     expect(andChainOf("npm test &>/dev/null")).toEqual(["npm test &>/dev/null"]);
   });
 
-  it.each(["npm test | tail -5", "npm test; echo done", "npm test || true", "npm test & wait", "npm run build\nnpm test", "npm test |& tail", "npm test &&", "&& npm test"])(
+  it("reads a redirection as no join, noclobber's >| included (ADR-052 decision 3)", () => {
+    expect(andChainOf("npm test 2>&1")).toEqual(["npm test 2>&1"]);
+    expect(andChainOf("npx vitest run x.test.ts >/tmp/out.txt")).toEqual(["npx vitest run x.test.ts >/tmp/out.txt"]);
+    expect(andChainOf("npm test >&2 && npm run lint &>>log")).toEqual(["npm test >&2", "npm run lint &>>log"]);
+    expect(andChainOf("npm test >| log 2>&1")).toEqual(["npm test >| log 2>&1"]);
+    expect(andChainOf("npm test < /dev/null")).toEqual(["npm test < /dev/null"]);
+  });
+
+  it.each(["npm test | tail -5", "npm test; echo done", "npm test || true", "npm test & wait", "npm run build\nnpm test", "npm test |& tail", "npm test &&", "&& npm test", "npm test 2>&1 | tail -5", "npm test > log 2>&1 &", "npm test >log&", "npm test >| log | tail"])(
     "is null for %o, whose status is not every part's",
     (line) => {
       expect(andChainOf(line)).toBeNull();
     },
   );
+});
+
+describe("the words a named check is compared by (ADR-052 decision 3)", () => {
+  it("splits at white space outside quotes, quoted parts kept as written", () => {
+    expect(comparedWordsOf("  npm   test --  -t x ")).toEqual(["npm", "test", "--", "-t", "x"]);
+    expect(comparedWordsOf('npm test -- -t "a;  b" \'c d\'')).toEqual(["npm", "test", "--", "-t", '"a; b"', "'c d'"]);
+  });
+
+  it.each([
+    ["npm test > log 2>&1", ["npm", "test"]],
+    ["npm test 2>&1", ["npm", "test"]],
+    ["npx vitest run x.test.ts >/tmp/out.txt", ["npx", "vitest", "run", "x.test.ts"]],
+    ["npm test >> log", ["npm", "test"]],
+    ["npm test 2> err.log", ["npm", "test"]],
+    ["npm test &> log", ["npm", "test"]],
+    ["npm test &>>log", ["npm", "test"]],
+    ["npm test >& log", ["npm", "test"]],
+    ["npm test >&2", ["npm", "test"]],
+    ["npm test 1>/dev/null 2>&-", ["npm", "test"]],
+    ["npm test >| log", ["npm", "test"]],
+    ["npm test < /dev/null", ["npm", "test"]],
+    ["cat <<< 'x' file", ["cat", "file"]],
+    ['npm test > "my log.txt" -- -t x', ["npm", "test", "--", "-t", "x"]],
+  ] satisfies Array<[string, string[]]>)("leaves out each redirection with its target: %o", (command, words) => {
+    expect(comparedWordsOf(command)).toEqual(words);
+  });
+
+  it("keeps a word before a redirection, and digits only when they are a word of their own", () => {
+    expect(comparedWordsOf("vitest run a2>out")).toEqual(["vitest", "run", "a2"]);
+    expect(comparedWordsOf("node -e 1 2 >out")).toEqual(["node", "-e", "1", "2"]);
+    expect(comparedWordsOf('echo ">" x')).toEqual(["echo", '">"', "x"]);
+  });
 });

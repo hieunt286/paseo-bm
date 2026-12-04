@@ -1,8 +1,8 @@
 /**
  * The destructive flows over request history: delete and reassign
- * (WP-211.2.2; REQ-054, REQ-055b, REQ-057d). Work's project page offers them
- * for one request (its Details) and for a closed workspace (its Requests tab);
- * Settings → Data offers them per workspace with history.
+ * (WP-211.2.2; REQ-054, REQ-055b, REQ-057d). Settings → Data offers them per
+ * workspace with history; the per-request delete left with the Projects
+ * screen (ADR-053 decision 8).
  *
  * These live in their own file because they are the only irreversible thing the
  * plugin's screens can do, and they have their own review and evidence boundary.
@@ -36,8 +36,6 @@ export interface TraceActionsProps {
   compact: boolean;
   styles: ReturnType<typeof dashboardStyles>;
   workspaceId: string;
-  scope: "workspace" | "trace";
-  traceId?: string;
   /** Reassignment is only offered for a workspace Paseo no longer lists. */
   workspaceState?: WorkspaceState;
   onDone: () => void;
@@ -48,8 +46,6 @@ export function TraceActions({
   compact,
   styles,
   workspaceId,
-  scope,
-  traceId,
   workspaceState,
   onDone,
 }: TraceActionsProps) {
@@ -136,46 +132,28 @@ export function TraceActions({
 
       {described === null ? (
         <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
-          {scope === "trace" && traceId !== undefined ? (
-            <Button
-              label="Delete this request's history"
-              kind="danger"
-              accessibilityLabel="Delete the recorded history of this request"
-              accessibilityState={{ disabled: busy }}
-              disabled={busy}
-              onPress={() => {
-                void preview({ traceId });
-              }}
-              styles={styles}
-            />
-          ) : null}
-
-          {scope === "workspace" ? (
-            <>
-              <Button
-                label={`Delete traces older than ${OLDER_THAN_DAYS} days`}
-                kind="danger"
-                accessibilityLabel={`Delete traces older than ${OLDER_THAN_DAYS} days`}
-                accessibilityState={{ disabled: busy }}
-                disabled={busy}
-                onPress={() => {
-                  void preview({ before: olderThanCutoff(new Date()) });
-                }}
-                styles={styles}
-              />
-              <Button
-                label="Delete all traces here"
-                kind="danger"
-                accessibilityLabel="Delete every trace of this workspace"
-                accessibilityState={{ disabled: busy }}
-                disabled={busy}
-                onPress={() => {
-                  void preview({ allOfWorkspace: true });
-                }}
-                styles={styles}
-              />
-            </>
-          ) : null}
+          <Button
+            label={`Delete traces older than ${OLDER_THAN_DAYS} days`}
+            kind="danger"
+            accessibilityLabel={`Delete traces older than ${OLDER_THAN_DAYS} days`}
+            accessibilityState={{ disabled: busy }}
+            disabled={busy}
+            onPress={() => {
+              void preview({ before: olderThanCutoff(new Date()) });
+            }}
+            styles={styles}
+          />
+          <Button
+            label="Delete all traces here"
+            kind="danger"
+            accessibilityLabel="Delete every trace of this workspace"
+            accessibilityState={{ disabled: busy }}
+            disabled={busy}
+            onPress={() => {
+              void preview({ allOfWorkspace: true });
+            }}
+            styles={styles}
+          />
 
           {busy ? <ActivityIndicator color={styles.spinner.color} /> : null}
         </View>
@@ -215,7 +193,7 @@ export function TraceActions({
       )}
 
       {/* Reassignment: only for a workspace Paseo no longer lists (REQ-057d). */}
-      {described === null && scope === "workspace" && workspaceState === "orphaned" ? (
+      {described === null && workspaceState === "orphaned" ? (
         <View style={{ gap: 6 }}>
           <Text style={styles.body}>
             Move these traces onto a workspace that exists. They keep the workspace they were

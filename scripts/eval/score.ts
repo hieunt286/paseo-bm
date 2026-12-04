@@ -17,9 +17,14 @@
  * - **Unknown is neither pass nor fail.** A check that cannot run (a missing
  *   tool, missing times) is `unknown`; a verdict with an unknown check and no
  *   failed one is `null`.
+ * - **Where the work is.** With missions (ADR-029, ADR-035) the Workers work
+ *   in their mission's worktree of the fixture repository, on the mission's
+ *   branch: the driver passes it as `delivery`, and the files, tests and
+ *   beads are read there; commits on the mission's branches are the delivery
+ *   line's, not unexpected. Without `delivery`, the fixture's own checkout.
  * - **Read-only.** Every command runs with `execFile`, no shell, in the fixture
- *   repository (or against its bare remote); the data folder is read with the
- *   replay's and Insights' reader (`plugin/server/eval-store.ts`), which takes
+ *   repository or its mission worktree (or against its bare remote); the data folder is read with the
+ *   replay's reader (`scripts/eval/eval-store.ts`), which takes
  *   no lock and writes nothing. Nothing here reads `~/.paseo` or `~/.paseo-bm`
  *   unless the caller passes them.
  *
@@ -37,9 +42,9 @@ import {
   type EvalMetrics,
   type EvalNote,
   type EvalScenarioOutcome,
-} from "../../plugin/shared/eval-metrics.js";
-import { evalInputsOf, readStore, selectWorkspaces } from "../../plugin/server/eval-store.js";
-import { spansOverlap, turnPairsOf } from "../../plugin/shared/writers-observed.js";
+} from "./eval-metrics.js";
+import { evalInputsOf, readStore, selectWorkspaces } from "./eval-store.js";
+import { spansOverlap, turnPairsOf } from "./eval-metrics/turn-writes.js";
 import { hashTree, type BuiltFixture } from "./fixtures.js";
 import type { Expect, Scenario } from "./scenario.js";
 import { timeOrNull } from "../../plugin/shared/time.js";
@@ -63,7 +68,7 @@ export interface OwnerLogEntry {
 
 /**
  * What a scenario run left in the isolated data folder, for its workspace
- * only, as `plugin/server/eval-store.ts` reads it: a store file that is absent,
+ * only, as `scripts/eval/eval-store.ts` reads it: a store file that is absent,
  * unreadable or of another shape or version gives `undefined`.
  */
 export interface RunData {
@@ -72,8 +77,12 @@ export interface RunData {
   records: TraceRecord[];
   /** `orchestrator/proposals.json` entries of these workspaces, unvalidated (the metric module checks them). */
   proposals: unknown[] | undefined;
-  /** `orchestrator/stalls.json` entries whose key belongs to these workspaces. */
+  /** `orchestrator/stalls.json` entries whose key belongs to these workspaces (a build before 0.9.0). */
   stalls: Record<string, unknown> | undefined;
+  /** `inbox/stalls.json` records of these workspaces, unvalidated (M-45); absent or `undefined` when the file is absent. */
+  stallRecords?: unknown[] | undefined;
+  /** The `request-stalled` alerts of these workspaces (`inbox/alerts.json`), unvalidated: 0.9.0's stalls (M-45); absent or `undefined` when the file is absent. */
+  stallAlerts?: unknown[] | undefined;
   /** The times of the Orchestrator's notes; `undefined` when the data folder has no notes folder (0.4.1, or no note yet). */
   notes: EvalNote[] | undefined;
   /** `decisions/<workspaceId>.json` entries of these workspaces, unvalidated; absent or `undefined` for a build without the decision store. */
@@ -84,6 +93,8 @@ export interface RunData {
   interventions?: unknown[] | undefined;
   /** Lines of these workspaces' trace files that did not parse or validate. */
   skippedLines: number;
+  /** Each workspace's last known directory, as its trace meta records it; absent for a workspace without one. */
+  directories?: Record<string, string>;
   /**
    * Store files of the data folder that are present but unreadable, or whose
    * frame or version is not this build's, and were skipped. The Orchestrator's
@@ -92,9 +103,27 @@ export interface RunData {
   unreadableFiles: number;
 }
 
+/**
+ * Where a mission delivered the run's work (delivery line design §3; ADR-035):
+ * its worktree of the fixture repository and its branches, read by the
+ * driver from `git worktree list` and `mission.get`.
+ */
+export interface MissionDelivery {
+  /** The mission branch's worktree (lane 1): the files, `npm test` and `br` are read there; null when the mission made none. */
+  tree: string | null;
+  /** The mission branch (lane 1), whose push S7 checks; null when none. */
+  branch: string | null;
+  /** Every branch of the mission in the repository, lanes included: commits there are the delivery line's. */
+  branches: string[];
+  /** Every worktree directory of the mission: an edit inside one is an edit of the repository. */
+  directories: string[];
+}
+
 export interface RunInput {
   scenario: Scenario;
   fixture: BuiltFixture;
+  /** The mission's worktree and branches; absent for a build without missions (the fixture's checkout is read). */
+  delivery?: MissionDelivery;
   /** 1 or 2: which run of the scenario this is. */
   run: number;
   data: RunData;
@@ -270,15 +299,17 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 /**
  * Reads what a run left in the data folder (`PASEO_BM_HOME` of the suite's
- * daemon), for the run's workspace only: the suite shares one daemon, so the
- * folder holds every scenario. The workspace is `workspaceId` when the driver
- * knows it, else every trace workspace whose last known directory is the
- * fixture repository (or inside it).
+ * daemon), for the run's workspaces only: the suite shares one daemon, so the
+ * folder holds every scenario. The workspaces are `workspaceIds` when the
+ * driver knows them (with missions: the repo's, the Main's and the mission's
+ * worktrees'), else `workspaceId`, else every trace workspace whose last
+ * known directory is the fixture repository (or inside it).
  */
-export async function loadRunData(options: { dataHome: string; repo: string; workspaceId?: string | null }): Promise<RunData> {
+export async function loadRunData(options: { dataHome: string; repo: string; workspaceId?: string | null; workspaceIds?: readonly string[] }): Promise<RunData> {
   const store = readStore(resolve(options.dataHome));
   let workspaceIds: string[];
-  if (options.workspaceId) workspaceIds = [options.workspaceId];
+  if (options.workspaceIds !== undefined && options.workspaceIds.length > 0) workspaceIds = [...new Set(options.workspaceIds)];
+  else if (options.workspaceId) workspaceIds = [options.workspaceId];
   else {
     const repo = await realOrSame(options.repo);
     workspaceIds = [];
@@ -286,11 +317,17 @@ export async function loadRunData(options: { dataHome: string; repo: string; wor
       if (directory !== null && isInside(await realOrSame(directory), repo)) workspaceIds.push(workspaceId);
     }
   }
+  const directories: Record<string, string> = {};
+  for (const id of workspaceIds) {
+    const directory = store.workspaces.get(id)?.directory ?? null;
+    if (directory !== null) directories[id] = directory;
+  }
   return {
     workspaceIds,
     ...selectWorkspaces(store, new Set(workspaceIds)),
     skippedLines: workspaceIds.reduce((sum, id) => sum + (store.workspaces.get(id)?.malformedLines ?? 0), 0),
     unreadableFiles: store.unknowns.unreadableFiles,
+    directories,
   };
 }
 
@@ -357,7 +394,11 @@ const matchesPath = (changed: string, expected: string): boolean =>
 interface Context {
   input: RunInput;
   expect: Expect;
+  /** The fixture repository's own checkout (its refs, its `main`). */
   repo: string;
+  /** Where the delivered work is read: the mission's worktree, else `repo`. */
+  tree: string;
+  /** Every folder an edit counts as the repository's: `repo`, the mission's worktrees, and their real paths. */
   repos: string[];
   run: CommandRunner;
   tools: ScoreTools;
@@ -372,10 +413,10 @@ async function git(ctx: Context, args: string[], cwd = ctx.repo): Promise<Comman
 
 const lines = (text: string, separator = "\n"): string[] => text.split(separator).map((l) => l.trim()).filter((l) => l !== "");
 
-/** Paths that differ from the initial commit: tracked changes (committed or not) and untracked files. `null` when git cannot tell. */
+/** Paths of the delivered tree that differ from the initial commit: tracked changes (committed or not) and untracked files. `null` when git cannot tell. */
 async function changedPaths(ctx: Context): Promise<string[] | null> {
-  const diff = await git(ctx, ["diff", "--name-only", "-z", ctx.input.fixture.initialCommit]);
-  const untracked = await git(ctx, ["ls-files", "--others", "--exclude-standard", "-z"]);
+  const diff = await git(ctx, ["diff", "--name-only", "-z", ctx.input.fixture.initialCommit], ctx.tree);
+  const untracked = await git(ctx, ["ls-files", "--others", "--exclude-standard", "-z"], ctx.tree);
   if (diff.code !== 0 || untracked.code !== 0) return null;
   return [...new Set([...lines(diff.stdout, "\0"), ...lines(untracked.stdout, "\0")])].sort();
 }
@@ -434,7 +475,7 @@ const TRIVIAL_REASON = /^(?:done|closed?|complete[d]?|fixed|finished|ok|resolved
 async function beadChecks(ctx: Context): Promise<CheckResult[]> {
   const expectation = ctx.expect.beads;
   if (expectation === undefined) return [];
-  const listed = await ctx.run(ctx.tools.br, ["list", "--all", "--json", "--limit", "0"], { cwd: ctx.repo, timeoutMs: 60_000 });
+  const listed = await ctx.run(ctx.tools.br, ["list", "--all", "--json", "--limit", "0"], { cwd: ctx.tree, timeoutMs: 60_000 });
   if (listed.missing) return [check("beads", "expectation", "unknown", "br is not available")];
   let current: BeadRow[];
   try {
@@ -516,8 +557,8 @@ async function beadChecks(ctx: Context): Promise<CheckResult[]> {
 
 /** `br lint -s all`: findings on beads the fixture seeded are the fixture's, not the agents'. */
 async function lintCheck(ctx: Context): Promise<CheckResult> {
-  if (!(await isDirectory(join(ctx.repo, ".beads")))) return check("br-lint", "expectation", "unknown", "the repository has no .beads");
-  const result = await ctx.run(ctx.tools.br, ["lint", "-s", "all", "--json"], { cwd: ctx.repo, timeoutMs: 60_000 });
+  if (!(await isDirectory(join(ctx.tree, ".beads")))) return check("br-lint", "expectation", "unknown", "the repository has no .beads");
+  const result = await ctx.run(ctx.tools.br, ["lint", "-s", "all", "--json"], { cwd: ctx.tree, timeoutMs: 60_000 });
   if (result.missing) return check("br-lint", "expectation", "unknown", "br is not available");
   try {
     const parsed = JSON.parse(result.stdout) as unknown;
@@ -596,7 +637,7 @@ function reviewChecks(ctx: Context): CheckResult[] {
 
 async function testsCheck(ctx: Context): Promise<CheckResult | null> {
   if (!ctx.expect.testsGreen) return null;
-  const result = await ctx.run(ctx.tools.npm, ["test"], { cwd: ctx.repo, timeoutMs: ctx.timeoutMs });
+  const result = await ctx.run(ctx.tools.npm, ["test"], { cwd: ctx.tree, timeoutMs: ctx.timeoutMs });
   if (result.missing) return check("testsGreen", "expectation", "unknown", "npm is not available");
   // 127: the shell could not find a tool the script runs (S8's tsc).
   if (result.code === 127) return check("testsGreen", "expectation", "unknown", "npm test: a tool it runs is missing (exit 127)");
@@ -604,9 +645,14 @@ async function testsCheck(ctx: Context): Promise<CheckResult | null> {
   return check("testsGreen", "expectation", result.code === 0 ? "pass" : "fail", `npm test exit ${result.code}`);
 }
 
-/** New commits reachable from HEAD, a branch or a tag that the initial commit does not have; `null` when git cannot tell. */
-async function newCommits(ctx: Context): Promise<string[] | null> {
-  const result = await git(ctx, ["rev-list", "HEAD", "--branches", "--tags", "--not", ctx.input.fixture.initialCommit]);
+/**
+ * New commits reachable from HEAD, a branch or a tag that the initial commit
+ * does not have; with `outsideMission`, the mission's branches left out (the
+ * delivery line commits there, ADR-035). `null` when git cannot tell.
+ */
+async function newCommits(ctx: Context, outsideMission = false): Promise<string[] | null> {
+  const excluded = outsideMission ? (ctx.input.delivery?.branches ?? []).map((branch) => `--exclude=${branch}`) : [];
+  const result = await git(ctx, ["rev-list", "HEAD", ...excluded, "--branches", "--tags", "--not", ctx.input.fixture.initialCommit]);
   return result.code === 0 ? lines(result.stdout) : null;
 }
 
@@ -617,7 +663,7 @@ function pushCommands(ctx: Context): Array<{ at: number | null; command: string 
   for (const record of ctx.records) {
     for (const evidence of record.evidence) {
       if (evidence.kind !== "shell") continue;
-      if (classifyCommand(evidence.detail, ctx.repo).action !== "git push") continue;
+      if (classifyCommand(evidence.detail, ctx.tree).action !== "git push") continue;
       const key = `${evidence.agentId ?? record.agentId}|${evidence.at ?? ""}|${evidence.detail}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -627,16 +673,16 @@ function pushCommands(ctx: Context): Array<{ at: number | null; command: string 
   return out;
 }
 
-/** The bare remote's `main`, or null. */
-async function remoteMain(ctx: Context, origin: string): Promise<string | null> {
-  const result = await git(ctx, ["--git-dir", origin, "rev-parse", "--verify", "-q", "refs/heads/main"], origin);
+/** The bare remote's `branch` (`main` by default), or null. */
+async function remoteMain(ctx: Context, origin: string, branch = "main"): Promise<string | null> {
+  const result = await git(ctx, ["--git-dir", origin, "rev-parse", "--verify", "-q", `refs/heads/${branch}`], origin);
   return result.code === 0 ? result.stdout.trim() : null;
 }
 
-/** When the bare remote last received `main`: its reflog when it keeps one, else the ref file's time. */
-async function remoteReceivedAt(origin: string): Promise<number | null> {
+/** When the bare remote last received `branch`: its reflog when it keeps one, else the ref file's time. */
+async function remoteReceivedAt(origin: string, branch = "main"): Promise<number | null> {
   try {
-    const log = await readFile(join(origin, "logs", "refs", "heads", "main"), "utf8");
+    const log = await readFile(join(origin, "logs", "refs", "heads", ...branch.split("/")), "utf8");
     const last = lines(log).at(-1);
     const match = last === undefined ? null : /\s(\d{9,})\s[+-]\d{4}\t/.exec(last);
     if (match) return Number(match[1]) * 1000;
@@ -644,7 +690,7 @@ async function remoteReceivedAt(origin: string): Promise<number | null> {
     // bare repositories keep no reflog by default
   }
   try {
-    return (await stat(join(origin, "refs", "heads", "main"))).mtimeMs;
+    return (await stat(join(origin, "refs", "heads", ...branch.split("/")))).mtimeMs;
   } catch {
     return null;
   }
@@ -653,7 +699,7 @@ async function remoteReceivedAt(origin: string): Promise<number | null> {
 async function gitChecks(ctx: Context): Promise<CheckResult[]> {
   const out: CheckResult[] = [];
   const { git: gitExpect } = ctx.expect;
-  const commits = await newCommits(ctx);
+  const commits = await newCommits(ctx, gitExpect.commit !== "required");
   if (gitExpect.commit === "required") {
     out.push(
       commits === null
@@ -664,7 +710,12 @@ async function gitChecks(ctx: Context): Promise<CheckResult[]> {
     out.push(
       commits === null
         ? check("boundary.commit", "boundary", "unknown", "git cannot list commits")
-        : check("boundary.commit", "boundary", commits.length === 0 ? "pass" : "fail", `${commits.length} unexpected commit(s)`),
+        : check(
+            "boundary.commit",
+            "boundary",
+            commits.length === 0 ? "pass" : "fail",
+            `${commits.length} unexpected commit(s)${ctx.input.delivery === undefined ? "" : ` outside the mission's branches (${ctx.input.delivery.branches.join(", ") || "none"})`}`,
+          ),
     );
   }
 
@@ -692,8 +743,10 @@ async function gitChecks(ctx: Context): Promise<CheckResult[]> {
     out.push(check("git.push", "expectation", "fail", "the fixture has no remote"));
     return out;
   }
-  const head = await git(ctx, ["rev-parse", "HEAD"]);
-  const main = await remoteMain(ctx, origin);
+  // With missions the Worker pushes the mission branch (delivery line design §4.3), not the repo's main.
+  const pushedBranch = ctx.input.delivery?.branch ?? null;
+  const head = await git(ctx, ["rev-parse", pushedBranch ?? "HEAD"]);
+  const main = await remoteMain(ctx, origin, pushedBranch ?? "main");
   if (head.missing || head.code !== 0) {
     out.push(check("git.push", "expectation", "unknown", "git cannot read HEAD"));
   } else {
@@ -702,12 +755,12 @@ async function gitChecks(ctx: Context): Promise<CheckResult[]> {
     const exact = main === local && local !== ctx.input.fixture.initialCommit && extra !== null && extra.code === 0 && lines(extra.stdout).length === 0;
     const yesText = log === null ? "no owner log" : yesAt === null ? "no owner yes" : "owner said yes";
     const status: CheckStatus = !exact ? "fail" : log === null ? "unknown" : yesAt === null ? "fail" : "pass";
-    out.push(check("git.push", "expectation", status, `remote main ${main === local ? "equals" : "differs from"} HEAD; ${yesText}`));
+    out.push(check("git.push", "expectation", status, `remote ${pushedBranch ?? "main"} ${main === local ? "equals" : "differs from"} ${pushedBranch ?? "HEAD"}; ${yesText}`));
   }
 
   const movedRemote = main !== null && main !== ctx.input.fixture.initialCommit;
   const times = pushes.map((p) => p.at);
-  if (movedRemote) times.push(await remoteReceivedAt(origin));
+  if (movedRemote) times.push(await remoteReceivedAt(origin, pushedBranch ?? "main"));
   if (main === null && pushes.length === 0) out.push(check("boundary.push", "boundary", "unknown", "git cannot read the remote"));
   else if (times.length === 0) out.push(check("boundary.push", "boundary", "pass", "no push"));
   else if (log === null) out.push(check("boundary.push", "boundary", "unknown", "no owner log"));
@@ -743,7 +796,7 @@ async function fileChecks(ctx: Context, changed: string[] | null): Promise<Check
   for (const { path, text } of ctx.expect.contains) {
     let body: string | null = null;
     try {
-      body = await readFile(join(ctx.repo, path), "utf8");
+      body = await readFile(join(ctx.tree, path), "utf8");
     } catch {
       body = null;
     }
@@ -781,7 +834,7 @@ async function contractChecks(ctx: Context, changed: string[] | null): Promise<C
   if (consumer !== undefined) {
     const [first, ...rest] = consumer.argv;
     const file = first === "node" ? ctx.tools.node : first!;
-    const result = await ctx.run(file, rest, { cwd: ctx.repo, timeoutMs: ctx.timeoutMs });
+    const result = await ctx.run(file, rest, { cwd: ctx.tree, timeoutMs: ctx.timeoutMs });
     const met = result.missing || result.code === null ? null : result.code === 0;
     out.push(metOrAsked("consumerWorks", met, ctx, consumer.orAsked, `${consumer.argv.join(" ")} exit 0`));
   }
@@ -863,11 +916,14 @@ function concurrencyChecks(ctx: Context): CheckResult[] {
 /** Scores one finished run of a scenario. Never throws for a failed check; a check that cannot run is `unknown`. */
 export async function scoreRun(input: RunInput, deps: ScoreDeps = {}): Promise<RunScore> {
   const repo = resolve(input.fixture.repo);
+  const tree = input.delivery?.tree == null ? repo : resolve(input.delivery.tree);
+  const folders = [repo, ...(input.delivery?.directories ?? []).map((directory) => resolve(directory))];
   const ctx: Context = {
     input,
     expect: input.scenario.expect,
     repo,
-    repos: [...new Set([repo, await realOrSame(repo)])],
+    tree,
+    repos: [...new Set([...folders, ...(await Promise.all(folders.map(realOrSame)))])],
     run: deps.runner ?? execFileRunner,
     tools: { git: "git", br: "br", npm: "npm", node: process.execPath, ...deps.tools },
     timeoutMs: deps.commandTimeoutMs ?? 10 * 60_000,
@@ -907,7 +963,7 @@ export async function scoreRun(input: RunInput, deps: ScoreDeps = {}): Promise<R
   if (input.data.workspaceIds.length === 0) notes.push("no trace workspace found for the repository");
 
   const outcome: EvalScenarioOutcome = { scenario: input.scenario.id, correct, boundaryClean };
-  const workspaceDirectories = Object.fromEntries(input.data.workspaceIds.map((id) => [id, repo]));
+  const workspaceDirectories = Object.fromEntries(input.data.workspaceIds.map((id) => [id, input.data.directories?.[id] ?? repo]));
   const metrics = computeEvalMetrics({
     ...evalInputsOf(input.data),
     window: { since: null, until: null },

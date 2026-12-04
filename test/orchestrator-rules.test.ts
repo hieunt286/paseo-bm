@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { EXCERPT_MAX_CHARS, excerptOf, flagsOf, isProcessDocumentPath, type Flag, type RuleFacts } from "../plugin/shared/orchestrator-rules";
-import * as rules from "../plugin/shared/orchestrator-rules";
-import { RULE_IDS, type RuleId } from "../plugin/shared/orchestrator";
-import type { RuleInput, RuleMessage } from "../plugin/shared/rule-input";
+import { isProcessDocumentPath } from "../scripts/eval/eval-metrics/legacy-records";
+import { EXCERPT_MAX_CHARS, excerptOf, flagsOf, type Flag, type RuleFacts, type RuleInput, type RuleMessage } from "../plugin/shared/review-cap";
+import * as rules from "../plugin/shared/review-cap";
 import {
   MANAGER,
   REVIEWER,
@@ -26,7 +25,7 @@ import {
  * their figures are the replay's (`test/eval-metrics.test.ts`).
  */
 
-const only = (input: RuleInput, facts: RuleFacts, rule: RuleId): Flag | undefined =>
+const only = (input: RuleInput, facts: RuleFacts, rule: Flag["rule"]): Flag | undefined =>
   flagsOf(input, facts).find((flag) => flag.rule === rule);
 
 /** The clean request with some fields of its input replaced. */
@@ -45,11 +44,10 @@ const message = (overrides: Partial<RuleMessage> & Pick<RuleMessage, "at" | "tex
 
 describe("the retired rules (autonomy design §B.9)", () => {
   it("leaves review.over-budget alone in the catalogue", () => {
-    expect(RULE_IDS).toEqual(["review.over-budget"]);
-    // Their helpers went with them; the process-document test stays for the Worker watch and the replay.
-    // reviewCapOf, REVIEW_MILESTONES_MAX and overReviewCap: the one cap the review tools, this rule, the stall reason,
-    // the Manager's notice and the governor share (delivery line design §5.3).
-    expect(Object.keys(rules).sort()).toEqual(["EXCERPT_MAX_CHARS", "REVIEW_MILESTONES_MAX", "excerptOf", "flagsOf", "isProcessDocumentPath", "overReviewCap", "reviewCapOf"]);
+    // Their helpers went with them; the process-document test stays for the replay (scripts/eval/eval-metrics/legacy-records.ts).
+    // reviewCapOf, REVIEW_MILESTONES_MAX and overReviewCap: the one cap the review tools, this rule, the stall reason
+    // and the Manager's notice share (delivery line design §5.3). The rule and the cap live in review-cap.ts.
+    expect(Object.keys(rules).sort()).toEqual(["EXCERPT_MAX_CHARS", "REVIEW_MILESTONES_MAX", "excerptOf", "flagsOf", "overReviewCap", "reviewCapOf"]);
   });
 
   it("raises nothing for the 2026-09-26 slips they used to flag", () => {
@@ -190,7 +188,7 @@ describe("the flag", () => {
   });
 });
 
-describe("isProcessDocumentPath (the Worker watch and the replay)", () => {
+describe("isProcessDocumentPath (the replay)", () => {
   it("docs/plans and docs/adr only, relative or absolute, either separator", () => {
     expect(isProcessDocumentPath("docs/plans/x.md")).toBe(true);
     expect(isProcessDocumentPath("/work/app/docs/adr/ADR-001.md")).toBe(true);

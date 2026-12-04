@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   emptyBeadStats,
-  handleBeadsStats,
+  handleBeadsList,
   handleTracesDelete,
   readTraceContext,
   requireLocation,
@@ -13,7 +13,8 @@ import { fallbackCountsOf, incidentsIn } from "../plugin/server/fallback-state";
 import { workspaceDirectory, type DashboardPaseo } from "../plugin/server/paseo-directory";
 import { appendRecord, clearTraceStoreCache, readRecords } from "../plugin/server/trace-store";
 import { clearBeadsCache } from "../plugin/server/beads-store";
-import { ORCHESTRATOR_DIR_NAME, RETIRED_ASSESSMENTS_DIR_NAME } from "../plugin/server/orchestrator-store";
+import { RETIRED_ASSESSMENTS_DIR_NAME } from "../plugin/server/retired-orchestrator";
+import { ORCHESTRATOR_DIR_NAME } from "../plugin/server/data-home";
 import { createDecisionStore } from "../plugin/server/decision-store";
 import { withdrawDecision } from "../plugin/shared/decisions";
 import { makeDecision } from "./helpers/decisions";
@@ -130,32 +131,12 @@ describe("workspaceDirectory", () => {
   });
 });
 
-describe("beads.stats handler", () => {
-  it("returns the counts of the workspace's bead store", async () => {
-    writeFileSync(
-      join(workspace, ".beads", "issues.jsonl"),
-      [
-        JSON.stringify({ id: "bm-1", status: "open", issue_type: "task", dependencies: [] }),
-        JSON.stringify({ id: "bm-2", status: "closed", issue_type: "task", dependencies: [] }),
-      ].join("\n") + "\n",
-    );
-    clearBeadsCache();
-    const { stats } = await handleBeadsStats({ workspaceId: WS }, daemonWith());
-    expect(stats).toMatchObject({ total: 2, open: 1, closed: 1, ready: 1, present: true });
-  });
-
-  it("reports an empty store, not an error, for a workspace Paseo no longer lists", async () => {
-    const { stats } = await handleBeadsStats({ workspaceId: "wks_gone" }, daemonWith());
+describe("the bead stats of a workspace Paseo no longer lists", () => {
+  it("reports an empty store, not an error", async () => {
+    const { stats } = await handleBeadsList({ workspaceId: "wks_gone" }, daemonWith());
     expect(stats.present).toBe(false);
     expect(stats.source).toContain("not listed by Paseo");
     expect(emptyBeadStats("x").total).toBe(0);
-  });
-
-  it("reports an empty store for a workspace with no .beads directory", async () => {
-    rmSync(join(workspace, ".beads"), { recursive: true, force: true });
-    clearBeadsCache();
-    const { stats } = await handleBeadsStats({ workspaceId: WS }, daemonWith());
-    expect(stats.present).toBe(false);
   });
 });
 

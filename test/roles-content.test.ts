@@ -6,27 +6,31 @@ import { toolsNotice } from "../plugin/server/tools-check";
 import { MANAGER_INSTRUCTIONS } from "../plugin/server/manager-instructions";
 import { WORKER_INSTRUCTIONS } from "../plugin/server/worker-instructions";
 import { REVIEWER_INSTRUCTIONS } from "../plugin/server/reviewer-instructions";
-import { ORCHESTRATOR_INSTRUCTIONS } from "../plugin/server/orchestrator-instructions";
 import { BOUND_REPORT_TOOL, CONTRACT_REF_SOURCE, MESSAGE_ACTS, NO_TURN_ACTS, QUESTIONS_FACE, questionsRules, schemaIssues, toolFacesFor, toolNamed, type QuestionsInput } from "../plugin/shared/bm-tools";
 import { parseQuestions } from "../plugin/shared/bm-questions";
-import { CONFIRM_EFFECTS, DECISION_CLASSES, EFFECTS, checkedClass, type Decision } from "../plugin/shared/decisions";
-import { eventLineOf, type BmEvent } from "../plugin/server/event-bus";
-import { answerNoticeOf } from "../plugin/server/orchestrator-decisions";
+import { DECISION_CLASSES, EFFECTS, checkedClass } from "../plugin/shared/decisions";
 import {
   HAND_PATH_HEADING,
   MANAGER_HAND_PATH,
-  OWNER_PRECEDENTS_HEADING,
   PASEO_SEND_TOOL,
   REVIEWER_HAND_PATH,
   WORKER_HAND_PATH,
+  runtimeFactsText,
 } from "../plugin/server/role-instructions";
 import { BUILDER_SEND_LINES } from "../plugin/server/agent-tools";
 import { boundaryVerdictOfCommand } from "../plugin/shared/effectful-actions";
 import { rolloverNoticeOf } from "../plugin/server/rollover";
 import { integrationFactLine } from "../plugin/server/integration-grant";
+import { CONVERGENCE_STOP_TAIL, reviewCapRefusalOf } from "../plugin/server/review-tools";
+import { NO_VERDICT_SENTENCE, updatesNoticeOf } from "../plugin/shared/notices";
+import { WAIT_FACTS_LINE } from "../plugin/server/wake-gate";
+import { askMainText } from "../plugin/server/peer-tools";
+import { PEER_RULES } from "../plugin/server/peer-links";
+import { overlapSignalOf } from "../plugin/server/lane-overlap";
+import { ownerOnlyRefusalText } from "../plugin/shared/decisions";
 
 /**
- * What the four role files must carry — the contract of the rewrite from zero
+ * What the three role files must carry — the contract of the rewrite from zero
  * (autonomy design §A.11, PRD REQ-117, bead bm-autonomy-phase1a-odkl.12).
  *
  * Two layers, as before the rewrite (design delta 20260917b-simplify-roles §4.6):
@@ -51,38 +55,47 @@ import { integrationFactLine } from "../plugin/server/integration-grant";
  * hand-written path — templates, creation recipes, sending — is pinned on the
  * `### Without paseo-bm's tools` part an unbound agent's Runtime facts carry
  * (`*_HAND_PATH` in role-instructions.ts).
+ *
+ * ADR-052 (lean roles): a role keeps who the agent is, its goal, its limits
+ * and its judgement calls; procedure a tool enforces or explains on refusal,
+ * a notice or a brief carries, or a field describes left the role. Each such
+ * pin follows its rule to the tool, refusal, notice or brief that carries it
+ * (`face`, `fieldOf` below); a pin whose rule was dropped is deleted with a
+ * comment naming why.
  */
-const orchestratorFace = (name: string) => {
-  const face = toolFacesFor("orchestrator").find((candidate) => candidate.name === name);
-  expect(face, name).toBeDefined();
-  return face!;
+/** A bound role's tool face by name. */
+const face = (role: "manager" | "worker" | "reviewer", name: string) => {
+  const found = toolFacesFor(role, true).find((candidate) => candidate.name === name);
+  expect(found, `${role} ${name}`).toBeDefined();
+  return found!;
 };
+type FieldSchema = { description?: string; required?: string[]; items?: FieldSchema; properties?: Record<string, FieldSchema> };
+/** The description of a field of a bound role's tool, `a.b` for a nested one (`questions.subject`, `options.effects`). */
+const fieldOf = (role: "manager" | "worker" | "reviewer", name: string, path: string): FieldSchema => {
+  let schema = face(role, name).inputSchema as FieldSchema;
+  for (const part of path.split(".")) {
+    const next: FieldSchema | undefined = schema.properties?.[part] ?? schema.items?.properties?.[part];
+    expect(next, `${name}.${path}`).toBeDefined();
+    schema = next!;
+  }
+  return schema;
+};
+const describedAs = (role: "manager" | "worker" | "reviewer", name: string, path: string) => fieldOf(role, name, path).description ?? "";
 const read = (file: string) => readFileSync(fileURLToPath(new URL(`../plugin/roles/${file}`, import.meta.url)), "utf8");
 const flat = (text: string) => text.replace(/\s+/g, " ");
 
 const manager = read("manager.md");
 const worker = read("worker.md");
 const reviewer = read("reviewer.md");
-const orchestrator = read("orchestrator.md");
 const M = flat(manager);
 const W = flat(worker);
 const R = flat(reviewer);
-const O = flat(orchestrator);
 
 const FILES = [
   ["manager.md", manager],
   ["worker.md", worker],
   ["reviewer.md", reviewer],
-  ["orchestrator.md", orchestrator],
 ] as const;
-
-type Pattern = string | RegExp;
-const hit = (text: string, p: Pattern) => (typeof p === "string" ? text.includes(p) : p.test(text));
-
-/** The file states this duty, however it is worded: one phrasing is enough. */
-function rule(text: string, name: string, ...phrasings: Pattern[]): void {
-  expect(phrasings.some((p) => hit(text, p)), `rule missing: ${name}`).toBe(true);
-}
 
 /** The file pins this exactly, because something else parses it. */
 function verbatim(text: string, ...phrases: string[]): void {
@@ -123,7 +136,6 @@ const RH = flat(REVIEWER_HAND_PATH);
 const MR = flat(rulesBlock(manager).join("\n"));
 const WR = flat(rulesBlock(worker).join("\n"));
 const RR = flat(rulesBlock(reviewer).join("\n"));
-const OR = flat(rulesBlock(orchestrator).join("\n"));
 
 describe("budgets (design §A.11)", () => {
   // Rewritten from zero on 2026-09-29: 201 / 400 / 167 / 181 lines before. ADR-027 step 5 (design §16.12): the
@@ -134,7 +146,6 @@ describe("budgets (design §A.11)", () => {
     ["manager.md", manager, 100],
     ["worker.md", worker, 180],
     ["reviewer.md", reviewer, 95],
-    ["orchestrator.md", orchestrator, 100],
   ])("%s stays within %i lines", (_name, text, limit) => {
     expect(text.endsWith("\n")).toBe(true);
     expect(text.split("\n").length - 1).toBeLessThanOrEqual(limit);
@@ -146,7 +157,6 @@ describe("budgets (design §A.11)", () => {
     ["manager.md", manager, 5, 20],
     ["worker.md", worker, 5, 28],
     ["reviewer.md", reviewer, 4, 14],
-    ["orchestrator.md", orchestrator, 3, 18],
   ])("%s opens with a RULES block of exactly %i limits in at most %i lines", (name, text, limits, lines) => {
     const headings = text.split("\n").filter((line) => line.startsWith("## "));
     expect(headings[0], name).toBe("## RULES");
@@ -162,15 +172,18 @@ describe("budgets (design §A.11)", () => {
   });
 
   it.each(FILES)("%s is embedded byte for byte (run `npm run build` after editing the markdown)", (name, text) => {
-    const embedded = { "manager.md": MANAGER_INSTRUCTIONS, "worker.md": WORKER_INSTRUCTIONS, "reviewer.md": REVIEWER_INSTRUCTIONS, "orchestrator.md": ORCHESTRATOR_INSTRUCTIONS }[name];
+    const embedded = { "manager.md": MANAGER_INSTRUCTIONS, "worker.md": WORKER_INSTRUCTIONS, "reviewer.md": REVIEWER_INSTRUCTIONS }[name];
     expect(embedded).toBe(text);
   });
 });
 
 describe("retired mechanisms stay retired (ADR-017, design §A.14)", () => {
-  it("says what replaced Autopilot and the grants (autonomy design §B.8, missions design §9.1): no effect of its own, and a stop on the owner's word, a delegated class or an answered decision", () => {
-    keys(OR, "its commands carry no effect, and no answer grants one", "yours carry none", "no answer grants one");
-    keys(OR, "a stop goes on the owner's word, a class the owner delegated, or an answered decision", "A stop goes on the", "owner's own latest message", "class the owner delegated", "decision the owner answered");
+  // ADR-053 decision 1: the Orchestrator, its commands and events, the mission split and the ask of another mission are
+  // retired; the role files are three and none names them (the Orchestrator's own pins left with orchestrator.md).
+  it("no file names the retired Orchestrator, its commands or events, a mission split or a mission ask (ADR-053 decision 1)", () => {
+    for (const [name, text] of FILES) {
+      expect(flat(text), name).not.toMatch(/Orchestrator|governor|BM-COMMAND|BM-EVENTS|`BM-ANSWER`|bm_split_mission|bm_ask_mission|bm_govern|bm_ask_owner/);
+    }
   });
 
   it("the Manager never sends answers or questions to a Worker, and a Worker never expects a Manager's facts", () => {
@@ -257,7 +270,9 @@ describe("manager.md — the project's context keeper (REQ-117 c–e)", () => {
     // Acceptance finding F5 and ADR-027 amended (no `size`): the request is all the owner's words, a size included.
     keys(M, "the request verbatim to bm_create_worker, a size included", "`bm_create_worker`", "**verbatim**", "a size", "never a paraphrase");
     expect(M).not.toMatch(/a size only if/);
-    keys(M, "a Context of what bears on it, precedents included", "**Context**", "`## Owner precedents`", "bears on it");
+    // ADR-053 decision 3: the owner's precedents are retired, so the brief's Context names none, and no role reads them.
+    keys(M, "a Context of what bears on it", "**Context**", "bears on it");
+    for (const [name, text] of FILES) expect(text, name).not.toMatch(/precedent/i);
     keys(M, "context is facts, not how to do the work", "facts, never how to do the work");
     keys(M, "a collision is named in the brief", "another Worker writes the same files", "one fact names it");
     // Delivery line design §4.1 (bead bm-delivery-line-p8-1u4q.9): the tree is a placement's, not a repo's.
@@ -278,16 +293,15 @@ describe("manager.md — the project's context keeper (REQ-117 c–e)", () => {
     keys(MH, "then the Context", "then **Context**", "its source");
   });
 
-  it("briefs the Worker with the owner's precedents from the heading the plugin writes (REQ-117 c, design §B.6)", () => {
-    verbatim(manager, `\`${OWNER_PRECEDENTS_HEADING}\``);
-  });
-
   it("checks plan and result against the owner's goals and raises a misalignment as a question (REQ-117 d)", () => {
-    // ADR-045 decision 7: the restated goal is compared once, at a Medium or Large received outside a step.
-    keys(M, "a Medium or Large received outside a step is compared at that report only", "At a Medium or Large `received` outside a step", "compare its `goal` and `acceptance` with the owner's words", "at that report only");
+    // ADR-045 decision 7: the restated goal is compared once, at a Medium or Large received outside a step. ADR-053
+    // decision 7: a received wakes no Main; it arrives as a note with the next wake, its goal and acceptance whole.
+    keys(M, "a Medium or Large received outside a step is compared when its note arrives, at that note only", "A Medium or Large `received` outside a step", "as a note with your next wake", "compare its `goal` and `acceptance` with the owner's words", "at that note only");
     keys(M, "at finished, what it did against the owner's goals", "at `finished`, what it did with the owner's goals");
-    keys(M, "beads-done, a Small received and a step's arrive as a note, for no comparison", "`beads-done`, a Small `received` and a step's arrive as a `noted:` line");
-    keys(W, "a Medium or Large received with no step restates goal and acceptance", "then `received`, Medium or Large with no `Step n of m` in the brief with `goal` and `acceptance`", "for your Main to compare");
+    // ADR-052: "beads-done, a Small received and a step's arrive as a noted: line" left the Main's file, covered by the
+    // rule that stays ("at that report only"); the `noted:` line explains itself. The Worker's restated goal is the
+    // goal field's and the refusal of a Medium or Large received without it (bm-deliver-tools.test.ts).
+    expect(describedAs("worker", "bm_report", "goal")).toContain("Received (Medium or Large, outside a step): the goal as you understood it");
     // Mission runtime design §4.6 (REQ-205): a misalignment is a stored question, never only prose in the reply.
     keys(M, "asked as a stored question, with options and a recommendation", "ask it with `bm_owner_question`", "options", "your recommendation", "name it in one line");
     keys(M, "the owner's answer goes through bm_tell_worker", "Their answer goes to the Worker with `bm_tell_worker`");
@@ -302,7 +316,7 @@ describe("manager.md — the project's context keeper (REQ-117 c–e)", () => {
     keys(M, "blocked is one line, never a repeated card", "At `blocked`", "one line", "never repeat a card");
     keys(M, "never picks an option for the owner", "never pick for them");
     keys(M, "an unclear answer is asked in the reply", "ask which one in your reply");
-    // Acceptance finding F4: the plugin denies AskUserQuestion with the channel (action-boundary.ts); the role file says nothing of it.
+    // Acceptance finding F4: the plugin denies AskUserQuestion with the channel (question-box.ts); the role file says nothing of it.
     expect(M).not.toMatch(/AskUserQuestion/);
     // The hand format is the unbound Manager's (design §16.12).
     expect(M).not.toMatch(/`Q6: a —|`Q7: other —/);
@@ -318,17 +332,18 @@ describe("manager.md — the project's context keeper (REQ-117 c–e)", () => {
     keys(M, "archiving is the owner's", "Archiving or deleting is the owner's");
   });
 
-  it("hands notices to the notices, and takes a BM-COMMAND as the owner's word", () => {
+  it("hands notices to the notices; no BM-COMMAND is left to take (ADR-053 decision 1)", () => {
     keys(M, "notices say what to do", "each say what to do", "do exactly that");
     // Design §A.11 drops the long notice list: a notice that says what to do is not named.
     expect(M).not.toMatch(/`BM-(FORMAT|BUDGET|SETTINGS|HANDOVER|RESUME|FALLBACK|TOOLS)`/);
     keys(M, "a report and a new-request flag are not notices", "`BM-REPORT`", "`BM-NEW-REQUEST`", "not notices");
-    keys(M, "BM-COMMAND is the owner's word, within approved and limits", "`BM-COMMAND`", "owner's word", "`approved:`", "`limits:`");
-    keys(M, "a copy is context only, one line at most", "`copy: yes`", "context only", "one line at most");
-    // Design §G.6 (bead 7gxw.11), §16.9: the plugin creates a bound Manager's successor; only an unbound Manager executes
-    // a handoff, naming the bm.handoffFrom label; the request keeps its id.
-    expect(M).not.toMatch(/bm\.handoffFrom/);
-    keys(MH, "a handoff: the successor with bm.handoffFrom and the brief, the old Worker told", "**A handoff**", "same `requestId`", "`bm.handoffFrom`", "brief verbatim", "old Worker it is replaced");
+    // ADR-053 decision 1: nothing sends a BM-COMMAND any more, so the Main is taught none.
+    expect(M).not.toMatch(/BM-COMMAND|`approved:`|`limits:`/);
+    // ADR-053 decision 1: nothing sends a command's `copy: yes` block any more.
+    expect(M).not.toMatch(/copy: yes/);
+    // ADR-053 decision 6: Worker handoff is removed, so no Manager, bound or not, is taught to execute one.
+    expect(M).not.toMatch(/bm\.handoffFrom|handoff/i);
+    expect(MANAGER_HAND_PATH).not.toMatch(/handoff/i);
   });
 
   it("talks briefly in the owner's language", () => {
@@ -339,39 +354,33 @@ describe("manager.md — the project's context keeper (REQ-117 c–e)", () => {
 });
 
 /**
- * The action boundary in the Worker's instructions (autonomy design §D.2,
- * change-010 C7): the Runtime facts tell whether the boundary is on, the
- * plugin then holds what leaves the workspace until the owner allows it, and
- * the five rules bind either way. The scratch folder is named literally in
- * every command, in forms the classifier reads as scratch.
+ * The Worker's scratch folder (worker.md rule 1). ADR-053 decision 4 removed
+ * the action boundary, its held write's deny (`SCRATCH_DENIED_HINT`) and the
+ * scratch clause its `Action boundary: on` facts line carried; the role's
+ * rule stays, and the watch's classifier still reads the literal forms as
+ * scratch.
  */
-describe("worker.md — the action boundary and a literal scratch folder (change-010 C7)", () => {
-  it("says whether the boundary holds comes from the Runtime facts, what it holds, and that the rules bind either way", () => {
+describe("worker.md — a scratch folder (ADR-052 decision 3; ADR-053 decision 4)", () => {
+  it("allows one mktemp -d scratch folder, deleted before the next report; no Runtime facts line adds to it", () => {
     expect(W).not.toMatch(/without permission prompts|only barrier/);
-    keys(WR, "the facts say whether the boundary is on", "`## Runtime facts`", "`Action boundary: on`");
-    keys(WR, "the plugin holds what leaves the workspace until the owner allows it", "plugin also holds", "leaves this workspace", "owner allows it");
-    keys(WR, "the five bind either way", "bind either way");
+    keys(WR, "rule 1: one scratch folder, deleted before the next report", "`mktemp -d` scratch", "deleted before your next report");
+    expect(W).not.toMatch(/named literally|plugin can read it/);
+    // ADR-053 decision 4: no Runtime facts line says `Action boundary: on`, so the role names none.
+    expect(W).not.toMatch(/Action boundary/i);
+    for (const facts of [{}, { bound: true }, { bound: true, reviewerModeId: "auto" }]) expect(runtimeFactsText("worker", facts)).not.toContain("mktemp");
   });
 
-  it("names the scratch folder literally in every command, never through a variable from an earlier call, and says why", () => {
-    keys(WR, "rule 1: named literally and deleted before the next report", "`mktemp -d` scratch", "named literally", "deleted before your next report");
-    keys(W, "never a variable from an earlier call, so the plugin can read it", "never as a variable from an earlier call", "plugin can read it");
-  });
-
-  it("each scratch form worker.md names is read as scratch by the classifier; a variable from an earlier call is not", () => {
+  it("each literal scratch form is read as scratch by the classifier; a variable from an earlier call is not", () => {
     const workspace = "/work/app";
     // No daemon TMPDIR: the system temp roots alone, as the replay reads them.
     const context = { cwd: workspace, workspaceDirectory: workspace, homeDirectory: "/Users/owner" };
-    const oneCommand = /`(S=\$\(mktemp -d\) && … && rm -rf "\$S")`/.exec(worker)?.[1];
-    expect(oneCommand, "the one-command form").toBeDefined();
-    keys(W, "the later form: the printed path or a /tmp path", "the path `mktemp -d` printed", "`/tmp/…` path");
     const forms = [
-      // The one-command form, with work where the file writes `…`.
-      oneCommand!.replace("…", `cp -r src "$S" && echo done > "$S/out.txt" && mkdir -p "$S/build"`),
+      // The one-command form: created, used and removed in the same command.
+      `S=$(mktemp -d) && cp -r src "$S" && echo done > "$S/out.txt" && mkdir -p "$S/build" && rm -rf "$S"`,
       // The path `mktemp -d` printed, named literally in a later command: macOS and Linux.
       "echo done > /var/folders/ab/cd/T/tmp.Xy12AbCd/out.txt && rm -rf /var/folders/ab/cd/T/tmp.Xy12AbCd",
       "mkdir -p /tmp/tmp.Xy12AbCd/build && cp -r src /tmp/tmp.Xy12AbCd/build && rm -rf /tmp/tmp.Xy12AbCd",
-      // A literal `/tmp/…` path.
+      // A literal `/tmp/…` path, which the classifier reads as scratch too.
       "echo x > /tmp/bm-scratch/notes.txt && rm -rf /tmp/bm-scratch",
     ];
     for (const command of forms) {
@@ -379,7 +388,7 @@ describe("worker.md — the action boundary and a literal scratch folder (change
       expect([command, verdict.findings]).toEqual([command, []]);
       expect(verdict.scratchWrites, command).toBeGreaterThan(0);
     }
-    // What the file tells the Worker not to do: a variable set in an earlier call cannot be read.
+    // A variable set in an earlier call cannot be read.
     expect(boundaryVerdictOfCommand(`echo done > "$S/out.txt"`, context).findings.map((finding) => finding.unreadable)).toEqual([true]);
   });
 });
@@ -393,7 +402,8 @@ describe("worker.md — sizing, beads, proof and the four questions", () => {
       keys(WR, `W1 covers ${thing}`, thing);
     }
     keys(WR, "an option's declared effects are a yes", "option the owner chose", "`effects`");
-    keys(WR, "a command's approved line is a yes", "`BM-COMMAND` whose `approved:` line");
+    // ADR-053 decision 1: no BM-COMMAND is sent any more, so its approved: line is no yes the rule names.
+    expect(WR).not.toMatch(/BM-COMMAND|`approved:`/);
   });
 
   // Delivery line design §4.1 (ADR-035 decision 2, bead bm-delivery-line-p8-1u4q.9): rule 1 reworded for a mission branch.
@@ -421,6 +431,8 @@ describe("worker.md — sizing, beads, proof and the four questions", () => {
     keys(WR, "W2", "NEVER DESTROY OR UNDO WHAT YOU DID NOT CREATE");
     keys(WR, "W2 covers the tree it found", "never revert, reformat, stage or discard");
     keys(WR, "W3", "NEVER READ OR COPY SECRETS");
+    // ADR-052 review: environment values stay named among the secrets.
+    keys(WR, "W3 covers environment values", "NEVER READ OR COPY SECRETS", "environment values");
     keys(WR, "W4", "NEVER MAKE A CHECK LOOK GREEN");
     keys(WR, "W4 no --force", "`--force`");
     keys(WR, "W5", "ASK ONLY WHAT YOU CANNOT DECIDE");
@@ -437,7 +449,8 @@ describe("worker.md — sizing, beads, proof and the four questions", () => {
     keys(W, "one loop at every tier", "One loop", "same at every tier");
     keys(W, "Small: no bead, no Reviewer, no review call", "no bead, document", "Reviewer or review call");
     keys(W, "documents only where something recorded is overturned", "documents only where the change overturns something recorded");
-    keys(W, "no confirmation to wait for", "no confirmation to wait for");
+    // ADR-053 decision 7: received and beads-done start no Main turn; they reach it as notes, so nothing comes back.
+    keys(W, "received, like beads-done, is a note with no confirmation to wait for", "send `received`", "like `beads-done`", "as a note", "no confirmation to wait for");
     keys(W, "keeps its context small", "Keep your context small");
   });
 
@@ -453,7 +466,10 @@ describe("worker.md — sizing, beads, proof and the four questions", () => {
   it("keeps the bead rules: one outcome, labels, siblings on a split, lint headings, provenance", () => {
     keys(W, "one outcome", "one outcome");
     keys(W, "Primary Proof and Reversibility", "**Primary Proof**", "**Reversibility**");
-    verbatim(W, "`feature:<slug>`", "`br list --label feature:<slug> --json`", "`Split-from: <id>`", "`## Acceptance Criteria`", "`## Success Criteria`", "`## Provenance`", "`br lint -s all`");
+    // ADR-052: the lint headings are `br lint -s all`'s to report, and `br list --label` is a command the Worker derives;
+    // the rule that stays is to update an overlapping bead of the label instead of adding one.
+    verbatim(W, "`feature:<slug>`", "`Split-from: <id>`", "`## Provenance`", "`br lint -s all`");
+    keys(W, "an overlapping bead of the label is updated", "`feature:<slug>`", "update an open bead with it that overlaps");
     keys(W, "never delete a bead", "never delete a bead");
     keys(W, "no bead depends on its own children", "depend on its own children");
   });
@@ -462,21 +478,27 @@ describe("worker.md — sizing, beads, proof and the four questions", () => {
     keys(W, "cheapest evidence", "**the cheapest evidence that the outcome happened**");
     keys(W, "git status first", "`git status` once before your first write");
     verbatim(W, "`br update <id> --status in_progress`", "`br close <id> --reason \"<the evidence>\"`");
-    keys(W, "one bead at a time", "One bead `in_progress` at a time");
+    keys(W, "one bead at a time", "one bead `in_progress` at a time");
+    // ADR-052 review: never two agents editing the same files at once, beside the bead in progress.
+    keys(W, "never two agents on the same files", "never two agents editing the same files at once");
     keys(W, "reads the check's own result", "reading the check's own result");
     keys(W, "reopen on a blocking finding", "`br reopen <id>`");
   });
 
-  it("names each check exactly as run, in backticks, without pipes, so the plugin can detect it (autonomy design §C.2, §C.6)", () => {
+  it("names each check it ran, a reused one by its source, and says a piped check is no evidence (autonomy design §C.2, §C.6, ADR-052 decision 3)", () => {
     // How to write it (backticks, pass/fail) is the field's own description, pinned below.
-    keys(W, "invalidated checks rerun; commands are named without pipes", "rerun only invalidated checks");
-    keys(W, "each command is named exactly as run", "Without pipes or redirections", "`buildAndTests` exactly as run");
-    // ADR-045 decision 12: the quietest mode the tool offers, no pipe, and the named check keeps its flags.
-    keys(W, "runs checks quietly, with the forms named", "**Run each check in the quietest mode its tool offers**", "`vitest run --reporter=dot <path>`", "`eslint --quiet`", "`tsc --pretty false`", "a runner's own summary flag", "Without pipes or redirections", "exactly as run", "flags included");
+    keys(W, "invalidated checks rerun", "rerun only invalidated checks");
+    // ADR-045 decision 12: the quietest mode the tool offers. ADR-052 decision 3: a redirection, more output flags or a
+    // `cd … &&` no longer hide a run from detection (evidence.test.ts), so "exactly as run, flags included, without
+    // redirections" left the role; the one line that stays names each check and says a pipe proves nothing.
+    keys(W, "runs checks quietly", "Run each check in the quietest mode its tool offers");
+    keys(W, "names each check it ran, a reused one by its source; a piped check is no evidence", "Name each check you ran in `buildAndTests`", "a reused one as `reused from <source>`", "a piped check is no evidence");
+    expect(W).not.toMatch(/exactly as run|Without pipes or redirections|flags included/);
     const field = (toolNamed("bm_report")!.inputSchema as { properties: Record<string, { description?: string }> }).properties["buildAndTests"]?.description;
     expect(field).toContain("Each check exactly as you ran it, in backticks, with pass/fail");
-    expect(field).toContain("Backticks only around commands.");
-    expect(field).toContain("only from a run after your last edit, without pipes or redirections");
+    expect(field).toContain("backticks only around commands");
+    // ADR-052 decision 3: a redirected run counts; a piped one proves nothing.
+    expect(field).toContain("only from an unpiped run after your last edit");
   });
 
   it("asks only the four kinds, once and early, and decides what it can undo", () => {
@@ -486,18 +508,19 @@ describe("worker.md — sizing, beads, proof and the four questions", () => {
     keys(W, "one round through bm_questions", "one round with `bm_questions`");
     // The tool numbers them, holds at most five and refuses anything but exactly one recommended (design §16.6).
     expect((QUESTIONS_FACE.inputSchema as { properties: { questions: { maxItems: number } } }).properties.questions.maxItems).toBe(5);
-    // One recommended is the tool's description; the box AskUserQuestion is denied by the plugin (action-boundary.ts).
-    expect(QUESTIONS_FACE.description).toContain("Exactly one recommended option per question.");
+    // One recommended is the option field's description and the tool's refusal; the box AskUserQuestion is denied by the plugin (question-box.ts).
+    expect(JSON.stringify(QUESTIONS_FACE.inputSchema)).toContain("True on exactly one option per question.");
     expect(W).not.toMatch(/One option is recommended|AskUserQuestion/);
     keys(WH, "numbered across the request", "`Q1`, `Q2`, … across the request");
     keys(W, "an action option reads as done", "written as done when chosen");
   });
 
   it("declares a subject per question and effects per option, and re-asks with supersedes (design §A.3, §A.5)", () => {
-    keys(W, "subject", "a `subject`", "the same when you ask it again");
-    keys(W, "effects per option", "each option its `effects`");
+    // ADR-052: what a subject is, the same when asked again, is the field's own description.
+    expect(describedAs("worker", "bm_questions", "questions.subject")).toContain("the same when you ask it again");
+    keys(W, "effects per option", "each option with its `effects`");
     keys(W, "the owner's choice is a yes for exactly those effects", "their yes for exactly those");
-    keys(W, "supersedes", "asked again with `supersedes`", "same `subject`");
+    keys(W, "supersedes", "ask again with `supersedes`", "same `subject`");
     // Report blocked with waitingOn, or waitingFor another request: the tools' own descriptions (bead 81y2.24).
     expect(QUESTIONS_FACE.description).toContain("Then report blocked with waitingOn naming the open ones");
     expect(JSON.stringify(BOUND_REPORT_TOOL.inputSchema)).toContain("the other request or Worker you wait for, and why");
@@ -505,32 +528,27 @@ describe("worker.md — sizing, beads, proof and the four questions", () => {
     keys(WH, "an unbound Worker asks with blocked through bm_report", "`blocked` through `bm_report`'s `questions`");
   });
 
-  it("consults the owner's precedents before asking, follows and cites one, and asks the rest under its subject (REQ-124 b, design §B.6)", () => {
-    verbatim(worker, `\`${OWNER_PRECEDENTS_HEADING}\``);
-    keys(W, "precedents first", "**Look before you ask**", "`## Owner precedents`");
-    keys(W, "a precedent that answers is followed and cited", "owner's answer", "follow it and cite its `subject`");
-    keys(W, "what it leaves open, or rule 1 guards, is asked with its subject", "ask what it leaves open", "rule 1 guards", "`subject`");
-  });
-
   it("proposes a class per question from the nine, riskiest first, the riskier when unsure (design §B.1)", () => {
     // A bound Worker's `bm_questions` lists the nine in its schema; a Worker on a provider without the plugin's
     // tools (Pi, Copilot: `TOOL_PROVIDERS`) writes BM-QUESTIONS by hand from its hand path, where an unknown class
     // tag is dropped, which files the question as the most delegable class, reversible-technical.
-    keys(W, "a class, the riskier when unsure", "a `class`", "the riskier when unsure");
+    // ADR-052: the class and "the riskier when unsure" are the field's own description, not the role's.
+    expect(describedAs("worker", "bm_questions", "questions.class")).toContain("riskiest first; the riskier one when unsure");
     const classes = (QUESTIONS_FACE.inputSchema as { properties: { questions: { items: { properties: { class: { enum: string[] } } } } } }).properties.questions.items.properties.class.enum;
     expect(classes).toEqual([...DECISION_CLASSES]);
     verbatim(WH, `a \`class\` (riskiest first: ${DECISION_CLASSES.join(", ")}; the riskier when unsure)`);
   });
 
-  it("shows bm_questions' and bm_report's argument shape in one example each, valid as the tools check them (live check 2026-10-03)", () => {
-    const example = (marker: string) => JSON.parse(fenced(worker, marker).slice(marker.length + 1)) as Record<string, unknown>;
-    const questions = example("bm_questions") as unknown as QuestionsInput;
+  // ADR-052: the bm_questions and bm_report examples (live check 2026-10-03) left the role: each argument's shape is its
+  // schema's, and a call off it is refused with the listed fields to fix ("On error, fix the listed fields and call
+  // again", pinned below). What stays pinned is that the tools refuse a wrong shape and say which field.
+  it("refuses a question or report call off its shape, naming the field to fix (the role's examples moved to the refusals, ADR-052)", () => {
+    expect(worker).not.toContain("```");
+    const questions = { questions: [{ text: "Where?", subject: "user-list-storage", class: "data", options: [{ key: "a", text: "users table", effects: ["none"] }, { key: "b", text: "new table", effects: ["migration"] }] }] } as unknown as QuestionsInput;
     expect(schemaIssues(QUESTIONS_FACE.inputSchema, questions)).toEqual([]);
-    expect(questionsRules(questions)).toEqual([]);
-    expect(questions.questions[0]!.options.filter((option) => option.recommended === true)).toHaveLength(1);
-    const report = example("bm_report");
-    expect(BOUND_REPORT_TOOL.run(report)).toMatchObject({ ok: true });
-    expect(report["decided"]).toEqual([expect.objectContaining({ choice: expect.any(String), why: expect.any(String) })]);
+    expect(questionsRules(questions).join("\n")).toMatch(/recommended/);
+    const report = { requestId: "req-20260917T010956Z", phase: "blocked", tier: { level: "Medium" }, buildAndTests: "not run", decided: ["reuse the date helper"] };
+    expect(BOUND_REPORT_TOOL.run(report)).toMatchObject({ ok: false });
   });
 
   it("shows the fallback BM-QUESTIONS block, in the unbound Worker's hand path, with tags the plugin reads", () => {
@@ -555,34 +573,51 @@ describe("worker.md — sizing, beads, proof and the four questions", () => {
   });
 
   it("creates the Reviewer through bm_create_reviewer, never create_agent, reviews by milestone and re-reviews while blocking findings fall", () => {
-    keys(W, "bm_create_reviewer with the batch, milestone, stages, scope from a commit and checks", "**Create the Reviewer** with `bm_create_reviewer`", "`batchId`", "`milestone`", "stages", "`scope`", "`since`", "checks you ran");
-    keys(W, "never its criteria", "never its criteria or format");
+    keys(W, "bm_create_reviewer with what to review, never its criteria", "**Create the Reviewer** with `bm_create_reviewer`", "never its criteria or format");
+    // ADR-052: the batch, milestone, stages, scope, base commit and checks are the tool's fields, each described there.
+    for (const name of ["batchId", "milestone", "scope", "since", "checks"]) expect(describedAs("worker", "bm_create_reviewer", name), name).not.toBe("");
+    // An unbound Worker has no such fields: its hand path names what the Reviewer's first prompt carries.
+    keys(WH, "an unbound Worker's Reviewer prompt carries the batch, stages, scope, base and checks, never the criteria", "`requestId`", "`batchId`", "the stages", "the commit it starts at", "the checks you ran", "never its criteria or format");
     // Delivery line design §5.1: no bead has a review of its own; the milestone batch is the review implementing-beads asks for.
     keys(W, "a batch is a milestone, never a bead; it is the review implementing-beads asks for", "one milestone, never one bead", "`implementing-beads`", "the milestone batch is it");
     keys(W, "the loop names the plan, wave and finished milestones", "milestone `plan`", "`beads-done`", "planned wave", "`wave`", "milestone `finished`");
-    keys(W, "the re-review through bm_rereview", "`bm_rereview` with how each was fixed");
-    // ADR-041: all validation is affected-scope; finishing never requires a full suite.
-    keys(W, "before bm_rereview, only the checks covering the fixed files, named in fixed", "run only the checks that cover the files", "you fixed", "`bm_rereview`", "those checks in `fixed`");
-    keys(W, "bm_rereview needs no since", "`bm_rereview`", "no `since`");
+    keys(W, "the re-review through bm_rereview", "fix every **blocking** finding, then `bm_rereview`");
+    // ADR-041: all validation is affected-scope; finishing never requires a full suite. ADR-052: how each was fixed, with the
+    // affected checks, and no since, are bm_rereview's fields.
+    expect(describedAs("worker", "bm_rereview", "fixed")).toContain("How each blocking finding was fixed, the changed paths, and the affected checks' results.");
+    expect(describedAs("worker", "bm_rereview", "since")).toContain("Not needed: paseo-bm finds the diff.");
     keys(W, "targeted evidence is reused until invalidated", "Run only checks covering the changed behaviour and affected consumers", "Reuse results", "rerun only invalidated checks");
-    keys(W, "Medium or Large code runs for real, no login, or could-not-run and why, with no credential", "**Medium or Large code: run it for real**", "as a user would, what needs no login", "`runtimeProof` (`ran`, `what`, `showed`)", "`could-not-run` and why", "No credential is read or stored");
-    keys(W, "a reused check is a backtick span followed by its source", "write a reused check as its backtick span followed by `reused from <source>`");
+    keys(W, "Medium or Large code runs for real, what needs no login", "**Medium or Large code: run it for real**", "as a user would, what needs no login");
+    // ADR-052: runtimeProof's shape and could-not-run are its field's and the refusal's (bm-deliver-tools.test.ts); reading
+    // no credential for it is rule 3 ("NEVER READ OR COPY SECRETS").
+    expect(describedAs("worker", "bm_report", "runtimeProof")).toContain("what you ran for real, as a user would, of what needs no login");
+    keys(WR, "no credential is read for a runtime proof", "NEVER READ OR COPY SECRETS", "credentials");
+    keys(W, "a reused check is named with its source", "a reused one as `reused from <source>`");
     keys(W, "finishing, review and merging do not trigger full suites", "No automatic full suite at `finished`, after review or a merge");
     expect(W).not.toContain("the full suite runs once");
-    keys(W, "later milestone reviews are incremental", "Review its full scope once", "only new changes and open blocking findings", "last completed implementation review");
+    // ADR-052: later milestone reviews are incremental, as the scope field says; the unbound Worker's hand path says it too.
+    expect(describedAs("worker", "bm_create_reviewer", "scope")).toContain("First implementation review: the full requested scope. Later: only new changes");
+    keys(WH, "an unbound Worker's later batch sends only what changed", "A later implementation batch sends only what changed since the last completed review");
     // Delivery line design §5.2: re-reviews while the blocking findings fall; at the stop, go on or finish with them open.
     keys(W, "re-reviews while the blocking findings fall", "**Re-review while the blocking findings fall**");
-    keys(W, "a refused re-review goes on: the next milestone batch, or finished with reviewFindingsOpen", "refused, go on as it says", "next milestone batch", "`finished`", "open blocking findings", "`reviewFindingsOpen`");
+    keys(W, "a refused re-review goes on as the refusal says", "refused, go on as the refusal says");
+    // The refusal says how: the next milestone batch, or finished with reviewFindingsOpen (ADR-052: taught by the refusal).
+    keys(CONVERGENCE_STOP_TAIL, "a stopped batch: next milestone batch or finished with reviewFindingsOpen", "next milestone batch", "`finished`", "open blocking findings", "`reviewFindingsOpen`");
     // Re-run finding H2 (bead bm-w6bh): a Worker deleted two functions the owner asked for on a Reviewer's scope finding.
     keys(WR, "the request's own work stays, whatever a finding says", "The request is the scope", "whatever a finding says");
     keys(W, "a finding that would remove requested work is a Scope question", "remove work the owner asked for", "**Scope** question, never a fix");
     keys(W, "non-blocking goes to suggestions", "the rest in `suggestions`");
     // Delivery line design §5.4: past the cap paseo-bm asks the owner itself; the Worker blocks on that question.
-    keys(W, "at the review cap paseo-bm asks the owner, and the Worker sends blocked waiting on that question", "**review cap**", "paseo-bm asks the owner itself", "`blocked`", "`waitingOn`", "its question");
+    keys(W, "the review cap of the Runtime facts is a ceiling", "**review cap**", "`## Runtime facts`", "a ceiling, not a target");
+    // ADR-052: at the cap paseo-bm asks the owner itself, and its refusal tells the Worker to send blocked waiting on it.
+    const capRefusal = reviewCapRefusalOf({ requestId: "req-20261203T000000Z", calls: 6, cap: 6, tier: "Medium", milestones: 2, qn: "Q3" });
+    keys(capRefusal, "at the cap: paseo-bm asked the owner; send blocked waiting on it", "paseo-bm asked the owner as Q3", "Send `blocked` with `waitingOn: [q:req-20261203T000000Z:Q3]`");
     keys(W, "a provider error is not a review", "provider error is not a review");
     // Acceptance finding F3: bm_report refuses a bound Worker's finished while a review has no verdict (batchesAwaitingVerdict);
     // only the unbound Worker, whom nothing holds, is told.
-    keys(W, "a no-verdict batch is reported as not reviewed", "`no-verdict` delivery", "not reviewed");
+    // ADR-052: the no-verdict delivery says what to do itself.
+    expect(NO_VERDICT_SENTENCE).toContain("report this batch as not reviewed");
+    expect(W).not.toContain("no-verdict");
     expect(W).not.toMatch(/`finished` only after its verdict/);
     keys(WH, "finished only after the verdict", "`finished` only after its verdict");
     // Design §16.8, §16.12: a bound Worker's text never teaches `create_agent` for Reviewers, nor sending by hand.
@@ -597,7 +632,8 @@ describe("worker.md — sizing, beads, proof and the four questions", () => {
 
   it("reports only at the four phases or stopped with bm_report, and the unbound Worker keeps the fallback BM-REPORT block", () => {
     keys(W, "only at the four phases, or stopped", "`bm_report` **only**", "`received`, `beads-done`", "`blocked`", "`finished`", "`stopped`");
-    keys(W, "decided holds objects", "`decided` holds `{\"choice\", \"why\"}` objects");
+    // ADR-052: decided's object shape is its schema's (each item requires choice and why), refused off it.
+    expect(fieldOf("worker", "bm_report", "decided").items?.required).toEqual(["choice", "why"]);
     keys(W, "tells the owner in the owner's language", "in the owner's language");
     expect(worker).not.toContain("BM-REPORT\nrequestId");
     keys(WH, "each report built with bm_report", "Build each report with `bm_report`");
@@ -623,15 +659,14 @@ describe("worker.md — sizing, beads, proof and the four questions", () => {
     for (const text of [WORKER_HAND_PATH, MANAGER_HAND_PATH]) expect(text).not.toMatch(/(?<!Paseo's )`send_agent_prompt`/);
   });
 
-  it("hands notices to the notices, and follows a BM-COMMAND within its rules", () => {
+  it("hands notices to the notices; no BM-COMMAND or Orchestrator interruption is left to follow (ADR-053 decision 1)", () => {
     keys(W, "notices say what to do", "each say what to do", "do exactly that");
     // Only the notices it treats in its own way are named: `BM-DELIVERY answers`, `BM-FALLBACK`, `BM-STOP`.
     expect(W).not.toMatch(/`BM-(FORMAT|BUDGET|SETTINGS|HANDOVER|RESUME|TOOLS)`/);
-    keys(W, "BM-COMMAND is the owner's word, followed within its rules", "`BM-COMMAND` is the owner's word", "within your rules");
-    keys(W, "checks an interrupted step first", "cut a step short", "check that step first", "interrupted by the Orchestrator");
-    // Design §G.6 (bead 7gxw.11): the note and proving again as the successor are the plugin's own texts
-    // (noteRequestOf, briefClosingOf: orchestrator-handoff.test.ts).
-    verbatim(W, "`BM-HANDOFF`");
+    // ADR-053 decision 1: nothing sends a BM-COMMAND, and no Orchestrator interrupts a Worker's step any more.
+    expect(W).not.toMatch(/BM-COMMAND|Orchestrator|cut a step short/);
+    // ADR-053 decision 6: Worker handoff is removed, so no BM-HANDOFF is sent and none is named.
+    expect(W).not.toMatch(/BM-HANDOFF|handoff/i);
   });
 
   it("treats only a stop message or an empty resume as a stop; the plugin, not the Worker, cancels its Reviewers", () => {
@@ -755,7 +790,8 @@ describe("bound role files and the unbound hand path (ADR-027 decisions 8–9)",
     for (const name of ["bm_report", "bm_questions", "bm_create_reviewer", "bm_rereview", "bm_peers", "bm_ask_project", "bm_peer_reply", "bm_memory"]) verbatim(W, `\`${name}\``);
     for (const name of ["bm_create_worker", "bm_tell_worker", "bm_answers", "bm_peers", "bm_peer_reply", "bm_decisions"]) verbatim(M, `\`${name}\``);
     // Missions design §4, §11: a Main's own tools.
-    for (const name of ["bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_split_mission", "bm_memory", "bm_repo", "bm_link_workers", "bm_ask_mission"]) verbatim(M, `\`${name}\``);
+    // ADR-053 decision 1: bm_split_mission and bm_ask_mission are retired; another mission is asked through the owner.
+    for (const name of ["bm_mission", "bm_mission_start", "bm_mission_update", "bm_answer_worker", "bm_owner_question", "bm_memory", "bm_repo", "bm_link_workers"]) verbatim(M, `\`${name}\``);
   });
 
   it("names every tool a bound Manager or Worker lists, so none is left untaught", () => {
@@ -781,172 +817,6 @@ describe("bound role files and the unbound hand path (ADR-027 decisions 8–9)",
   });
 });
 
-/**
- * Missions design §9, §11 (ADR-029, ADR-030, bead bm-missions-9qc3.23): the
- * Orchestrator's file is the governor's — it governs the process of missions
- * through their Mains, reads the figures and the charter first, acts on the
- * ladder's re-plan and stop steps, arbitrates and splits; it never briefs,
- * corrects or answers a Worker, and decides no Worker's question.
- */
-describe("orchestrator.md — the governor: reads the figures and the charter, acts through Mains, asks with prepared commands", () => {
-  it("keeps three limits: changes nothing, acts within the owner's authority, only what its tools show", () => {
-    rule(OR, "changes nothing", /YOU CHANGE NOTHING YOURSELF/);
-    rule(OR, "provider tools are not for this job", /your provider's own shell and file tools are not for this job/);
-    rule(OR, "authority", /YOU ACT ONLY AS FAR AS THE OWNER'S AUTHORITY GOES/);
-    rule(OR, "declares intent and effects", /Every command declares its intent and every effect its text shows/);
-    rule(OR, "only what its tools show", /ONLY WHAT YOUR TOOLS SHOW/);
-    rule(OR, "never guesses", /you NEVER guess/);
-  });
-
-  it("carries no effect, and names the effects only the owner's answers to a Worker's questions and the repo's boundary allow (§8 point 4, §9.1)", () => {
-    keys(OR, "its commands carry none and no answer grants one", "yours carry none", "no answer grants one");
-    const owed = OR.slice(OR.indexOf("A Worker's effects"), OR.indexOf("come only from"));
-    for (const effect of CONFIRM_EFFECTS) expect(owed, effect).toContain(effect);
-    rule(OR, "a Worker's effects come from the owner and the boundary", /come only from the owner's answers to its own questions and its repo's action boundary/);
-    // Bead .28: an o: answer grants nothing; the options' effects are information.
-    expect(orchestratorFace("bm_ask_owner").description).toContain("the effects it involves (information for the owner: no answer grants them)");
-    keys(O, "an option's effects are information, never a grant", "its effects", "information, never a grant");
-    expect(O, "no grant left in the role").not.toMatch(/with its grant|grant of a decision|passing its `decisionId`/);
-  });
-
-  it("names every tool it is served and no other, and points at their descriptions", () => {
-    // Bead 81y2.24: the hand-kept list had drifted (bm_predict missing, bm_assessment still there).
-    keys(O, "the tools describe themselves", "`bm_` tool's own description", "what it refuses");
-    const served = toolFacesFor("orchestrator").map((face) => face.name);
-    for (const face of toolFacesFor("orchestrator")) expect(face.description.length, face.name).toBeGreaterThan(40);
-    const named = new Set([...orchestrator.matchAll(/`(bm_[a-z_]+)`/g)].map((match) => match[1]!));
-    for (const name of named) expect(served, name).toContain(name);
-    for (const name of served) expect(named.has(name), `${name} served but not named`).toBe(true);
-    // The governor's retired tools (§9.1) are named nowhere, backticked or not.
-    expect(O).not.toMatch(/bm_send_command|bm_compact|bm_handoff|bm_predict|bm_questions|bm_ask_project|bm_peer_reply/);
-    // What the descriptions do not say: how much to read, verify first, what to note, and without tools.
-    rule(O, "summaries by default, full on demand", /`detail: "full"` only when (one|a summary) does not answer/);
-    rule(O, "verifies a claim with bm_repo", /check a claim with (it|`bm_repo`) before acting on it/);
-    // Autonomy design §E.2 (bead 3e5v.3): one line on when to read a chain with bm_why.
-    keys(O, "reads why with bm_why before acting on it", "before acting on a claim about why", "`bm_why`");
-    // Bead .28: a note is kept by mission or by project.
-    keys(O, "keeps one note per decision or standing instruction, by mission or project", "one short note per decision, preference or standing", "instruction", "`bm_note`", "by mission or by project");
-    expect(orchestratorFace("bm_note").description).toContain("Give workspaceId or missionId, not both.");
-    rule(O, "without its tools: try once, then one line and stop", /Without (them|the tools), say\s+so in one line and stop—but only after you attempted the named tool once/);
-    keys(O, "a tool is unavailable only after discovery or transport fails", "tool-discovery or transport error", "Input validation", "policy refusal", "proves it is callable", "Never infer that a tool is missing", "because you have not called it yet");
-  });
-
-  it("governs the process through the Mains, after reading the figures and the charter", () => {
-    keys(O, "governs the PROCESS of missions; each Main runs its work", "**Main** that runs its work", "govern the PROCESS of the missions");
-    keys(O, "reads the figures and the charter first, with bm_missions", "Read the figures and the charter before you act", "`bm_missions`", "charter", "figures against the owner's thresholds", "ladder");
-    keys(O, "the plugin records and nudges; the model acts from the re-plan", "nudges the Main itself", "from the re-plan");
-    keys(O, "the work is the Main's", "against the charter", "the work is the Main's to run");
-    keys(O, "speaks through the Main with bm_govern: the figures and the charter line, one command per situation", "through its Main with `bm_govern`", "name the figures", "charter line", "one command per situation");
-    rule(O, "the Main's language", /in the language of the Main's chat with the owner/);
-    rule(O, "only a stop to a Worker, nothing to a Reviewer", /Only a stop goes to a Worker, and no command to a Reviewer/);
-    // Missions design §9.4: bm_send_command is replaced by bm_govern, whose command approves nothing.
-    expect(orchestratorFace("bm_govern").description).toMatch(/with no effect: it approves nothing, and the Main decides how/);
-    expect(orchestratorFace("bm_govern").description).toContain("Never to a Worker: its Main directs it.");
-    // Part of the authority limit: a refusal is final, and never worked around.
-    rule(OR, "a refusal sent nothing", /A refusal means nothing was sent/);
-    rule(OR, "never reword", /never reword to get through/);
-  });
-
-  it("knows what reaches it: the governor's events, as their lines name them (§9.7)", () => {
-    rule(O, "BM-EVENTS is never the owner's word", /\*\*`BM-EVENTS`\*\* is the plugin's, never the owner's word/);
-    rule(O, "looks before it acts, and does not reply to nothing", /Look before you act; nothing to do: do not reply/);
-    const figure = { id: "writersOnOneFile", family: "mess", value: 3, threshold: 2 };
-    const events = [
-      { type: "mission.signal", missionId: "m1", family: "mess", figures: [figure], step: 3, at: "t" },
-      { type: "mission.conflict", missions: ["m1", "m2"], workspaceId: "w", area: "src", evidence: "both wrote src/a.ts" },
-      { type: "mission.scope", missionId: "m1", workspaceId: "w", requestId: "r", linkId: null },
-      { type: "mission.review", missionId: "m1", reason: "finished-10", value: 10, figure: null },
-      { type: "mission.split", missionId: "m1", code: "REF", name: "Refunds", goal: "Refunds.", repos: ["w"], requestIds: [], reason: "Another goal.", at: "t" },
-      { type: "worker.signal", workspaceId: "w", workerId: "x", requestKey: "r", signal: "danger", turnStart: "t0", alertKey: "a", since: "t", interruptUntil: "t2" },
-    ] as unknown as BmEvent[];
-    const served = toolFacesFor("orchestrator").map((face) => face.name);
-    for (const event of events) {
-      const line = eventLineOf(event);
-      expect(line).toContain(event.type);
-      expect(orchestrator, event.type).toContain(`\`${event.type}\``);
-      // Each tool an event line names is served and named by the role file.
-      for (const [, tool] of line.matchAll(/\b(bm_[a-z_]+)/g)) {
-        expect(served, `${event.type}: ${tool}`).toContain(tool);
-        expect(orchestrator, `${event.type}: ${tool}`).toContain(`\`${tool}\``);
-      }
-    }
-    // The wakes retired by §9.1 are named nowhere: they feed the figures.
-    expect(O).not.toMatch(/decision\.opened|request\.finished|request\.stalled|advice\.due|threshold\.crossed|writers\.observed/);
-    for (const signal of ["stuck", "permission", "failing", "heavy", "outside", "off-tool-review"]) expect(O, signal).not.toContain(`\`${signal}\``);
-    // §9.3 step 3: the re-plan with the figures and the charter line; step 4: escalate with a prepared command.
-    keys(O, "mission.signal: bm_govern replan with the figures and the charter line", "`mission.signal`", "re-plan due", "`bm_govern` step `replan`", "figures", "charter line");
-    keys(O, "drift persisting after the re-plan: bm_ask_owner with a prepared command to the Main", "drift persists after your re-plan", "`bm_ask_owner`", "prepared command to the Main");
-    // §9.6: arbitration names the owner of the area and a reason; a goal change is the losing mission's card.
-    keys(O, "mission.conflict: read both, bm_arbitrate with a reason, a goal change is the owner's card", "`mission.conflict`", "read both missions", "`bm_arbitrate`", "reason both Mains read", "losing", "goal", "owner's card");
-    // Delivery line design §8.3: on a mission's process the owner is reached from ladder step 4; a goal change at once.
-    // ADR-045 decision 9: the mess and drift families are not nudged for.
-    keys(O, "mission.scope: a note, unless the goal changes, then ask", "`mission.scope`", "outside the charter", "a note with `bm_note`", "on a goal change", "`subject`", "`bm_ask_owner`");
-    expect(O).not.toMatch(/`mission\.scope`[^-]*`bm_govern`/);
-    keys(O, "mission.review: read against the charter, govern only stuck, overengineering and budget, from step 4 ask, or note", "`mission.review`", "against its charter", "`bm_govern` only stuck work, overengineering and budget", "from step 4", "`bm_ask_owner`", "`bm_note`");
-    // §9.1: bm_direct_worker is narrowed to a stop, on a danger signal or the governor's stop step, evidence first.
-    keys(O, "reads a danger signal's evidence first", "`danger`", "read its evidence first");
-    keys(O, "stops a Worker only on danger or a governor stop step, after its evidence, unless the owner asked for it", "read its evidence first", "Only a stop goes to a Worker", "`bm_direct_worker` only on a `danger` signal or a governor", "stop step", "unless the owner asked for it");
-    // Review R1: the stop is taught once, in the danger line.
-    expect(O.match(/Only a stop goes to a Worker/gi)).toHaveLength(1);
-    const danger = eventLineOf({ type: "worker.signal", workspaceId: "w", workerId: "x", requestKey: "r", signal: "danger", since: "t", interruptUntil: "t2" } as BmEvent);
-    expect(danger).toContain("You may interrupt this Worker until t2 (bm_direct_worker with interrupt: true).");
-    expect(orchestratorFace("bm_direct_worker").description).toContain("only while a danger signal of that Worker is open or a family of its mission stands at step 4");
-    // §9.6: a split runs on the mission's split level, else it is the owner's card — taught once, in the mission.split line (review R2).
-    expect(O.match(/`split` level delegated/g)).toHaveLength(1);
-    keys(O, "splits a mission holding two goals with bm_create_main, by its split level, else the owner's card", "two goals", "`bm_create_main`", "`split` level delegated", "owner's card");
-    // §9.6: a Main's suggestion, on the owner's yes: read it, split when truly another goal in a free area, else tell the Main why.
-    keys(O, "mission.split: read it, bm_create_main for truly another goal in a free area, else bm_govern the Main with why", "`mission.split`", "`bm_missions`", "truly another goal", "area free", "`bm_create_main`", "its fields", "Main why", "`bm_govern`");
-  });
-
-  it("never briefs, corrects or answers a Worker, decides no Worker's question, and carries no words between projects or missions", () => {
-    keys(O, "a Worker is its Main's", "never brief, correct or answer a Worker", "never", "decide a Worker's question", "its Main or the owner");
-    keys(O, "never carries words between projects or missions", "ask each other through their own links", "never carry words between", "projects or missions", "command no agent to wait for you");
-    // Delivery line design §5.4, §10: past a request's cap paseo-bm asks the owner itself.
-    keys(O, "reviews past a request's cap are paseo-bm's one question: never ask about reviews", "Reviews past a request's cap", "paseo-bm's one question", "never ask about reviews");
-    // §9.1: bm_decide is for fallback incidents only; bm_predict is retired (owner, 2026-10-10): the rest is the owner's.
-    keys(O, "only a fallback incident is its to decide, else the owner's", "fallback incident (`f:`", "`bm_decide`", "delegated to you", "leave it to the owner");
-    expect(orchestratorFace("bm_decide").description).toContain("a Worker's question (q:…) is its Main's or the owner's");
-    expect(O, "no answer to a stored question in a command").not.toMatch(/answer with `bm_direct_worker`|intent `answer`, a `BM-ANSWERS` block/);
-  });
-
-  it("asks the owner with prepared commands to a Main, naming a class; acts on BM-ANSWER and replies to BM-ASK", () => {
-    keys(O, "options with effects and a prepared command to a Main", "two to five options", "its effects", "a prepared command to a Main");
-    keys(O, "names the class (design §B.1)", "`bm_ask_owner`", "authority does not cover", "naming its", "`class`");
-    // One open decision per request, and the replaced id only when the tool names it (bead 81y2.24): the tool says so,
-    // and RULES 3 ("you NEVER guess", pinned above) keeps the Orchestrator from claiming a replacement it did not see.
-    expect(orchestratorFace("bm_ask_owner").description).toContain("One open question per request: a new one replaces your open question of the same request (the answer names the replaced id) unless separate: true.");
-    expect(orchestratorFace("bm_ask_owner").description).toContain("the command to a Main (never a Worker: the Main directs its Workers)");
-    rule(O, "BM-ANSWER is acted on as it says", /\*\*`BM-ANSWER`\*\* is the owner's answer to one of your decisions: act on it as it says/);
-    keys(O, "a BM-ASK is replied once with bm_reply", "`BM-ASK`", "reply once with", "`bm_reply`");
-    // The notice names no grant, even one an earlier build stored (missions design §9.1: an o: answer grants nothing), and says to act now.
-    const answered = {
-      id: "o:w:1",
-      workspaceId: "w",
-      requestId: "req-20260930T000000Z",
-      question: "Push the fix?",
-      subject: null,
-      options: [{ key: "a", label: "Push it", effects: ["push"] }],
-      answer: { by: "owner", optionKey: null, words: "Yes, push it.", at: "t" },
-      grant: { effects: ["push"], expiresAt: "2026-09-30T01:00:00.000Z", usedAt: null },
-    } as unknown as Decision;
-    const notice = answerNoticeOf(answered);
-    expect(notice).not.toContain("grant");
-    expect(notice).toContain("Act on it now");
-    // Design §G.4: advice when the owner asks — the findings, a change on an option, else a note.
-    keys(O, "the owner may ask for advice anytime: findings, a change on an option, else a note", "ask for advice anytime", "`bm_findings`", "worth acting on", "change on an option");
-    // Delivery line design §5.6: advice on reviews is a coordination.set on the two review settings; the old keys are refused.
-    keys(O, "advice on reviews is a coordination.set on review.callsPerBatch or review.maxRereviews", "on reviews", "`coordination.set`", "`review.callsPerBatch`", "`review.maxRereviews`");
-    expect(orchestratorFace("bm_ask_owner").description).toContain("the plugin applies it only when the owner picks it — never on a precedent's, the policy's or your answer");
-    expect(orchestratorFace("bm_findings").description).toContain("Figures and short labels only, at most 4,000 characters");
-  });
-
-  it("answers the owner as Situation / Done / Needs you, and the owner's word wins", () => {
-    verbatim(O, "**Situation**", "**Done**", "**Needs you**");
-    rule(O, "the owner's language", "in the owner's language");
-    rule(O, "the owner wins", /The owner's word wins/);
-  });
-});
-
 // The role files name no per-notice procedure: each plugin message says what
 // its receiver does (design delta 20260924-instruction-quality §2.1). These pin
 // the messages no test of their own pins; BM-FORMAT, BM-SETTINGS, the Manager-id
@@ -954,10 +824,14 @@ describe("orchestrator.md — the governor: reads the figures and the charter, a
 // pinned word for word beside their code.
 describe("peer links and the owner-turn noise (design §7.17.8–9, REQ-176 c, REQ-177, REQ-183 d, e, g)", () => {
   it("the Manager takes another project's ask as that project's request and asks other projects through the plugin", () => {
-    keys(M, "a peer ask is never the owner's word", "`BM-DELIVERY peer`", "another project's ask", "never the owner's word");
-    keys(M, "a Worker, an attachment or a reply", "`bm_create_worker` (`peerLink`)", "`bm_tell_worker` (`peerLink`)", "`bm_peer_reply`", "one line");
-    keys(M, "a Worker's bm_ask_project reaches its Main as ask-main", "`bm_ask_project`", "`BM-DELIVERY peer`", "`ask-main`", "as it says");
-    keys(M, "another mission only through bm_ask_mission, never a raw message", "another mission only through", "`bm_ask_mission`", "never a raw agent message");
+    // ADR-052: each peer delivery says what to do, so the Main's file keeps only "a BM- notice says what to do".
+    const from = { workspaceId: "w1", requestId: "req-20261203T000000Z", role: "worker", agentId: "a1" };
+    // ADR-053 decision 5: a project's ask of another project is retired; a mission's Worker asks its Main.
+    const askMain = askMainText({ link: { linkId: "peer-0123456789ab", kind: "work", from, to: { workspaceId: "w2" } } as Parameters<typeof askMainText>[0]["link"], title: "web", targetTitle: "api", text: "Add an endpoint." });
+    keys(askMain, "a Worker's ask-main: link it, give it a Worker, or answer", "kind: ask-main", "bm_link_workers", "bm_create_worker", "bm_peer_reply");
+    keys(M, "notices say what to do", "each say what to do", "do exactly that");
+    // ADR-053 decision 1: bm_ask_mission is retired; another mission is asked through the owner, with otherMission.
+    keys(M, "another mission only through the owner's question with otherMission, never a raw message", "Ask another mission only through the owner", "`bm_owner_question`", "`otherMission`", "never a raw agent message");
     keys(M, "where the others stand is read", "where the others stand", "`bm_peers`");
     keys(M, "a repeated delivery needs no reply", "repeats what you already told the owner", "no reply");
     keys(M, "its own question once, again at most at finished", "Ask it once", "goes on as briefed", "at most once", "`finished`");
@@ -967,23 +841,28 @@ describe("peer links and the owner-turn noise (design §7.17.8–9, REQ-176 c, R
   it("the Worker asks another project without leaving its workspace and answers the one that asked", () => {
     keys(WR, "asking another project is not leaving", "`bm_ask_project` is not leaving", "your Main", "the owner decide that work");
     keys(WR, "a peerAsk is no yes", "`peerAsk`", "another project's words", "no yes");
-    keys(W, "asks, carries on, blocks only when nothing else can go on", "`bm_ask_project`", "carry on", "`waitingOnPeers`", "nothing else can go on", "`BM-DELIVERY peer-reply`");
-    keys(W, "a peer brief ends finished with forPeer", "`peer:` line", "`finished` with `forPeer`", "`bm_peer_reply`");
+    keys(W, "asks another project and carries on", "`bm_ask_project`", "carry on with what does not depend on it");
+    // ADR-053 decision 5: links run only inside a mission, so the ask goes to the Worker's own Main.
+    keys(W, "in a mission, the ask goes to its own Main", "In a mission", "ask your Main with `bm_ask_project`");
+    expect(WR).not.toMatch(/its Manager/);
+    // ADR-052: blocking on a link only when nothing else can go on, and the reply's delivery, are the tools' own words.
+    expect(describedAs("worker", "bm_report", "waitingOnPeers")).toContain("Blocked, with nothing else to do");
+    expect(face("worker", "bm_ask_project").description).toContain("The reply comes as a BM-DELIVERY peer-message or peer-reply.");
+    // A request answering another project carries its rules in its brief (PEER_RULES) and is refused finished without forPeer.
+    keys(PEER_RULES[0], "a peer brief ends finished with forPeer", "end `finished` with `forPeer`", "bm_peer_reply");
+    expect(W).not.toMatch(/`peer:` line/);
     keys(W, "an empty turn after a cut is a message delivery, never a stop", "nothing right after a cut turn", "Paseo delivering a message, never a stop");
+    // ADR-052 review: a correction is not a stop either.
+    keys(W, "a correction is not a stop", "never a stop", "a correction");
     expect(W).not.toMatch(/\*\*nothing at all\*\*/);
   });
 
-  it("the Orchestrator leaves projects to their links, reviews to paseo-bm, and reads a danger signal first", () => {
-    keys(O, "never carries words between projects", "ask each other through their own links", "never carry words between projects", "command no agent to wait for you");
-    keys(O, "reviews past a request's cap are paseo-bm's one question", "Reviews past a request's cap", "paseo-bm's one question", "never ask about reviews");
-    keys(O, "reads a danger signal before a stop", "`danger`", "read its evidence first", "`bm_direct_worker`");
-  });
 });
 
 /**
  * Missions design §11 (ADR-029, bead bm-missions-9qc3.16): the Manager's file
  * is the Main's — one mission, its record, Workers in the right repo, links
- * between them, answers within the mission level; the Worker asks through its
+ * between them, answers within the mission's switch; the Worker asks through its
  * Main, marks what only the owner knows and adds what it learns to memory.
  * The tools' own descriptions and the deliveries carry the details.
  */
@@ -993,15 +872,21 @@ describe("missions — the Main's file and the Worker's side (missions design §
     keys(M, "the Runtime facts name the mission; unassigned, bm_mission_start", "`## Runtime facts` name your mission", "none yet", "`bm_mission_start`");
     keys(M, "reads with bm_mission, keeps with bm_mission_update", "`bm_mission`", "`bm_mission_update`", "the plan", "done criterion", "evidence", "contract");
     // ADR-045 decision 8.
-    keys(M, "the plan is steps only; a fact goes to memory or a contract", "the plan (steps only; a fact goes to `bm_memory` or a contract)");
+    keys(M, "the plan is steps only", "the plan (steps only)");
+    // ADR-052: where a fact goes instead is the plan field's own description.
+    expect(describedAs("manager", "bm_mission_update", "plan")).toContain("a fact goes to bm_memory or a contract");
     keys(M, "a sensitive change becomes the owner's m: card, said in one line", "the owner's `m:`", "card", "one line");
     keys(M, "what is left comes from the done criteria", "\"What is left\"", "open done criteria");
-    // §9.6: work outside the goal is asked as a new mission; on the owner's yes the governor gets it, never the owner a chore.
-    keys(M, "new work outside the goal: ask if it is a new mission; on yes bm_split_mission; the governor creates it, not the owner", "outside its goal", "ask the owner", "new mission", "on yes", "`bm_split_mission`", "governor creates it, not the owner");
+    // §9.6, ADR-053 decision 1: work outside the goal is asked of the owner as a new mission or another mission's work;
+    // the mission split (bm_split_mission) and the governor that created the new mission are retired.
+    keys(M, "new work outside the goal: ask the owner if it is a new mission or another mission's work", "New work outside its goal", "ask the owner", "`bm_owner_question`", "new mission or another mission's work", "`otherMission`");
     expect(M).not.toMatch(/create (it|the mission) (yourself|themselves)|in a new chat/);
     keys(M, "reads a file and git with bm_repo", "a file, git (`bm_repo`)");
     // ADR-037: memory holds only what outlasts the mission; paseo-bm retires the rest by rule.
-    keys(M, "keeps in bm_memory only what later Workers need beyond the mission", "`bm_memory` keeps only what", "later Workers in a repo need beyond this mission", "`scope: repo`", "a `subject` to replace one", "its source");
+    keys(M, "keeps in bm_memory only what later Workers need beyond the mission", "`bm_memory` keeps only what", "later Workers in a repo need beyond this mission", "`scope: repo`");
+    // ADR-052: a subject that replaces an entry, and its source, are bm_memory's fields.
+    expect(describedAs("manager", "bm_memory", "subject")).toContain("a newer entry on the same subject retires it");
+    expect(describedAs("manager", "bm_memory", "source")).toContain("where it comes from");
     expect(M).not.toContain("remove what no longer holds");
     // Review R6: bm_repo is taught once.
     expect(M.match(/`bm_repo`/g)).toHaveLength(1);
@@ -1013,49 +898,68 @@ describe("missions — the Main's file and the Worker's side (missions design §
     keys(M, "words about a running request's own work go to it with about current; a finished or stopped one goes on as a new request", "Words about a running request's own work", "`bm_tell_worker`", '`about: "current"`', "its Worker while it runs", "`finished` or `stopped`", "new request that paseo-bm staffs and briefs");
     keys(M, "a new ask, a bug or a feature is new work, never a busy Worker's", "a new ask, a bug, a feature", "is new work, never a busy Worker's");
     // ADR-045 decision 1: one request at a time; new work is held to run next, a parallel lane needs the owner's explicit word.
-    keys(M, "while a request runs, new work is held to run next", "While a request runs", "`next: true`", "to run next");
-    keys(M, "parallel only on the owner's explicit word, quoted", "`parallel`", "only on the owner's explicit word for parallel work", "in the owner's own language", "quoted in double quotes as the reason", "an ordinary owner message is not that word");
+    // ADR-052 review: new work while a request runs is refused unless the Main gives next or after (create-worker.ts).
+    keys(M, "while a request runs, the Main gives next or after and paseo-bm holds it", "while a request runs, give it `next`", "`after`", "paseo-bm holds it");
+    expect(describedAs("manager", "bm_create_worker", "next")).toContain("held, and started next");
+    keys(M, "parallel only on the owner's explicit word", "`parallel`", "only on the owner's explicit word for parallel work", "an ordinary owner message is not that word");
+    // ADR-052: quoting that word as typed is the field's description, and a quote the owner did not type is refused.
+    expect(describedAs("manager", "bm_create_worker", "parallel")).toContain("quoting the owner's explicit word for it in double quotes, as typed");
     keys(M, "BM-NEW-REQUEST quotes itself", "`parallel` quoting \"BM-NEW-REQUEST\"");
     expect(M).not.toContain("`lane: \"new\"`");
-    keys(M, "dependent work is held with after and cancelled with bm_hold_cancel", "needs another request first", "`after`", "paseo-bm starts it", "`bm_hold_cancel` drops it");
+    keys(M, "a held entry is dropped with bm_hold_cancel", "`bm_hold_cancel` drops it");
+    expect(describedAs("manager", "bm_create_worker", "after")).toContain("held until each has finished");
     keys(M, "a stopped entry is released only on the owner's word", "`bm_hold_release` is only on the owner's word");
-    keys(W, "a step that is not the last ends with forNextStep", "`Step n of m`", "below m", "`forNextStep`");
-    keys(M, "a line tells the Main at a stop and at the end", "on a line you are told at a stop and at the end", "read the page or `bm_mission` otherwise");
+    // ADR-052: a step with a next one finishing with forNextStep is the field's and its refusal's (deliver-tools.ts).
+    expect(describedAs("worker", "bm_report", "forNextStep")).toContain("Finished, when your step has a next one");
+    // Dropped (ADR-052): "on a line you are told at a stop and at the end; read the page or bm_mission otherwise" was how
+    // paseo-bm wakes the Main (ADR-045 decision 5), not a duty: the wake itself, a BM- notice, says what to do.
     keys(M, "a met criterion names the request that proved it while one could not run", "one met with its evidence", 'while a request reads "could not run"', "the request id that proved it, never that one");
-    keys(M, "a lane overlap is stepped in on at once", "`BM-SIGNAL overlap`", "step in at once", "one lane waits");
+    // ADR-052: the overlap signal says to step in, and how.
+    keys(overlapSignalOf({ repo: "shop", lanes: [1, 2], requests: [["req-a"], ["req-b"]], files: ["a.ts"] }), "a lane overlap is stepped in on at once", "BM-SIGNAL overlap", "Step in now", "tell one lane to wait");
     expect(M).not.toMatch(/area a Worker holds/);
     keys(M, "a new Worker in the repo it changes", "`bm_create_worker` in the repo it changes", "`project`");
-    keys(M, "the next planned step on proceed, else one line to the owner", "next planned step", "`proceed`", "ask in one line");
+    // ADR-053 decision 3: the mission levels and their `proceed` class are retired; the Main takes the next planned
+    // step itself, as new work (REQ-191 c), and paseo-bm starts the approved steps of a larger ask in turn.
+    expect(M).not.toMatch(/proceed/);
+    keys(M, "the next planned step is new work, started unasked", "**The next planned step**", "is new work", "start it unasked");
     // ADR-045 decision 1: the owner approves a larger ask once, on one card.
-    keys(M, "a larger ask becomes ordered steps on one owner card; approved steps need no proceed", "A larger ask", "ordered `steps`", "`bm_mission_update`", "one owner card", "approved steps need no `proceed`");
+    keys(M, "a larger ask becomes ordered steps on one owner card; paseo-bm starts each in turn", "A larger ask", "ordered `steps`", "`bm_mission_update`", "one owner card", "paseo-bm starts each in turn");
   });
 
-  it("links Workers who must agree and records the contract; another mission only through bm_ask_mission", () => {
+  it("links Workers who must agree and records the contract; another mission only through the owner", () => {
     keys(M, "links Workers who must agree, records the contract", "`bm_link_workers`", "`bm_mission_update` (`contracts`)");
     keys(MR, "linking Workers is within its agents limit", "creating, briefing and linking Workers");
   });
 
-  it("answers Workers' questions only within the mission level, never an ownerOnly one", () => {
-    keys(MR, "never answers in the owner's place beyond the mission level", "never answer a Worker's question in the owner's", "beyond your mission level");
+  it("answers Workers' questions only within the mission's switch, never an ownerOnly one (ADR-053 decision 3)", () => {
+    keys(MR, "never answers in the owner's place beyond the mission's switch", "never answer a Worker's question in the owner's", "beyond what", "your mission's switch gives you");
+    keys(M, "the Runtime facts say who answers the Workers' questions", "`## Runtime facts` name your mission", "who answers its", "Workers' questions");
+    expect(M).not.toMatch(/level/);
     // Mission runtime design §4.4, §4.5: the plugin names the questions that are the Main's; no time window.
-    keys(M, "answers the questions the plugin names as its own through bm_answer_worker, never an ownerOnly question", "The plugin tells you each question that is", "`bm_answer_worker`", "never an `ownerOnly`", "owner's card or words");
-    keys(M, "what else the owner decides goes to bm_owner_question, never only into the reply", "`bm_owner_question`, never only into your reply");
+    keys(M, "answers through bm_answer_worker only the questions the plugin names as its own", "`bm_answer_worker`", "only the questions the plugin tells you are yours");
+    // ADR-052: an ownerOnly question is refused with who answers it; never only into the reply is bm_owner_question's word.
+    expect(ownerOnlyRefusalText("q:req-20261203T000000Z:Q1")).toContain("only the owner answers it, on its card or in the Worker's chat");
+    expect(face("manager", "bm_owner_question").description).toContain("never only in your reply");
     // Delivery line design §7.2: one card per question: the Main recommends on the Worker's card through `about`.
     keys(M, "a Worker's questions are already the owner's cards", "questions are already the owner's decision cards");
-    keys(M, "recommends on a Worker's question it does not answer with bm_owner_question about", "Recommend on any other", "`about`", "`bm_owner_question`");
+    keys(M, "recommends on a Worker's question it does not answer with bm_owner_question about", "recommend on any other", "`bm_owner_question`", "`about`");
   });
 
-  it("takes a BM-COMMAND on how the mission runs as process feedback", () => {
-    keys(M, "process feedback: re-plan or explain in one line", "`BM-COMMAND`", "how the mission runs", "process feedback", "re-plan", "one line");
+  // ADR-053 decision 1: no BM-COMMAND on how the mission runs is sent any more (pinned in "hands notices to the notices").
+  it("reports at finished the done criteria the request meets", () => {
     keys(M, "finished reports the done criteria it meets", "At `finished`", "done criteria it meets");
   });
 
   it("the Worker asks other repos through its Main, marks what only the owner knows, and adds what it learns to memory", () => {
-    keys(W, "in a mission an ask reaches its Main, who links the Worker on that work", "`bm_ask_project`", "in a mission it reaches your Main", "links you with the Worker on that work");
-    keys(W, "ownerOnly for a fact only the owner knows", "`ownerOnly`", "only the owner can know", "a login", "account or user id", "port or path", "personal choice");
+    // ADR-052: where an ask goes in a mission is bm_ask_project's description; what the Main does with it, its delivery's.
+    // ADR-053 decision 5: only in a mission, to the Worker's own Main.
+    expect(face("worker", "bm_ask_project").description).toContain("In a mission: ask your Main for work or a fact in another repo");
+    expect(describedAs("worker", "bm_questions", "questions.ownerOnly")).toContain("Only the owner knows it: a login, an account id, a port of their machine, a personal choice.");
     keys(W, "reads the project memory before asking", "project memory", "`bm_memory`", "the repository");
     // ADR-037: what outlasts the request, as a repo entry with a subject to replace one.
-    keys(W, "adds lasting facts, conventions and contracts to bm_memory", "Lasting facts, conventions and contracts later Workers here need go to `bm_memory`", "its source", '`scope: "repo"`', "a `subject` to replace one");
+    keys(W, "adds lasting facts, conventions and contracts to bm_memory", "Lasting facts, conventions and contracts later Workers here need go to `bm_memory`");
+    expect(describedAs("worker", "bm_memory", "scope")).toContain("repo (every later mission needs it)");
+    expect(describedAs("worker", "bm_memory", "subject")).toContain("a newer entry on the same subject retires it");
     keys(W, "reads more memory with a query", "(`bm_memory` with a query reads more)");
   });
 });
@@ -1073,8 +977,8 @@ describe("bounded requests and waits by structure (delivery line design §2, §6
 
   it("the Worker's request ends at finished, and a BM-ROLLOVER ends it with remaining, as the notice says", () => {
     keys(W, "a request ends at finished", "**A request ends at `finished`.**");
-    keys(W, "BM-ROLLOVER soft: finish the bead in progress, review as the tier says, finished with remaining", "`BM-ROLLOVER soft`", "finish the bead in progress", "review as your tier", "`finished` with `remaining`");
-    keys(W, "BM-ROLLOVER now: at the end of this turn", "`finished` with `remaining`", "`now`", "end of this turn");
+    // ADR-052: the rollover notice says what to do; the role keeps "a BM- notice says what to do" only.
+    expect(W).not.toContain("BM-ROLLOVER");
     expect(rolloverNoticeOf("soft", "req-a", "16 beads closed")).toContain("Finish the bead in progress, review as your tier says, and report `finished` with `remaining`");
     expect(rolloverNoticeOf("now", "req-a", "41 turns")).toContain("Report `finished` with `remaining` at the end of this turn");
   });
@@ -1082,14 +986,19 @@ describe("bounded requests and waits by structure (delivery line design §2, §6
   it("a continues: brief carries on from its chain: its beads by feature label, its questions' answers", () => {
     keys(W, "a continues: brief carries on from that request", "A brief with `continues:`", "carries on from that request");
     keys(W, "updates the chain's beads by their feature labels", "update its beads", "`features:` labels");
-    keys(W, "the chain's open questions' answers come to it", "open questions' answers come", "to you");
+    // ADR-052: the continuation block itself says the chain's answers come to it (continuation.test.ts).
+
   });
 
   it("at blocked the Worker names each wait by id, why in waitingFor, wakeOn any, ends the turn and acts on each block of its one wake", () => {
     keys(W, "each wait by id", "At `blocked`, name each wait by id", "`waitingOn` (questions)", "`waitingOnPeers` (links)", "`waitingOnRequests`", "`waitingOnBatches`");
-    keys(W, "why in waitingFor, wakeOn any when one is enough", "why in `waitingFor`", "`wakeOn: \"any\"` when one is enough");
+    // ADR-052: why, and waking on any, are the fields' own descriptions.
+    expect(describedAs("worker", "bm_report", "waitingFor")).toContain("the other request or Worker you wait for, and why");
+    expect(describedAs("worker", "bm_report", "wakeOn")).toContain("wake when all are settled (default) or any");
     keys(W, "ends the turn; paseo-bm wakes it once with everything", "end the turn: paseo-bm wakes you once with everything");
-    keys(W, "one BM-UPDATES message, a BM-DELIVERY wait block of facts: act on each block", "`BM-UPDATES` message", "`BM-DELIVERY wait` block", "act on each block");
+    // ADR-052: the one wake says to act on each of its blocks; the wait's facts come as a BM-DELIVERY wait block.
+    expect(updatesNoticeOf(["BM-DELIVERY wait\nContinue req-a: what you waited on is settled.", "BM-DELIVERY answers out-0123456789ab"])).toContain("Act on each as its block says.");
+    expect(WAIT_FACTS_LINE).toBe("BM-DELIVERY wait");
     for (const field of ["waitingOnRequests", "waitingOnBatches", "wakeOn"]) expect(JSON.stringify(BOUND_REPORT_TOOL.inputSchema), field).toContain(`"${field}"`);
   });
 
@@ -1097,9 +1006,12 @@ describe("bounded requests and waits by structure (delivery line design §2, §6
     const tell = toolFacesFor("manager", true).find((face) => face.name === "bm_tell_worker");
     // Delivery line design §19.5: now: true is the owner's words, at once and steered into a running turn.
     // §19.12: only words about the request's own work; now: true with about: "current" for the owner's correction.
-    expect(tell?.description).toContain("never new work: while the request is at work, about is required");
-    expect(tell?.description).toContain('now: true with about: "current" marks the owner\'s own words that correct or stop this work: delivered at once');
-    expect(tell?.description).toContain('(delivery "steered")');
+    // ADR-052 decision 2: each field says its own meaning; the answer's delivery says "held" or "steered".
+    const tellFields = tell!.inputSchema.properties!;
+    expect(tell?.description).toContain("never new work (it gets its own Worker)");
+    expect(tell?.description).toContain("held while it waits on items by id");
+    expect(tellFields["about"]!.description).toContain("Required while the request is at work.");
+    expect(tellFields["now"]!.description).toContain('With about "current": the owner\'s own words from this turn that correct or stop this work, steered into the running turn at once');
     expect(tell?.description).toContain("A finished or stopped request goes on as its continuation");
   });
 });
@@ -1114,7 +1026,8 @@ describe("a branch per mission and integration (delivery line design §4, §10)"
   const field = (name: string) => (BOUND_REPORT_TOOL.inputSchema as { properties: Record<string, { required?: string[]; properties?: Record<string, unknown> }> }).properties[name];
 
   it("reports each commit on a mission branch in bm_report's integration, the field the tool requires at finished", () => {
-    keys(W, "on a mission branch, each commit goes in bm_report's integration", "**On a mission branch**", "report each commit in `bm_report`'s `integration`");
+    // ADR-052: reporting the commit is the integration field's, and a finished without it is refused (bm-deliver-tools.test.ts).
+    expect(describedAs("worker", "bm_report", "integration")).toContain("On a mission branch (your Runtime facts' Integration: line): the commit of your work.");
     expect(field("integration")?.required).toEqual(["branch", "commit", "pushed"]);
     expect(Object.keys(field("integration")?.properties ?? {})).toEqual(["branch", "commit", "pushed", "mr", "ci"]);
   });
@@ -1124,15 +1037,11 @@ describe("a branch per mission and integration (delivery line design §4, §10)"
     keys(W, "the merge request through glab mr create or glab mr update, from the branch into the target", "its merge request", "`glab mr create` or `glab mr update`", "from the branch into `<target>`");
   });
 
-  // Delivery line design §17.1 (ADR-036 decision 1): CI is not used. Rewritten from the retired "merge request and
-  // CI state come from glab mr view and glab ci status".
-  it("reads the merge request with glab mr view only when it needs its state", () => {
-    keys(W, "glab mr view only when needed", "`glab mr view` only when you need its", "state");
-  });
-
-  it("after a push reports and ends its turn, never reading, waiting for or polling a pipeline", () => {
-    keys(W, "after a push: report and end the turn", "**After a push, report and end your turn**");
-    keys(W, "never read, wait for or poll a pipeline: paseo-bm does not use CI", "never read, wait for or poll a pipeline", "paseo-bm does not use CI");
+  // Delivery line design §17.1 (ADR-036 decision 1): CI is not used. Dropped (ADR-052): "glab mr view only when you need
+  // its state", a per-incident patch the rule below and "Keep your context small" cover.
+  it("after a push reports and ends its turn; never reading a pipeline is the ci field's word", () => {
+    keys(W, "after a push: report and end the turn", "**After a push, report and end your turn.**");
+    expect(W).not.toMatch(/glab mr view|pipeline/);
   });
 
   it("no role file mentions glab ci", () => {
@@ -1181,8 +1090,6 @@ describe("a branch per mission and integration (delivery line design §4, §10)"
  * the tools take.
  */
 describe("typed messages (delivery line design §9, §10)", () => {
-  const WRITING_LINE =
-    "Write every message to another agent in full sentences a newcomer to the work understands; name what you mean by its id in `refs`. A message that needs no answer is `act: ack`: it wakes no one.";
   type Schema = { properties?: Record<string, { enum?: readonly string[]; type?: string; items?: Schema; properties?: Record<string, { enum?: readonly string[] }> }> };
   const propertiesOf = (role: "manager" | "worker", name: string) => {
     const face = toolFacesFor(role, true).find((candidate) => candidate.name === name);
@@ -1191,25 +1098,31 @@ describe("typed messages (delivery line design §9, §10)", () => {
   };
   const actsNamed = (text: string) => [...text.matchAll(/`act: ([a-z]+)`/g)].map((match) => match[1]!);
 
+  // ADR-052: the design's line on writing for a reader ("in full sentences a newcomer to the work understands; name what
+  // you mean by its id in refs; a message that needs no answer is act: ack: it wakes no one") left the two role files:
+  // each part is the description of the field the agent fills while it writes the message.
   it.each([
-    ["manager.md", M],
-    ["worker.md", W],
-  ])("%s carries the design's line on writing for a reader, word for word", (_name, text) => {
-    verbatim(text, WRITING_LINE);
+    ["manager", "bm_peer_reply"],
+    ["worker", "bm_peer_reply"],
+  ] as const)("the %s's %s says, field by field, how to write for a reader", (role, name) => {
+    if (name === "bm_peer_reply") expect(describedAs(role, name, "text")).toBe("In full sentences a newcomer to the work understands.");
+    expect(describedAs(role, name, "refs")).toBe("What the message is about, by id.");
+    expect(describedAs(role, name, "act")).toContain("ack (needs no answer) and close (closes the link) wake no one");
+    for (const text of [M, W]) expect(text).not.toContain("full sentences a newcomer");
   });
 
   it("every act a role file names is an act the message tools take, and ack is one that starts no turn", () => {
     const named = [...actsNamed(M), ...actsNamed(W)];
-    expect(new Set(named)).toEqual(new Set(["ack", "agree"]));
+    expect(new Set(named)).toEqual(new Set(["agree"]));
     for (const act of named) expect(MESSAGE_ACTS, act).toContain(act);
     expect(NO_TURN_ACTS).toContain("ack");
-    for (const [role, name] of [["worker", "bm_peer_reply"], ["manager", "bm_peer_reply"], ["manager", "bm_ask_mission"]] as const) {
+    for (const [role, name] of [["worker", "bm_peer_reply"], ["manager", "bm_peer_reply"]] as const) {
       const properties = propertiesOf(role, name);
       expect(properties["act"]?.enum, `${role} ${name} act`).toEqual(MESSAGE_ACTS);
       expect(properties["refs"]?.type, `${role} ${name} refs`).toBe("object");
     }
     // The tool's own word for ack is the role line's: it wakes no one.
-    expect(toolFacesFor("worker", true).find((face) => face.name === "bm_peer_reply")?.inputSchema).toMatchObject({ properties: { act: { description: expect.stringContaining("ack (needs no answer; wakes no one)") } } });
+    expect(toolFacesFor("worker", true).find((face) => face.name === "bm_peer_reply")?.inputSchema).toMatchObject({ properties: { act: { description: expect.stringContaining("ack (needs no answer) and close (closes the link) wake no one") } } });
   });
 
   it("the tools the Main tells and links through take refs, as its messages name ids in them", () => {
